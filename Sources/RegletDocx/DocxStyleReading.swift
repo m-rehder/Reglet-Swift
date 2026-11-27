@@ -375,6 +375,8 @@ enum DocxStyleReading {
         if let element = pPr.firstElement(w, "pageBreakBefore") { style = style.copy { $0.pageBreakBefore = isOn(element) } }
         // Word takes a missing w:widowControl as on; the model keeps only an explicit off (or on below an off).
         if let element = pPr.firstElement(w, "widowControl") { style = style.copy { $0.widowControl = isOn(element) } }
+        if let element = pPr.firstElement(w, "autoSpaceDE") { style = style.copy { $0.eastAsianLatinSpacing = isOn(element) } }
+        if let element = pPr.firstElement(w, "autoSpaceDN") { style = style.copy { $0.eastAsianDigitSpacing = isOn(element) } }
         if let element = pPr.firstElement(w, "bidi") { style = style.copy { $0.rightToLeft = isOn(element) } }
         if let borders = try readParagraphBorders(pPr.firstElement(w, "pBdr")) { style = style.copy { $0.borders = borders } }
         if let shading = readShading(pPr.firstElement(w, "shd")) { style = style.copy { $0.background = shading } }

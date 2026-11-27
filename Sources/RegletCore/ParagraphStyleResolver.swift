@@ -37,6 +37,7 @@ package enum ParagraphStyleResolver {
         Property(\.leftIndent), Property(\.rightIndent), Property(\.firstLineIndent),
         Property(\.lineSpacing), Property(\.borders), Property(\.background),
         Property(\.keepWithNext), Property(\.keepTogether), Property(\.pageBreakBefore), Property(\.widowControl),
+        Property(\.eastAsianLatinSpacing), Property(\.eastAsianDigitSpacing),
         Property(\.tabStops), Property(\.rightToLeft),
     ]
 
@@ -47,6 +48,7 @@ package enum ParagraphStyleResolver {
         Property(\.borders), Property(\.rightToLeft), Property(\.tabStops),
         Property(\.leftIndent), Property(\.rightIndent), Property(\.firstLineIndent),
         Property(\.keepWithNext), Property(\.keepTogether), Property(\.pageBreakBefore), Property(\.widowControl),
+        Property(\.eastAsianLatinSpacing), Property(\.eastAsianDigitSpacing),
     ]
 
     private static let run: [Property] = [

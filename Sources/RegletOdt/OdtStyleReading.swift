@@ -413,6 +413,7 @@ enum OdtStyleReading {
         var tabStops: [TabStop]?
         var borders: ParagraphBorders?
         var widowControl: Bool?
+        var autoSpace: Bool?
 
         static let empty = ParagraphFormat()
 
@@ -432,7 +433,8 @@ enum OdtStyleReading {
                 keepTogether: child.keepTogether ?? parent.keepTogether,
                 tabStops: child.tabStops ?? parent.tabStops,
                 borders: child.borders ?? parent.borders,
-                widowControl: child.widowControl ?? parent.widowControl)
+                widowControl: child.widowControl ?? parent.widowControl,
+                autoSpace: child.autoSpace ?? parent.autoSpace)
         }
 
         func toStyle() throws -> ParagraphStyle {
@@ -452,7 +454,8 @@ enum OdtStyleReading {
                 leftIndent: leftIndent, rightIndent: rightIndent, firstLineIndent: firstLineIndent,
                 lineSpacing: lineSpacing, borders: borders, background: background,
                 keepWithNext: keepWithNext, keepTogether: keepTogether, pageBreakBefore: breakBefore,
-                widowControl: widowControl, tabStops: tabs, rightToLeft: rightToLeft)
+                widowControl: widowControl, eastAsianLatinSpacing: autoSpace, eastAsianDigitSpacing: autoSpace,
+                tabStops: tabs, rightToLeft: rightToLeft)
         }
     }
 
@@ -492,7 +495,8 @@ enum OdtStyleReading {
             keepTogether: flag(properties.attribute(fo, "keep-together"), on: "always", off: "auto"),
             tabStops: try readTabStops(properties.firstElement(style, "tab-stops")),
             borders: try readParagraphBorders(properties),
-            widowControl: readWidowControl(properties))
+            widowControl: readWidowControl(properties),
+            autoSpace: flag(properties.attribute(style, "text-autospace"), on: "ideograph-alpha", off: "none"))
         return format == .empty ? nil : format
     }
 

@@ -52,7 +52,7 @@ struct PdfCellLine {
     }
 }
 
-/// A laid-out table row; text lines share the row's line height.
+/// A laid-out table row; each text line takes its height from its own text (the row's line height is for a row without text).
 struct PdfRowLayout {
     let isHeader: Bool
     var cells: [PdfCellLayout]
@@ -69,27 +69,43 @@ struct PdfRowLayout {
 
     func heightOf(_ line: PdfCellLine) -> Double {
         guard line.atoms != nil else { return line.height }
+        let natural = textHeightOf(line)
         let height: Double
         if let spacing = line.spacing {
             switch spacing.rule {
-            case .multiple: height = lineHeight * spacing.factor
-            case .atLeast: height = max(lineHeight, spacing.height.points)
+            case .multiple: height = natural * spacing.factor
+            case .atLeast: height = max(natural, spacing.height.points)
             case .exactly: height = spacing.height.points
             }
         } else {
-            height = lineHeight
+            height = natural
         }
-        return height + imageExtra(line, PdfBlockRenderer.atomLineHeight, lineHeight) + line.before + line.after
+        return height + imageExtra(line, PdfBlockRenderer.atomLineHeight, natural) + line.before + line.after
     }
 
-    /// How far an inline image in the line moves its baseline down, below the row's ascent.
+    /// The height of a text line from the fonts of its own text, as in Word: a line in Arial beside a cell in Yu
+    /// Gothic keeps Arial's height. An empty line takes its paragraph mark; a line of only pictures the row's.
+    func textHeightOf(_ line: PdfCellLine) -> Double { lineMetrics(line).height }
+
+    /// The height above the baseline of a text line, from its own text as `textHeightOf`.
+    func ascentOf(_ line: PdfCellLine) -> Double { lineMetrics(line).ascent }
+
+    private func lineMetrics(_ line: PdfCellLine) -> (height: Double, ascent: Double) {
+        let measured = PdfBlockRenderer.measured(line.atoms ?? [])
+        if measured.isEmpty { return line.empty.height > 0 ? line.empty : (lineHeight, ascent) }
+        let text = measured.filter { $0.image == nil }
+        guard !text.isEmpty else { return (lineHeight, ascent) }
+        return (text.map { $0.font.metrics.lineHeightEm * $0.fontSize }.max()!, text.map { $0.font.metrics.ascentEm * $0.fontSize }.max()!)
+    }
+
     /// The height of the first piece of a row that may split: its first line in every cell.
     var firstPieceHeight: Double {
         let first = cells.filter { !$0.spanned && !$0.lines.isEmpty }.map { heightOf($0.lines[0]) + 2 * $0.padY }.max() ?? 0
         return borderTop + max(max(minHeight, lineHeight + 2 * padY), first)
     }
 
-    func imageRise(_ line: PdfCellLine) -> Double { imageExtra(line, PdfBlockRenderer.atomAscent, ascent) }
+    /// How far an inline image in the line moves its baseline down, below the line's ascent.
+    func imageRise(_ line: PdfCellLine) -> Double { imageExtra(line, PdfBlockRenderer.atomAscent, ascentOf(line)) }
 
     // As in a paragraph, an image line is as high as its image needs and its baseline as low.
     private func imageExtra(_ line: PdfCellLine, _ measure: (TextAtom) -> Double, _ rowValue: Double) -> Double {
@@ -831,7 +847,7 @@ extension PdfBlockRenderer {
                     }
                     let cellMirror: Double? = atoms.first?.rightToLeft == true
                         ? 2 * (cellX + cell.padX) + innerWidth : nil
-                    try writeAtoms(atoms, lineX, y - line.before - (line.spacing.flatMap(Self.exactLineAscent) ?? row.ascent + Self.atLeastExtra(line.spacing, row.lineHeight)) - row.imageRise(line), justifyExtra, line.tabStops,
+                    try writeAtoms(atoms, lineX, y - line.before - (line.spacing.flatMap(Self.exactLineAscent) ?? row.ascentOf(line) + Self.atLeastExtra(line.spacing, row.textHeightOf(line))) - row.imageRise(line), justifyExtra, line.tabStops,
                                    mirrorAxis: cellMirror, tabOrigin: cellX + cell.padX)
                     y -= row.heightOf(line)
                 } else {

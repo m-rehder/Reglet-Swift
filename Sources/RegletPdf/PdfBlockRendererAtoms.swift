@@ -30,6 +30,8 @@ struct TextAtom {
     var image: InlineImageBox?
     /// A part of a word split after its hyphen for wrapping: it joins the part before when both share a line.
     var joinsPrevious = false
+    /// Room without text (Word's spacing between East Asian text and Latin letters or digits); it breaks like a space.
+    var gap = 0.0
 }
 
 /// An image in a line: drawn on the baseline at its size.
@@ -231,7 +233,74 @@ extension PdfBlockRenderer {
             if start < run.text.endIndex { addText(String(run.text[start...])) }
         }
 
-        return atoms
+        return Self.spaceEastAsianText(atoms, paragraphStyle)
+    }
+
+    /// Word's room between East Asian text and Latin letters (`w:autoSpaceDE`) or digits (`w:autoSpaceDN`): a quarter
+    /// of the East Asian text's size, measured in Word as 2.28 pt at 9 pt (2.25 pt on its 1/600 inch grid). It is an
+    /// atom of its own without text, so it neither draws nor copies, and a line may break there.
+    static func spaceEastAsianText(_ atoms: [TextAtom], _ style: ParagraphStyle?) -> [TextAtom] {
+        let latin = style?.eastAsianLatinSpacing != false
+        let digits = style?.eastAsianDigitSpacing != false
+        guard latin || digits else { return atoms }
+        func spaced(_ left: UInt32, _ right: UInt32) -> Bool {
+            switch (spacingKind(left), spacingKind(right)) {
+            case (.eastAsian, .latin), (.latin, .eastAsian): return latin
+            case (.eastAsian, .digit), (.digit, .eastAsian): return digits
+            default: return false
+            }
+        }
+        func isText(_ atom: TextAtom) -> Bool {
+            !atom.text.isEmpty && atom.image == nil && !atom.isTab && !atom.isHardBreak && !atom.isSoftHyphen
+                && atom.note == nil && atom.comment == nil
+        }
+        var result: [TextAtom] = []
+        result.reserveCapacity(atoms.count)
+        func add(_ atom: TextAtom) {
+            if let previous = result.last, isText(previous), isText(atom),
+               let left = previous.text.unicodeScalars.last?.value, let right = atom.text.unicodeScalars.first?.value,
+               spaced(left, right) {
+                var gap = atom
+                gap.text = ""
+                gap.gap = 0.25 * (spacingKind(right) == .eastAsian ? atom.fontSize : previous.fontSize)
+                gap.hyperlink = nil
+                gap.joinsPrevious = false
+                result.append(gap)
+            }
+            result.append(atom)
+        }
+        for atom in atoms {
+            guard isText(atom) else { add(atom); continue }
+            // Within one atom (the same font for both scripts) the text is cut where the room goes.
+            let scalars = Array(atom.text.unicodeScalars)
+            var start = 0
+            for index in 1..<max(1, scalars.count) where spaced(scalars[index - 1].value, scalars[index].value) {
+                var part = atom
+                part.text = String(String.UnicodeScalarView(scalars[start..<index]))
+                add(part)
+                start = index
+            }
+            var rest = atom
+            if start > 0 { rest.text = String(String.UnicodeScalarView(scalars[start...])) }
+            add(rest)
+        }
+        return result
+    }
+
+    enum SpacingClass { case other, eastAsian, latin, digit }
+
+    /// The class of a character for East Asian spacing: CJK punctuation and full-width forms get no room.
+    static func spacingKind(_ codePoint: UInt32) -> SpacingClass {
+        let punctuation = (0x3000...0x303F).contains(codePoint) || (0xFE30...0xFE4F).contains(codePoint) || (0xFF00...0xFFEF).contains(codePoint)
+        if isEastAsian(codePoint) && !punctuation { return .eastAsian }
+        if (0x30...0x39).contains(codePoint) { return .digit }
+        if !isEastAsian(codePoint), let scalar = Unicode.Scalar(codePoint) {
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: return .latin
+            default: break
+            }
+        }
+        return .other
     }
 
     /// A field result, formatted like a text run of its paragraph (bold in headings).
@@ -371,17 +440,17 @@ extension PdfBlockRenderer {
                 continue
             }
 
-            var pending = (atom.isTab ? [atom] : splitAtSpaces(atom)).reversed().map { $0 }
+            var pending = (atom.isTab || atom.gap > 0 ? [atom] : splitAtSpaces(atom)).reversed().map { $0 }
             while let part = pending.popLast() {
                 var lineMax = widthForLine?(lines) ?? (lines.isEmpty ? firstLineWidth ?? maxWidth : maxWidth)
                 let splitWidth = current.isEmpty ? lineMax : maxWidth
-                let pieces = part.isTab ? [part] : splitToFit(part, splitWidth)
+                let pieces = part.isTab || part.gap > 0 ? [part] : splitToFit(part, splitWidth)
                 if pieces.count > 1 {
                     pending.append(contentsOf: pieces.reversed())
                     continue
                 }
                 let segment = part
-                let isSpace = !segment.isTab && Self.isWhiteSpace(segment.text)
+                let isSpace = !segment.isTab && (segment.gap > 0 || Self.isWhiteSpace(segment.text))
                 let segmentWidth = segment.isTab
                     ? tabAdvance(tabStops, (lines.isEmpty ? firstTabOffset : tabOffset) + width, segment.fontSize) : measureAtom(segment)
                 // BJ01: a break at a soft hyphen of the last word is preferred: the word is split and
@@ -404,7 +473,7 @@ extension PdfBlockRenderer {
                     }
                 }
                 if !current.isEmpty, width + segmentWidth > lineMax {
-                    while let last = current.last, !last.isTab, !last.isSoftHyphen, Self.isWhiteSpace(last.text) {
+                    while let last = current.last, !last.isTab, !last.isSoftHyphen, last.gap > 0 || Self.isWhiteSpace(last.text) {
                         current.removeLast()
                     }
                     lines.append(current)
@@ -611,6 +680,7 @@ extension PdfBlockRenderer {
     }
 
     func measureAtom(_ atom: TextAtom) -> Double {
+        if atom.gap > 0 { return atom.gap }
         if atom.isTab { return 0 }
         if let image = atom.image { return image.width }
         var width = atom.font.measure(atom.text, atom.fontSize) * (atom.horizontalScaling / 100.0)
@@ -765,6 +835,11 @@ extension PdfBlockRenderer {
                     page.drawLine(mirrored(x + 2, 0), baseline, mirrored(leaderEnd, 0), baseline, .black, 0.5, leaderStyle)
                 }
                 x = max(x, textX)
+                continue
+            }
+
+            if atom.gap > 0 {
+                x += atom.gap
                 continue
             }
 

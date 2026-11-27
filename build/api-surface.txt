@@ -438,7 +438,7 @@ RegletCore: init Paragraph.init(inlines:style:)
 RegletCore: init ParagraphBorder.init(style:width:color:)
 RegletCore: init ParagraphBorders.init(top:right:bottom:left:)
 RegletCore: init ParagraphStyle.init()
-RegletCore: init ParagraphStyle.init(styleName:alignment:spaceBefore:spaceAfter:leftIndent:rightIndent:firstLineIndent:lineSpacing:borders:background:keepWithNext:keepTogether:pageBreakBefore:widowControl:tabStops:rightToLeft:linkedStyleName:bold:italic:underline:underlineStyle:underlineColor:strikethrough:baseline:allCaps:smallCaps:effects:hidden:textColor:textBackground:highlight:fontFamily:fontSize:textBorder:kerning:characterSpacing:horizontalScaling:position:markFontFamily:markFontSize:)
+RegletCore: init ParagraphStyle.init(styleName:alignment:spaceBefore:spaceAfter:leftIndent:rightIndent:firstLineIndent:lineSpacing:borders:background:keepWithNext:keepTogether:pageBreakBefore:widowControl:eastAsianLatinSpacing:eastAsianDigitSpacing:tabStops:rightToLeft:linkedStyleName:bold:italic:underline:underlineStyle:underlineColor:strikethrough:baseline:allCaps:smallCaps:effects:hidden:textColor:textBackground:highlight:fontFamily:fontSize:textBorder:kerning:characterSpacing:horizontalScaling:position:markFontFamily:markFontSize:)
 RegletCore: init PictureWatermark.init(_:mediaType:width:height:opacity:offsetX:offsetY:)
 RegletCore: init PortableDocument.init(_:_:)
 RegletCore: init PortableDocument.init(_:sections:defaults:styles:characterStyles:numbering:sourcePackage:sourceHasUnmodelledContent:sourceUnmodelledWarnings:)
@@ -1102,6 +1102,8 @@ RegletCore: property ParagraphStyle.bold
 RegletCore: property ParagraphStyle.borders
 RegletCore: property ParagraphStyle.characterSpacing
 RegletCore: property ParagraphStyle.default
+RegletCore: property ParagraphStyle.eastAsianDigitSpacing
+RegletCore: property ParagraphStyle.eastAsianLatinSpacing
 RegletCore: property ParagraphStyle.effects
 RegletCore: property ParagraphStyle.firstLineIndent
 RegletCore: property ParagraphStyle.fontFamily

@@ -165,7 +165,7 @@ final class OdtParagraphStyles {
             || style.leftIndent != nil || style.rightIndent != nil || style.firstLineIndent != nil
             || style.lineSpacing != nil || style.borders != nil || style.background != nil
             || style.keepWithNext != nil || style.keepTogether != nil || style.pageBreakBefore != nil
-            || style.widowControl != nil
+            || style.widowControl != nil || style.eastAsianLatinSpacing != nil || style.eastAsianDigitSpacing != nil
             || style.tabStops != nil || style.rightToLeft != nil
             || key.compact || key.breakBefore != nil
     }

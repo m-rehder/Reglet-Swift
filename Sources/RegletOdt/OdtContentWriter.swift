@@ -537,6 +537,13 @@ enum OdtContentWriter {
         if let widowControl = style.widowControl, parent == nil || (parent?.widowControl ?? true) != widowControl {
             writeWidowControl(writer, widowControl)
         }
+        // ODF has one switch for both: off when both are off, on when both are set on.
+        let autoSpace: String? = style.eastAsianLatinSpacing == false && style.eastAsianDigitSpacing == false ? "none"
+            : style.eastAsianLatinSpacing == true && style.eastAsianDigitSpacing == true ? "ideograph-alpha" : nil
+        let parentAutoSpace = parent?.eastAsianLatinSpacing == false && parent?.eastAsianDigitSpacing == false ? "none" : "ideograph-alpha"
+        if let autoSpace, parent == nil || autoSpace != parentAutoSpace {
+            writer.attribute("style", "text-autospace", OdtNamespaces.style, autoSpace)
+        }
         if let pageBreakBefore = style.pageBreakBefore, !breakWritten,
            differs(style.pageBreakBefore, parent?.pageBreakBefore) {
             writer.attribute("fo", "break-before", OdtNamespaces.fo, pageBreakBefore ? "page" : "auto")

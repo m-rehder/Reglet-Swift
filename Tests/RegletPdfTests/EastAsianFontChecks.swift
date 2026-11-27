@@ -196,4 +196,64 @@ final class EastAsianFontChecks: XCTestCase {
         XCTAssertEqual(try pitch(1 << 18), 15.6, accuracy: 0.01, "an East Asian font's line is 1.3 times its Windows height")
         XCTAssertEqual(try pitch(1), 10, accuracy: 0.01, "without a CJK code page the font keeps its hhea line")
     }
+
+    private func contentOf(_ source: PortableDocument, _ collection: FontCollection) throws -> String {
+        var options = PdfWriteOptions.default
+        options.fontCollection = collection
+        var pdf: [UInt8] = []
+        _ = try PdfDocumentWriter.write(source, to: &pdf, options: options)
+        return PdfStreams.decompressEach(pdf).first { $0.contains(" Tf") } ?? ""
+    }
+
+    private func numbers(_ content: String, _ pattern: String, _ group: Int) throws -> [Double] {
+        try NSRegularExpression(pattern: pattern).matches(in: content, range: NSRange(content.startIndex..., in: content))
+            .map { Double(content[Range($0.range(at: group), in: content)!])! }
+    }
+
+    /// Word: each line takes its height from the fonts of its own text; Latin lines in a cell keep the Latin height
+    /// beside a cell of Japanese text in a taller East Asian font (1.0 em against 1.56 em).
+    func testLatinLinesBesideEastAsianCellsKeepTheirHeight() throws {
+        let face = try FontFace.load(PdfHalloFont.build(name: "AsiaSans", [(code("日"), 1), (code("本"), 2)], codePages: 1 << 18))
+        let plain = try ParagraphStyle(spaceBefore: .zero, spaceAfter: .zero)
+        let row = try TableRow(cells: [
+            try TableCell(blocks: [Paragraph(inlines: [TextRun(text: "Hello\nHello")], style: plain)]),
+            try TableCell(blocks: [Paragraph(inlines: [try TextRun(text: japanese, eastAsianFontFamily: "AsiaSans")], style: plain)]),
+        ])
+        let source = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: [try TableBlock(rows: [row])])],
+            defaults: try DocumentDefaults(fontFamily: "LatinSans", fontSize: Length(points: 10), eastAsianFontFamily: "AsiaSans"))
+        let ys = try numbers(try contentOf(source, try FontCollection.empty.add(try latin()).add(face)), #"(-?[\d.]+) (-?[\d.]+) Td\s*\[?<0003"#, 2)
+        XCTAssertEqual(ys.count, 2)
+        XCTAssertEqual(ys[0] - ys[1], 10, accuracy: 0.01, "the Latin lines are 10 pt apart, not 15.6")
+    }
+
+    /// Word (autoSpaceDE/autoSpaceDN on unless switched off): a quarter of the size between East Asian text and Latin
+    /// letters or digits. "日本" is 11 pt wide here (11 pt text), so "Hello" starts 13.75 pt after it, or 11 without.
+    func testEastAsianTextIsSpacedFromLatinAndDigits() throws {
+        func start(_ style: ParagraphStyle, _ latinText: String) throws -> Double {
+            let collection = try FontCollection.empty
+                .add(try FontFace.load(PdfHalloFont.build(name: "LatinSans", [(code("H"), 3), (code("e"), 4), (code("l"), 5), (code("o"), 6), (code("1"), 3)])))
+                .add(try kanji())
+            let source = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: [
+                Paragraph(inlines: [try TextRun(text: japanese + latinText, eastAsianFontFamily: "KanjiSans")], style: style)])],
+                defaults: try DocumentDefaults(fontFamily: "LatinSans", fontSize: Length(points: 11)))
+            let xs = try numbers(try contentOf(source, collection), #"(-?[\d.]+) (-?[\d.]+) Td"#, 1)
+            return xs[1] - xs[0]
+        }
+        XCTAssertEqual(try start(.default, "Hello"), 13.75, accuracy: 0.01, "a quarter of the size between Japanese and Latin text")
+        XCTAssertEqual(try start(try ParagraphStyle(eastAsianLatinSpacing: false), "Hello"), 11, accuracy: 0.01, "off with autoSpaceDE = 0")
+        XCTAssertEqual(try start(.default, "1"), 13.75, accuracy: 0.01, "also before a digit")
+        XCTAssertEqual(try start(try ParagraphStyle(eastAsianDigitSpacing: false), "1"), 11, accuracy: 0.01, "off with autoSpaceDN = 0")
+
+        let off = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: [
+            Paragraph(inlines: [TextRun(text: "x")], style: try ParagraphStyle(eastAsianLatinSpacing: false, eastAsianDigitSpacing: false))])])
+        var docx: [UInt8] = []
+        _ = try DocxDocumentWriter.write(off, to: &docx)
+        var odt: [UInt8] = []
+        _ = try OdtDocumentWriter.write(off, to: &odt)
+        for (format, read) in [("DOCX", try DocxDocumentReader.read(docx).document), ("ODT", try OdtDocumentReader.read(odt).document)] {
+            let style = try XCTUnwrap(read.sections[0].blocks[0] as? Paragraph).style
+            XCTAssertEqual(style.eastAsianLatinSpacing, false, "\(format): the switched-off spacing is read back")
+            XCTAssertEqual(style.eastAsianDigitSpacing, false)
+        }
+    }
 }

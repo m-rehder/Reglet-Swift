@@ -410,6 +410,9 @@ enum DocxContentWriter {
             writer.endElement()
         }
 
+        // Word takes a missing w:autoSpaceDE/w:autoSpaceDN as on: only an explicit off is written (schema order: before bidi).
+        if let latin = style.eastAsianLatinSpacing, latin != (base?.eastAsianLatinSpacing ?? true) { writeToggle(writer, "autoSpaceDE", latin) }
+        if let digits = style.eastAsianDigitSpacing, digits != (base?.eastAsianDigitSpacing ?? true) { writeToggle(writer, "autoSpaceDN", digits) }
         if overrides(style.rightToLeft, base?.rightToLeft) { writeToggle(writer, "bidi", style.rightToLeft) }
 
         // An unset spacing inherits; compact paragraphs (lists, cells, headers/footers) state an

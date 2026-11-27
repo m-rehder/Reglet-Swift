@@ -40,6 +40,12 @@ public struct ParagraphStyle: Hashable, Sendable {
     /// `w:widowControl` is on; false splits a paragraph exactly where the room ends. DOCX writes it as `w:widowControl`,
     /// ODT as `fo:widows`/`fo:orphans`.
     public package(set) var widowControl: Bool?
+    /// Room between East Asian text (Han, kana, Hangul) and Latin letters, as Word's `w:autoSpaceDE`: a quarter of the
+    /// font size, as in "パーツ No.". nil means on, as in Word; false sets the text without it.
+    public package(set) var eastAsianLatinSpacing: Bool?
+    /// Room between East Asian text and digits, as Word's `w:autoSpaceDN` ("1 個"); nil means on, as in Word; false sets
+    /// the text without it.
+    public package(set) var eastAsianDigitSpacing: Bool?
     /// Tab stops; nil inherits, an empty list clears inherited stops.
     public package(set) var tabStops: [TabStop]?
     /// Right-to-left paragraph direction; nil inherits, false is an explicit left-to-right.
@@ -116,6 +122,8 @@ public struct ParagraphStyle: Hashable, Sendable {
         keepTogether: Bool? = nil,
         pageBreakBefore: Bool? = nil,
         widowControl: Bool? = nil,
+        eastAsianLatinSpacing: Bool? = nil,
+        eastAsianDigitSpacing: Bool? = nil,
         tabStops: [TabStop]? = nil,
         rightToLeft: Bool? = nil,
         linkedStyleName: String? = nil,
@@ -160,6 +168,8 @@ public struct ParagraphStyle: Hashable, Sendable {
         self.keepTogether = keepTogether
         self.pageBreakBefore = pageBreakBefore
         self.widowControl = widowControl
+        self.eastAsianLatinSpacing = eastAsianLatinSpacing
+        self.eastAsianDigitSpacing = eastAsianDigitSpacing
         self.tabStops = tabStops
         self.rightToLeft = rightToLeft
         self.linkedStyleName = linkedStyleName
