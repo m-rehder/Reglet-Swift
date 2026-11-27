@@ -1,10 +1,10 @@
 # Release notes
 
-## 1.7.14
+## 1.7.15
 
-The Swift port follows Reglet 1.7.14 (.NET): every change since 1.0.0 is ported, including the readers (DOCX, ODT,
+The Swift port follows Reglet 1.7.15 (.NET): every change since 1.0.0 is ported, including the readers (DOCX, ODT,
 PDF, HTML), comments and tracked changes, charts, barcodes, form fields, formulas, signatures, workbooks, East Asian
-fonts with fallback fonts, TrueType collections and Word's table, line and widow rules. See the
+fonts with fallback fonts, TrueType collections and Word's table, line and widow rules. It builds and tests on macOS and Linux. See the
 [.NET release notes](https://github.com/m-rehder/Reglet/blob/main/docs/release-notes.md) for the changes in detail.
 
 ## 1.0.0
