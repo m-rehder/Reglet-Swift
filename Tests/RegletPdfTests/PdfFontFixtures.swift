@@ -244,7 +244,7 @@ enum PdfHalloFont {
     }
 
     /// A small font with its own name and character map (glyph ids 1 to 6).
-    static func build(name family: String, _ characters: [(code: Int, glyph: UInt16)]) -> [UInt8] {
+    static func build(name family: String, _ characters: [(code: Int, glyph: UInt16)], codePages: UInt32? = nil) -> [UInt8] {
         let count = 7
         var glyf: [UInt8] = []
         var offsets: [UInt32] = [0]
@@ -262,7 +262,7 @@ enum PdfHalloFont {
         var head = PdfSyntheticTrueTypeFont.head(unitsPerEm: 1000, xMin: 0, yMin: 0, xMax: 500, yMax: 800)
         SyntheticWrite.u16(&head, 50, 1) // indexToLocFormat = long
         let metrics = Array(repeating: (advance: UInt16(500), lsb: Int16(0)), count: count)
-        let tables: [(tag: String, data: [UInt8])] = [
+        var tables: [(tag: String, data: [UInt8])] = [
             ("head", head),
             ("hhea", PdfSyntheticTrueTypeFont.hhea(ascender: 800, descender: -200, lineGap: 0, numberOfHMetrics: UInt16(count))),
             ("maxp", PdfSyntheticTrueTypeFont.maxp(numGlyphs: UInt16(count))),
@@ -272,6 +272,16 @@ enum PdfHalloFont {
             ("glyf", glyf),
             ("loca", loca),
         ]
+        if let codePages {
+            // OS/2 version 1: Windows ascent 900, descent 300 and the code pages.
+            var os2 = [UInt8](repeating: 0, count: 86)
+            SyntheticWrite.u16(&os2, 0, 1)
+            SyntheticWrite.u16(&os2, 4, 400)
+            SyntheticWrite.u16(&os2, 74, 900)
+            SyntheticWrite.u16(&os2, 76, 300)
+            SyntheticWrite.u32(&os2, 78, codePages)
+            tables.append(("OS/2", os2))
+        }
         return PdfSyntheticTrueTypeFont.build(tables)
     }
 

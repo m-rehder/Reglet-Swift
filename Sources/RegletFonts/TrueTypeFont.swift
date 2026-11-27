@@ -53,6 +53,13 @@ package final class TrueTypeFont {
     package let isItalic: Bool
     /// Embedding rights per OS/2 `fsType` (0 if the table is missing: installable).
     package let embeddingFlags: UInt16
+    /// OS/2 `usWinAscent` and `usWinDescent` (both positive), or 0 when the table lacks them.
+    package let winAscent: Int
+    /// See `winAscent`.
+    package let winDescent: Int
+    /// Whether the font is for East Asian text: its OS/2 `ulCodePageRange1` names a Japanese, Chinese or Korean code
+    /// page (bits 17 to 21).
+    package let isEastAsian: Bool
 
     package var tableTags: [String] { Array(tables.keys) }
 
@@ -108,15 +115,26 @@ package final class TrueTypeFont {
         var fsSelection = 0
         var weight = (macStyle & 0x1) != 0 ? 700 : 400
         var embedding: UInt16 = 0
+        var windows = (0, 0)
+        var eastAsian = false
         if let os2 = tables["OS/2"] {
             // Version 0 is 78 bytes long; it is read up to fsSelection (offset 62).
             try Self.requireLength(os2, "OS/2", 64)
             weight = Int(Self.readU16(data, os2.offset + 4))
             embedding = Self.readU16(data, os2.offset + 8)
             fsSelection = Int(Self.readU16(data, os2.offset + 62))
+            if os2.length >= 78 {
+                windows = (Int(Self.readU16(data, os2.offset + 74)), Int(Self.readU16(data, os2.offset + 76)))
+            }
+            // Version 1 adds the code page ranges.
+            if os2.length >= 86, Self.readU16(data, os2.offset) >= 1 {
+                eastAsian = Self.readU32(data, os2.offset + 78) & 0x003E_0000 != 0
+            }
         }
         weightClass = weight
         embeddingFlags = embedding
+        (winAscent, winDescent) = windows
+        isEastAsian = eastAsian
 
         isBold = (fsSelection & 0x20) != 0 || (macStyle & 0x1) != 0 || weightClass >= 600
         isItalic = (fsSelection & 0x201) != 0 || (macStyle & 0x2) != 0

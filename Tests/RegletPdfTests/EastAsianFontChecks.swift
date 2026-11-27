@@ -173,4 +173,27 @@ final class EastAsianFontChecks: XCTestCase {
         XCTAssertEqual(try FontFace.load(broken).familyName, "LatinSans")
         XCTAssertEqual(try FontFace.load(broken, familyName: "LatinSans").familyName, "LatinSans", "loading one font copies out only that one")
     }
+
+    /// Word: a line set in an East Asian font (a CJK code page in OS/2) is 1.3 times the font's Windows ascent and
+    /// descent high (1.3 × 1200/1000 × 10 pt = 15.6 pt); without the code page the font keeps its hhea line.
+    func testEastAsianLinesAreAsHighAsInWord() throws {
+        func pitch(_ codePages: UInt32) throws -> Double {
+            let face = try FontFace.load(PdfHalloFont.build(name: "AsiaSans", [(code("日"), 1), (code("本"), 2)], codePages: codePages))
+            let style = try ParagraphStyle(spaceBefore: .zero, spaceAfter: .zero)
+            let blocks: [Block] = try (0..<2).map { _ in Paragraph(inlines: [try TextRun(text: japanese, eastAsianFontFamily: "AsiaSans")], style: style) }
+            let source = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: blocks)],
+                                              defaults: try DocumentDefaults(fontFamily: "LatinSans", fontSize: Length(points: 10)))
+            var options = PdfWriteOptions.default
+            options.fontCollection = try FontCollection.empty.add(try latin()).add(face)
+            var pdf: [UInt8] = []
+            _ = try PdfDocumentWriter.write(source, to: &pdf, options: options)
+            let content = PdfStreams.decompressEach(pdf).first { $0.contains(" Tf") } ?? ""
+            let ys = try NSRegularExpression(pattern: #"(-?[\d.]+) (-?[\d.]+) Td"#)
+                .matches(in: content, range: NSRange(content.startIndex..., in: content))
+                .map { Double(content[Range($0.range(at: 2), in: content)!])! }
+            return ys[0] - ys[1]
+        }
+        XCTAssertEqual(try pitch(1 << 18), 15.6, accuracy: 0.01, "an East Asian font's line is 1.3 times its Windows height")
+        XCTAssertEqual(try pitch(1), 10, accuracy: 0.01, "without a CJK code page the font keeps its hhea line")
+    }
 }
