@@ -395,10 +395,11 @@ final class PdfPageRenderer {
 
     /// Registers an SVG gradient as an axial or radial shading and returns its resource name.
     func registerSvgGradient(_ gradient: SvgGradient) -> String {
-        let key = (gradient.radial ? "radial:" : "linear:") + gradient.coordinates.map { "\($0)" }.joined(separator: ",")
-            + ":" + gradient.stops.map { "\($0.offset):\($0.color)" }.joined(separator: ",")
-            + (gradient.extend ? "" : ":clip")
-            + (gradient.samples.map { ":s" + $0.map { "\($0)" }.joined() } ?? "")
+        // Built in parts: one long concatenation is too much for the type checker of older Swift versions on Linux.
+        let coordinates: String = gradient.coordinates.map { "\($0)" }.joined(separator: ",")
+        let stops: String = gradient.stops.map { "\($0.offset):\($0.color)" }.joined(separator: ",")
+        let samples: String = gradient.samples.map { ":s" + $0.map { "\($0)" }.joined() } ?? ""
+        let key = (gradient.radial ? "radial:" : "linear:") + coordinates + ":" + stops + (gradient.extend ? "" : ":clip") + samples
         if let existing = svgShadings[key] { return existing }
         let objectNumber = file.reserveObject()
         var functionObject: Int?
