@@ -208,8 +208,10 @@ package struct MathLayout {
                 line(Double(i) * 0.35 * w, [(0.88, 0.88), (0.78, 0.98), (0.65, 0.97), (0.57, 0.85), (0.5, 0.55), (0.43, 0.15), (0.35, 0.03), (0.22, 0.02), (0.12, 0.12)])
             }
             if op == "∮" {
-                line(0, (0..<13).map { k in
-                    (0.5 + 0.45 * cos(Double(k) * Double.pi / 6), 0.45 + 0.1 * sin(Double(k) * Double.pi / 6) * 1.8)
+                // A ring around the stem; the angle in its own value keeps the type checker fast on Linux.
+                line(0, (0..<13).map { (k: Int) -> (Double, Double) in
+                    let angle = Double(k) * Double.pi / 6
+                    return (0.5 + 0.45 * cos(angle), 0.45 + 0.1 * sin(angle) * 1.8)
                 })
             }
         }
