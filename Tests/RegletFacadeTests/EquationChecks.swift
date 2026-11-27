@@ -113,13 +113,13 @@ final class EquationChecks: XCTestCase {
     func testDrawsInTableCells() throws {
         // A formula and a diagram in table cells are drawn (they were left out with a warning).
         let table = try TableBlock(rows: [TableRow(cells: [
-            TableCell(blocks: [try quadratic()]), TableCell(blocks: [try DiagramChecks().sample()]),
+            TableCell(blocks: [try quadratic()]), TableCell(blocks: [try DiagramChecks.sample()]),
         ])])
         let (pdf, warnings) = try write(try PortableDocument(DocumentMetadata(), sections: [Section(blocks: [table])]), .pdf)
         XCTAssertFalse(warnings.contains { $0.contains("not rendered") }, warnings.joined(separator: " | "))
         let read = try PdfDocumentReader.read(pdf)
-        let text = read.document.sections.flatMap(\.blocks).compactMap { $0 as? Paragraph }
-            .flatMap(\.inlines).compactMap { ($0 as? TextRun)?.text }.joined()
+        let text = read.document.sections.flatMap { (section: Section) in section.blocks }.compactMap { $0 as? Paragraph }
+            .flatMap { (paragraph: Paragraph) in paragraph.inlines }.compactMap { ($0 as? TextRun)?.text }.joined()
         XCTAssertTrue(text.contains("Verarbeiten"), text)
         XCTAssertTrue(String(decoding: pdf, as: UTF8.self).contains("/S /Formula"))
 

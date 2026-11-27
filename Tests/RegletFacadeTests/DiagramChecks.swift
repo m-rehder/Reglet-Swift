@@ -14,8 +14,14 @@ final class DiagramChecks: XCTestCase {
         try FlowNode(id: id, kind: kind, text: text, x: p(x), y: p(y), width: p(w), height: p(h))
     }
 
-    func sample() throws -> Diagram {
-        try Diagram(
+    /// A static helper: on Linux a test case cannot be created outside XCTest.
+    static func sample() throws -> Diagram {
+        func p(_ points: Double) throws -> Length { try Length(points: points) }
+        func node(_ id: String, _ kind: FlowNodeKind, _ text: String, _ x: Double, _ y: Double,
+                  _ w: Double = 120, _ h: Double = 44) throws -> FlowNode {
+            try FlowNode(id: id, kind: kind, text: text, x: p(x), y: p(y), width: p(w), height: p(h))
+        }
+        return try Diagram(
             width: p(400), height: p(330),
             nodes: [
                 node("start", .terminator, "Start", 140, 0),
@@ -38,7 +44,7 @@ final class DiagramChecks: XCTestCase {
 
     private func document() throws -> PortableDocument {
         try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: [
-            Paragraph(TextRun(text: "Vorher")), try sample(), Paragraph(TextRun(text: "Nachher")),
+            Paragraph(TextRun(text: "Vorher")), try Self.sample(), Paragraph(TextRun(text: "Nachher")),
         ])])
     }
 
@@ -66,7 +72,7 @@ final class DiagramChecks: XCTestCase {
     }
 
     func testRoutesConnectors() throws {
-        let diagram = try sample()
+        let diagram = try Self.sample()
         let freeforms = diagram.shapes.filter { $0.shape.kind == .freeform }.count
         XCTAssertEqual(freeforms, 4 + 6 + 6)
         XCTAssertEqual(diagram.shapes.filter { $0.shape.kind == .textBox && $0.shape.fill == nil }.count, 4 + 2)
@@ -93,7 +99,7 @@ final class DiagramChecks: XCTestCase {
         let docx = try write(doc, .docx)
         let xml = try part(docx, "word/document.xml")
         XCTAssertTrue(xml.contains("<wpg:wgp") && xml.contains("wpg:grpSpPr"))
-        XCTAssertEqual(xml.components(separatedBy: "<wps:wsp").count - 1, try sample().shapes.count)
+        XCTAssertEqual(xml.components(separatedBy: "<wps:wsp").count - 1, try Self.sample().shapes.count)
         XCTAssertTrue(xml.contains("<wp:extent ") && !xml.contains("<a:extent"), "Word rejects a:extent in wp:inline")
         XCTAssertTrue(xml.contains("Ablauf der Eingabeprüfung"))
 
