@@ -13,8 +13,9 @@ enum OoxmlSchemas {
 
     /// The embedded `.xsd` files by name, in name order.
     static let schemaFiles: [(name: String, bytes: [UInt8])] = {
-        let urls = Bundle.module.urls(forResourcesWithExtension: "xsd", subdirectory: "Schemas") ?? []
-        return urls.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { url in
+        // Paths, not URLs: on Linux, Foundation's `urls(forResourcesWithExtension:)` gives `NSURL`s.
+        let paths = Bundle.module.paths(forResourcesOfType: "xsd", inDirectory: "Schemas")
+        return paths.map { URL(fileURLWithPath: $0) }.sorted { $0.lastPathComponent < $1.lastPathComponent }.compactMap { url in
             (try? Data(contentsOf: url)).map { (url.lastPathComponent, Array($0)) }
         }
     }()

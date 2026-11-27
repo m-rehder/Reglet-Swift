@@ -953,7 +953,8 @@ final class PdfBlockRenderer {
                 (wrapLeft, wrapRight) = (0, 0)
             }
             // In a line of exact height, Word sets the baseline at a fixed share of it.
-            let baseline = page.cursor - (style.lineSpacing.flatMap(Self.exactLineAscent) ?? lineAscentOf(line, defaultFont, fontSize))
+            let baseline = page.cursor - (style.lineSpacing.flatMap(Self.exactLineAscent)
+                ?? lineAscentOf(line, defaultFont, fontSize) + Self.atLeastExtra(style.lineSpacing, lineHeightOf(line, defaultFont, fontSize)))
             if !line.isEmpty { page.writeLineNumber(baseline, defaults.fontSize.points) }
             if firstLine, let marker {
                 // AJ04: the number or the bullet may have its own color and weight.
@@ -1020,6 +1021,13 @@ final class PdfBlockRenderer {
 
     /// Word sets the baseline of a line of exact height at four fifths of it, whatever the size of its text: lines of
     /// 21 pt with 6 pt and 10 pt Arial both have their baseline 16.8 pt below the top of the line. Nil for other rules.
+    /// The room a minimum line height (`.atLeast`) adds to a line: Word puts it above the text, so the baseline sits at
+    /// the foot of the line as without the minimum.
+    static func atLeastExtra(_ spacing: LineSpacing?, _ naturalHeight: Double) -> Double {
+        guard let spacing, spacing.rule == .atLeast else { return 0 }
+        return max(0, spacing.height.points - naturalHeight)
+    }
+
     static func exactLineAscent(_ spacing: LineSpacing) -> Double? {
         spacing.rule == .exactly ? 0.8 * spacing.height.points : nil
     }

@@ -397,6 +397,25 @@ final class FieldAndTableFixChecks: XCTestCase {
         XCTAssertEqual((cell["LINEA"] ?? 0) - (cell["LINEB"] ?? 0), 21, accuracy: 0.01, "in a cell as well")
     }
 
+    /// Word: a line of at least 30 pt with smaller text puts the extra room above the text; the baseline sits at the foot
+    /// of the line, and the lines are 30 pt apart.
+    func testMinimumLineHeightAddsRoomAboveTheText() throws {
+        func lines(_ spacing: LineSpacing?, inCell: Bool) throws -> [String: Double] {
+            let paragraph = Paragraph(inlines: [try TextRun(text: "LINEA\nLINEB", bold: true)],
+                                      style: try ParagraphStyle(spaceBefore: .zero, lineSpacing: spacing))
+            let block: Block = inCell ? try TableBlock(rows: [try TableRow(cells: [try TableCell(blocks: [paragraph])])]) : paragraph
+            return try baselines(try document(try Section(blocks: [block], margins: PageMargins(Length(points: 50)))))
+        }
+        for inCell in [false, true] {
+            let plain = try lines(nil, inCell: inCell)
+            let natural = (plain["LINEA"] ?? 0) - (plain["LINEB"] ?? 0)
+            let atLeast = try lines(try LineSpacing.atLeast(Length(points: 30)), inCell: inCell)
+            XCTAssertEqual((plain["LINEA"] ?? 0) - (atLeast["LINEA"] ?? 0), 30 - natural, accuracy: 0.01,
+                           "in a cell \(inCell): the first baseline moves down by the extra room")
+            XCTAssertEqual((atLeast["LINEA"] ?? 0) - (atLeast["LINEB"] ?? 0), 30, accuracy: 0.01, "in a cell \(inCell): 30 pt apart")
+        }
+    }
+
     /// Word: a 9 pt run in a 10 pt document; the row is as high as the 9 pt line, not as the 10 pt mark (.NET 10ac5b4).
     func testRowLineHeightComesFromTheRuns() throws {
         let arial = try DocumentDefaults(fontFamily: "Arial", fontSize: Length(points: 10))

@@ -471,11 +471,12 @@ extension PdfBlockRenderer {
         character.isWhitespace && character != "\u{00A0}" && character != "\u{2007}" && character != "\u{202F}"
     }
 
-    /// A line may break before `index` after a hyphen inside a word, as Word does: "UP-|Kombination", "A4-|Blatt", and
-    /// unlike UAX #14 (HY × NU) also before a digit: "9170-|2", "12-12-|2022". Never after a hyphen that starts a word
-    /// ("-5") or in "--".
+    /// A line may break before `index` after a hyphen inside a word, as Word does: "UP-|Kombination", and unlike
+    /// UAX #14 also before a digit or a slash: "9170-|2", "Staub-|/Putzschutz". Never after a hyphen that starts a word
+    /// ("-5"), in "--", or before a space or a mark that cannot start a line ("Staub-, Putz").
     static func isBreakAfterHyphen(_ characters: [Character], _ index: Int) -> Bool {
-        index >= 2 && (characters[index].isLetter || characters[index].isNumber)
+        index >= 2 && !isBreakingSpace(characters[index])
+            && !"-\u{2010},.;:!?)]}\"'»›%\u{00AD}".contains(characters[index])
             && (characters[index - 1] == "\u{2010}"
                 || (characters[index - 1] == "-" && (characters[index - 2].isLetter || characters[index - 2].isNumber)))
     }

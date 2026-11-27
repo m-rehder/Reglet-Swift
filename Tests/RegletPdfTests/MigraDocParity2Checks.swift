@@ -96,6 +96,24 @@ final class MigraDocParity2Checks: XCTestCase {
         }
     }
 
+    /// Word: a row whose paragraphs keep with the next moves to the next page with the next row when that one no longer
+    /// fits; without keepNext the row stays alone at the foot of the page.
+    func testKeepNextRowMovesWithTheNextRow() throws {
+        func pageOfTitle(_ keepNext: Bool) throws -> Int? {
+            let spacer = Paragraph(inlines: [TextRun(text: "top")], style: try ParagraphStyle(
+                spaceBefore: .zero, spaceAfter: .zero, lineSpacing: LineSpacing.exactly(Length(points: PageSize.a4.height.points - 144 - 20))))
+            func row(_ text: String, _ keep: Bool) throws -> TableRow {
+                try TableRow(cells: [try TableCell(blocks: [Paragraph(inlines: [TextRun(text: text)],
+                    style: try ParagraphStyle(spaceBefore: .zero, spaceAfter: .zero, keepWithNext: keep ? true : nil))])])
+            }
+            let table = try TableBlock(rows: [try row("TITLE", keepNext), try row("ITEM", false)])
+            let section = try Section(blocks: [spacer, table], margins: PageMargins(Length(points: 72)))
+            return try pages(try document(section)).firstIndex { $0.contains { $0.text == "TITLE" } }
+        }
+        XCTAssertEqual(try pageOfTitle(true), 1, "a keepNext row moves to the next page with the next row")
+        XCTAssertEqual(try pageOfTitle(false), 0, "without keepNext it stays at the foot of the page")
+    }
+
     func testWidowControlSurvivesDocxAndOdt() throws {
         let source = try document(try Section(blocks: [
             Paragraph(inlines: [TextRun(text: "off")], style: try ParagraphStyle(widowControl: false)),
@@ -150,6 +168,11 @@ final class MigraDocParity2Checks: XCTestCase {
 
         // A minus before a number and a hyphen at the start of a word stay with what follows.
         XCTAssertTrue(try cell("Temperatur zwischen aaaaaaaaaaaaaaaaa -5 und +5 Grad").contains { $0.text == "-5" }, "'-5' is not split")
+        // Word also breaks after a hyphen before a slash: "Staub-" / "/Putzschutzabdeckung.".
+        let slash = try cell("Kabel und weitere Staub-/Putzschutzabdeckung.")
+        let head = try XCTUnwrap(slash.firstIndex { $0.text == "Staub-" }, "\(slash.map(\.text))")
+        XCTAssertEqual(slash[head + 1].text, "/Putzschutzabdeckung.")
+        XCTAssertLessThan(slash[head + 1].y, slash[head].y - 5, "the line breaks after 'Staub-' before the slash")
         // Word also breaks after a hyphen before a digit: "DIN EN ISO 9170-" / "2", "12-12-" / "2022".
         let dates = try cell("Daten " + Array(repeating: "12-12-2022", count: 6).joined(separator: "-"))
         let last = try XCTUnwrap(dates.last)

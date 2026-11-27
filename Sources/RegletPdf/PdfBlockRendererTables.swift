@@ -83,6 +83,12 @@ struct PdfRowLayout {
     }
 
     /// How far an inline image in the line moves its baseline down, below the row's ascent.
+    /// The height of the first piece of a row that may split: its first line in every cell.
+    var firstPieceHeight: Double {
+        let first = cells.filter { !$0.spanned && !$0.lines.isEmpty }.map { heightOf($0.lines[0]) + 2 * $0.padY }.max() ?? 0
+        return borderTop + max(max(minHeight, lineHeight + 2 * padY), first)
+    }
+
     func imageRise(_ line: PdfCellLine) -> Double { imageExtra(line, PdfBlockRenderer.atomAscent, ascent) }
 
     // As in a paragraph, an image line is as high as its image needs and its baseline as low.
@@ -299,6 +305,19 @@ extension PdfBlockRenderer {
         for index in result.indices where table.rows[index].keepTogether && result[index].naturalHeight <= page.height {
             // A row kept together moves whole to the next page, if a page can hold it.
             result[index].keepHeight = max(result[index].keepHeight, result[index].naturalHeight)
+        }
+        // As in Word, a row with a paragraph that keeps with the next (keepNext, or a heading) moves to the next page
+        // together with the start of the next row; from the end, so a chain of such rows moves as one.
+        for index in stride(from: result.count - 2, through: 0, by: -1) {
+            let keeps = table.rows[index].cells.contains { cell in
+                cell.blocks.contains { block in
+                    block is Heading || ((block as? Paragraph).map { styleOf($0).keepWithNext == true } ?? false)
+                }
+            }
+            guard keeps else { continue }
+            let next = result[index + 1]
+            let total = result[index].naturalHeight + (next.keepHeight > 0 ? next.keepHeight : min(next.naturalHeight, next.firstPieceHeight))
+            if total <= page.height { result[index].keepHeight = max(result[index].keepHeight, total) }
         }
         return result
     }
@@ -812,7 +831,7 @@ extension PdfBlockRenderer {
                     }
                     let cellMirror: Double? = atoms.first?.rightToLeft == true
                         ? 2 * (cellX + cell.padX) + innerWidth : nil
-                    try writeAtoms(atoms, lineX, y - line.before - (line.spacing.flatMap(Self.exactLineAscent) ?? row.ascent) - row.imageRise(line), justifyExtra, line.tabStops,
+                    try writeAtoms(atoms, lineX, y - line.before - (line.spacing.flatMap(Self.exactLineAscent) ?? row.ascent + Self.atLeastExtra(line.spacing, row.lineHeight)) - row.imageRise(line), justifyExtra, line.tabStops,
                                    mirrorAxis: cellMirror, tabOrigin: cellX + cell.padX)
                     y -= row.heightOf(line)
                 } else {
