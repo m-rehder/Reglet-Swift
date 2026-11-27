@@ -1,0 +1,20 @@
+{
+  "declaration": "Shipped Reglet (Swift) targets use only the Swift standard library and Foundation: no package dependencies, no native libraries, no bundled font files.",
+  "shippedTargets": [
+    "Sources/RegletCore",
+    "Sources/RegletXml",
+    "Sources/RegletCrypto",
+    "Sources/RegletFonts",
+    "Sources/RegletHyphenation",
+    "Sources/RegletOdt",
+    "Sources/RegletDocx",
+    "Sources/RegletPdf",
+    "Sources/RegletHtml",
+    "Sources/RegletXlsx",
+    "Sources/RegletValidation",
+    "Sources/Reglet"
+  ],
+  "forbiddenReferences": [".package(", ".binaryTarget("],
+  "allowedLibrary": "Foundation, Swift standard library",
+  "bundledFonts": false
+}

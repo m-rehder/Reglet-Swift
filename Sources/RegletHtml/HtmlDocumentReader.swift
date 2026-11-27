@@ -1,0 +1,530 @@
+import Foundation
+import RegletCore
+
+/// Reads HTML into the content model (ADR-0032): a tolerant subset reader. It maps text, headings,
+/// lists, tables, images from `data:` URIs and links; it never fetches anything and drops scripts
+/// and styles.
+public enum HtmlDocumentReader {
+    /// Reads the HTML bytes.
+    public static func read(_ input: [UInt8], isCancelled: @escaping () -> Bool = { false }) throws -> ReadResult {
+        try ReaderGuard.run("HTML") {
+            if isCancelled() { throw RegletError.write("The read operation was cancelled.") }
+            let warnings = HtmlWarnings()
+            let html = HtmlEncoding.decode(input) { warnings.add($0) }
+            let root = try HtmlParser.parse(html)
+            return try HtmlConverter(warnings, isCancelled).convert(root)
+        }
+    }
+}
+
+final class HtmlWarnings {
+    var items: [ReadWarning] = []
+
+    func add(_ message: String) {
+        if !items.contains(where: { $0.message == message }) { items.append(ReadWarning(message)) }
+    }
+}
+
+/// Finds the character set of an HTML byte stream: a byte order mark, then a meta tag in the first 1,024 bytes.
+enum HtmlEncoding {
+    static func decode(_ bytes: [UInt8], warn: (String) -> Void) -> String {
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            return String(decoding: bytes[3...], as: UTF8.self)
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE { return utf16(bytes[2...], bigEndian: false) }
+        if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF { return utf16(bytes[2...], bigEndian: true) }
+
+        let head = Array(bytes.prefix(1024))
+        let pattern = Array("charset".utf8)
+        var index = -1
+        var i = 0
+        while i + pattern.count <= head.count {
+            var match = true
+            for k in 0..<pattern.count {
+                var b = head[i + k]
+                if b >= 65 && b <= 90 { b += 32 }
+                if b != pattern[k] { match = false; break }
+            }
+            if match { index = i; break }
+            i += 1
+        }
+        if index >= 0 {
+            var start = index + pattern.count
+            while start < head.count && (head[start] == 61 || head[start] == 32 || head[start] == 34 || head[start] == 39) { start += 1 }
+            var end = start
+            while end < head.count && (isLetterOrDigit(head[end]) || head[end] == 45 || head[end] == 95) { end += 1 }
+            let name = String(head[start..<end].map { Character(Unicode.Scalar($0)) })
+            switch name.lowercased() {
+            case "utf-8", "utf8", "":
+                break
+            case "iso-8859-1", "latin1", "windows-1252", "cp1252", "us-ascii", "ascii":
+                return windows1252(bytes)
+            case "utf-16", "utf-16le":
+                return utf16(bytes[...], bigEndian: false)
+            case "utf-16be":
+                return utf16(bytes[...], bigEndian: true)
+            default:
+                warn("HTML: the character set '\(name)' is not known; the file is read as UTF-8.")
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// `char.IsLetterOrDigit` on a Latin-1 character.
+    private static func isLetterOrDigit(_ b: UInt8) -> Bool {
+        if b < 128 { return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+        return Character(Unicode.Scalar(b)).isLetter || Character(Unicode.Scalar(b)).isNumber
+    }
+
+    private static func utf16(_ bytes: ArraySlice<UInt8>, bigEndian: Bool) -> String {
+        let b = Array(bytes)
+        var units: [UInt16] = []
+        var i = 0
+        while i + 1 < b.count {
+            units.append(bigEndian ? UInt16(b[i]) << 8 | UInt16(b[i + 1]) : UInt16(b[i + 1]) << 8 | UInt16(b[i]))
+            i += 2
+        }
+        return String(decoding: units, as: UTF16.self)
+    }
+
+    private static let cp1252High: [UInt16] = [
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    ]
+
+    private static func windows1252(_ bytes: [UInt8]) -> String {
+        String(decoding: bytes.map { $0 >= 0x80 && $0 <= 0x9F ? cp1252High[Int($0) - 0x80] : UInt16($0) }, as: UTF16.self)
+    }
+}
+
+/// Walks the parsed tree and builds the blocks.
+final class HtmlConverter {
+    private static let bulletList = "html-bullet"
+    private static let numberList = "html-number"
+    private static let baseSize = 11.0
+    private static let blockTags: Set<String> = [
+        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "pre", "blockquote", "hr", "center", "section",
+        "article", "aside", "header", "footer", "nav", "main", "figure", "figcaption", "address", "form", "fieldset", "dl", "dt", "dd",
+        "details", "summary", "li", "body", "html",
+    ]
+    private static let skipped: Set<String> = ["script", "style", "head", "noscript", "template", "meta", "link", "title"]
+    private static let embedded: Set<String> = ["iframe", "object", "embed", "video", "audio", "canvas", "svg", "math", "map"]
+    private static let formControls: Set<String> = ["input", "select", "textarea", "button", "datalist"]
+
+    private let warnings: HtmlWarnings
+    private let isCancelled: () -> Bool
+    private var blocks = 0
+    private var usesBullet = false
+    private var usesNumber = false
+    private var title: String?
+
+    init(_ warnings: HtmlWarnings, _ isCancelled: @escaping () -> Bool) {
+        self.warnings = warnings
+        self.isCancelled = isCancelled
+    }
+
+    private func warn(_ message: String) { warnings.add(message) }
+
+    func convert(_ root: HtmlNode) throws -> ReadResult {
+        title = Self.findTitle(root)
+        var output: [Block] = []
+        let builder = Builder(nil)
+        try flow(root, HtmlFormat(), builder, &output, 0)
+        try flush(builder, &output)
+        if output.isEmpty { output.append(Paragraph(TextRun(text: ""))) }
+
+        var numbering: [NumberingDefinition] = []
+        func levels(_ kind: ListKind) throws -> [NumberingLevel] {
+            try (0..<NumberingDefinition.maxLevels).map { _ in try NumberingLevel(kind: kind) }
+        }
+        if usesBullet { numbering.append(try NumberingDefinition(name: Self.bulletList, levels: levels(.bullet))) }
+        if usesNumber { numbering.append(try NumberingDefinition(name: Self.numberList, levels: levels(.number))) }
+
+        let document = try PortableDocument(
+            DocumentMetadata(title: title), sections: [Section(blocks: output)], numbering: numbering)
+        return ReadResult(document: document, warnings: warnings.items)
+    }
+
+    private static func findTitle(_ root: HtmlNode) -> String? {
+        var stack: [HtmlNode] = [root]
+        while let node = stack.popLast() {
+            if node.name == "title" {
+                let t = HtmlStyles.trim(collapse(node.textContent()))
+                return t.isEmpty ? nil : t
+            }
+            for child in node.children.reversed() { stack.append(child) }
+        }
+        return nil
+    }
+
+    /// The paragraph that is being built: its inlines, the open run and the images that follow it.
+    private final class Builder {
+        let style: ParagraphStyle?
+        var inlines: [Inline] = []
+        var images: [Block] = []
+        var runFormat: HtmlFormat?
+        var run = ""
+        var pendingSpace = false
+        /// How often the inlines were flushed into a paragraph (a block inside a link does that).
+        var flushes = 0
+
+        init(_ style: ParagraphStyle?) { self.style = style }
+
+        var hasContent: Bool { !inlines.isEmpty || !run.isEmpty }
+    }
+
+    private static func isSpace(_ s: Unicode.Scalar) -> Bool {
+        s == " " || s == "\t" || s == "\n" || s == "\r" || s == "\u{0C}"
+    }
+
+    private static func collapse(_ text: String) -> String {
+        var builder = String.UnicodeScalarView()
+        var space = false
+        for c in text.unicodeScalars {
+            if isSpace(c) { space = true; continue }
+            if space { builder.append(" "); space = false }
+            builder.append(c)
+        }
+        if space { builder.append(" ") }
+        return String(builder)
+    }
+
+    private func makeRun(_ text: String, _ format: HtmlFormat) throws -> TextRun {
+        try TextRun(
+            text: text,
+            bold: format.bold ? true : nil,
+            italic: format.italic ? true : nil,
+            underline: format.underline ? true : nil,
+            strikethrough: format.strike ? .single : nil,
+            baseline: format.baseline,
+            background: format.background,
+            fontFamily: format.family,
+            fontSize: try format.size.map { try Length(points: $0) },
+            color: format.color)
+    }
+
+    private func closeRun(_ builder: Builder) throws {
+        if !builder.run.isEmpty, let format = builder.runFormat {
+            builder.inlines.append(try makeRun(builder.run, format))
+        }
+        builder.run = ""
+        builder.runFormat = nil
+    }
+
+    private func append(_ builder: Builder, _ text: String, _ format: HtmlFormat) throws {
+        if text.isEmpty { return }
+        if builder.runFormat != nil && builder.runFormat != format { try closeRun(builder) }
+        builder.runFormat = format
+        builder.run += text
+    }
+
+    private func appendText(_ builder: Builder, _ raw: String, _ format: HtmlFormat) throws {
+        if format.preformatted {
+            let text = raw.replacingOccurrences(of: "\r\n", with: "\n", options: .literal)
+                .replacingOccurrences(of: "\r", with: "\n", options: .literal)
+                .replacingOccurrences(of: "\u{0C}", with: "", options: .literal)
+            try append(builder, text, format)
+            return
+        }
+
+        var text = String.UnicodeScalarView()
+        var last = builder.pendingSpace || !builder.hasContent
+        for c in raw.unicodeScalars {
+            let space = Self.isSpace(c)
+            if space && last { continue }
+            text.append(space ? " " : c)
+            last = space
+        }
+        builder.pendingSpace = last
+        try append(builder, String(text), format)
+    }
+
+    private func trimmedLast(_ builder: Builder) throws {
+        if let lastRun = builder.inlines.last as? TextRun, lastRun.text.hasSuffix(" ") {
+            var trimmed = lastRun.text
+            while trimmed.hasSuffix(" ") { trimmed.removeLast() }
+            builder.inlines.removeLast()
+            if !trimmed.isEmpty { builder.inlines.append(try copy(lastRun, trimmed)) }
+        }
+    }
+
+    private func flush(_ builder: Builder, _ output: inout [Block]) throws {
+        try closeRun(builder)
+        try trimmedLast(builder)
+        if !builder.inlines.isEmpty {
+            try count()
+            output.append(Paragraph(inlines: builder.inlines, style: builder.style ?? ParagraphStyle.default))
+        }
+        output.append(contentsOf: builder.images)
+        builder.inlines.removeAll()
+        builder.images.removeAll()
+        builder.pendingSpace = false
+        builder.flushes += 1
+    }
+
+    private func copy(_ run: TextRun, _ text: String) throws -> TextRun {
+        try TextRun(
+            text: text, bold: run.bold, italic: run.italic, underline: run.underline, strikethrough: run.strikethrough,
+            baseline: run.baseline, background: run.background, fontFamily: run.fontFamily, fontSize: run.fontSize,
+            color: run.color)
+    }
+
+    private func count() throws {
+        blocks += 1
+        if blocks > ResourceLimits.default.maxBlocks {
+            throw RegletError.validation("The HTML document has too many blocks.")
+        }
+    }
+
+    private func flow(_ node: HtmlNode, _ format: HtmlFormat, _ builder: Builder, _ output: inout [Block], _ listDepth: Int) throws {
+        if isCancelled() { throw RegletError.write("The read operation was cancelled.") }
+        ReaderGuard.ensureStack()
+        for child in node.children {
+            if child.isText {
+                try appendText(builder, child.text, format)
+                continue
+            }
+
+            let name = child.name!
+            if Self.skipped.contains(name) { continue }
+            if Self.embedded.contains(name) {
+                warn("HTML: <\(name)> is not mapped when reading.")
+                continue
+            }
+            if Self.formControls.contains(name) {
+                warn("HTML: form controls are not mapped when reading.")
+                continue
+            }
+            if name == "br" {
+                try append(builder, "\n", format)
+                builder.pendingSpace = true
+                continue
+            }
+            if name == "img" {
+                try readImage(child, format, builder)
+                continue
+            }
+            if Self.blockTags.contains(name) || name == "caption" {
+                try flush(builder, &output)
+                try block(child, format, &output, listDepth, builder.style)
+                continue
+            }
+
+            let inner = HtmlStyles.apply(format, child, Self.baseSize)
+            if name == "a", let href = child.attribute("href"), !href.isEmpty {
+                try closeRun(builder)
+                var start = builder.inlines.count
+                let flushes = builder.flushes
+                try flow(child, inner, builder, &output, listDepth)
+                try closeRun(builder)
+                // A block inside the link flushed the inlines before it: the link holds what follows the block.
+                if builder.flushes != flushes { start = 0 }
+                let linked = Array(builder.inlines[start...])
+                if !linked.isEmpty && ReaderGuard.isAllowedLinkTarget(href) {
+                    builder.inlines.removeSubrange(start...)
+                    builder.inlines.append(try Hyperlink(target: HtmlStyles.trim(href), inlines: linked))
+                } else if !linked.isEmpty {
+                    warn("HTML: a link with a disallowed target is read as text.")
+                }
+                continue
+            }
+
+            try flow(child, inner, builder, &output, listDepth)
+        }
+    }
+
+    private func block(_ element: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ listDepth: Int, _ outerStyle: ParagraphStyle?) throws {
+        let name = element.name!
+        let inner = HtmlStyles.apply(format, element, Self.baseSize)
+        let style = HtmlStyles.paragraph(of: element, outerStyle)
+        switch name {
+        case "h1", "h2", "h3", "h4", "h5", "h6":
+            let builder = Builder(nil)
+            try flow(element, inner, builder, &output, listDepth)
+            try closeRun(builder)
+            try trimmedLast(builder)
+            if !builder.inlines.isEmpty {
+                try count()
+                output.append(Heading(HeadingLevel(rawValue: Int(name.utf8.last! - 48))!, inlines: builder.inlines))
+            }
+            output.append(contentsOf: builder.images)
+        case "ul", "ol":
+            try readList(element, inner, &output, listDepth + 1)
+        case "table":
+            try readTable(element, inner, &output)
+        case "pre":
+            let builder = Builder(style)
+            var text = element.textContent()
+            if text.unicodeScalars.first == "\n" { text.unicodeScalars.removeFirst() }
+            var preformatted = inner
+            preformatted.preformatted = true
+            preformatted.family = inner.family ?? "Courier New"
+            while text.unicodeScalars.last == "\n" { text.unicodeScalars.removeLast() }
+            try append(builder, text, preformatted)
+            try flush(builder, &output)
+        case "hr":
+            warn("HTML: a horizontal rule is not mapped when reading.")
+        case "blockquote":
+            var quote = style ?? ParagraphStyle.default
+            quote.leftIndent = try Length(points: (style?.leftIndent?.points ?? 0) + 36)
+            try container(element, inner, quote, &output, listDepth)
+        case "center":
+            var centered = style ?? ParagraphStyle.default
+            centered.alignment = .center
+            try container(element, inner, centered, &output, listDepth)
+        case "dd":
+            var indented = style ?? ParagraphStyle.default
+            indented.leftIndent = try Length(points: 36)
+            try container(element, inner, indented, &output, listDepth)
+        default:
+            try container(element, inner, style, &output, listDepth)
+        }
+    }
+
+    private func container(_ element: HtmlNode, _ format: HtmlFormat, _ style: ParagraphStyle?, _ output: inout [Block], _ listDepth: Int) throws {
+        let builder = Builder(style)
+        try flow(element, format, builder, &output, listDepth)
+        try flush(builder, &output)
+    }
+
+    private func readList(_ list: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ level: Int) throws {
+        let ordered = list.name == "ol"
+        usesBullet = usesBullet || !ordered
+        usesNumber = usesNumber || ordered
+        var items: [ListItem] = []
+        for li in list.children where li.name == "li" {
+            let inner = HtmlStyles.apply(format, li, Self.baseSize)
+            var blocks: [Block] = []
+            let builder = Builder(HtmlStyles.paragraph(of: li, nil))
+            try flow(li, inner, builder, &blocks, level)
+            try flush(builder, &blocks)
+            if blocks.isEmpty { blocks.append(Paragraph(TextRun(text: ""))) }
+            items.append(ListItem(blocks: blocks))
+        }
+
+        if items.isEmpty { return }
+        try count()
+        output.append(try ListBlock(
+            numberingName: ordered ? Self.numberList : Self.bulletList, items: items,
+            nestingLevel: min(level, ListBlock.maxNestingLevel)))
+    }
+
+    private func readTable(_ table: HtmlNode, _ format: HtmlFormat, _ output: inout [Block]) throws {
+        var rows: [(row: HtmlNode, inHead: Bool)] = []
+        for child in table.children {
+            if child.name == "tr" {
+                rows.append((child, false))
+            } else if child.name == "thead" || child.name == "tbody" || child.name == "tfoot" {
+                for row in child.children where row.name == "tr" { rows.append((row, child.name == "thead")) }
+            } else if child.name == "caption" {
+                var caption: [Block] = []
+                try container(child, format, nil, &caption, 0)
+                output.append(contentsOf: caption)
+            }
+        }
+
+        var cellCount = 0
+        var tableRows: [TableRow] = []
+        for (row, inHead) in rows {
+            var cells: [TableCell] = []
+            var allHeader = true
+            for cell in row.children where cell.name == "td" || cell.name == "th" {
+                allHeader = allHeader && cell.name == "th"
+                cellCount += 1
+                if cellCount > ResourceLimits.default.maxTableCells {
+                    throw RegletError.validation("The HTML table has too many cells.")
+                }
+
+                var inner = HtmlStyles.apply(format, cell, Self.baseSize)
+                if cell.name == "th" { inner.bold = true }
+                var blocks: [Block] = []
+                let builder = Builder(HtmlStyles.paragraph(of: cell, nil))
+                try flow(cell, inner, builder, &blocks, 0)
+                try flush(builder, &blocks)
+                if blocks.isEmpty { blocks.append(Paragraph(TextRun(text: ""))) }
+
+                cells.append(try TableCell(
+                    blocks: blocks,
+                    alignment: HtmlStyles.alignment(of: cell) ?? .left,
+                    columnSpan: Self.span(cell.attribute("colspan")),
+                    rowSpan: Self.span(cell.attribute("rowspan")),
+                    background: HtmlStyles.background(of: cell)))
+            }
+
+            if !cells.isEmpty { tableRows.append(try TableRow(cells: cells, isHeader: inHead || allHeader)) }
+        }
+
+        if tableRows.isEmpty { return }
+
+        try count()
+        let border: ParagraphBorder? = (HtmlStyles.parseDigits(table.attribute("border")).map { $0 > 0 } ?? false) ? try ParagraphBorder() : nil
+        do {
+            output.append(try TableBlock(rows: tableRows, border: border))
+        } catch is RegletError {
+            warn("HTML: a table with inconsistent rows is read as text.")
+            for cell in tableRows.flatMap({ $0.cells }) { output.append(contentsOf: cell.blocks) }
+        }
+    }
+
+    private static func span(_ value: String?) -> Int {
+        HtmlStyles.parseDigits(value).map { min(max($0, 1), TableCell.maxSpan) } ?? 1
+    }
+
+    private func readImage(_ element: HtmlNode, _ format: HtmlFormat, _ builder: Builder) throws {
+        let alt = element.attribute("alt") ?? ""
+        guard let image = dataUri(element.attribute("src")) else {
+            warn("HTML: an image that is not a data: URI is not read (nothing is fetched).")
+            if !alt.isEmpty { try appendText(builder, alt, format) }
+            return
+        }
+
+        try count()
+        do {
+            let block = try ImageBlock(
+                image.data, mediaType: image.type, altText: alt.isEmpty ? nil : alt,
+                width: Self.pixelLength(element.attribute("width")),
+                height: Self.pixelLength(element.attribute("height")))
+            try closeRun(builder)
+            builder.images.append(block)
+        } catch is RegletError {
+            warn("HTML: an image that cannot be decoded is not read.")
+            if !alt.isEmpty { try appendText(builder, alt, format) }
+        }
+    }
+
+    private static func pixelLength(_ value: String?) -> Length? {
+        guard let value else { return nil }
+        var text = HtmlStyles.trim(value)
+        if text.lowercased().hasSuffix("px") { text = String(text.dropLast(2)) }
+        guard let pixels = HtmlStyles.parseDouble(text), pixels > 0, pixels < 100_000 else { return nil }
+        return try? Length(points: pixels * 0.75)
+    }
+
+    private func dataUri(_ source: String?) -> (data: [UInt8], type: ImageMediaType)? {
+        guard let source, source.lowercased().hasPrefix("data:"), let comma = source.firstIndex(of: ",") else { return nil }
+        let header = source[source.index(source.startIndex, offsetBy: 5)..<comma].lowercased()
+        let type: ImageMediaType
+        switch header.split(separator: ";", omittingEmptySubsequences: false).first.map(String.init) ?? "" {
+        case "image/png": type = .png
+        case "image/jpeg", "image/jpg": type = .jpeg
+        case "image/svg+xml": type = .svg
+        default: return nil
+        }
+
+        let payload = String(source[source.index(after: comma)...])
+        if payload.utf16.count > ResourceLimits.default.maxImageBytes * 4 / 3 + 16 {
+            warn("HTML: an image exceeds the size limit and is not read.")
+            return nil
+        }
+
+        if header.contains(";base64") {
+            let compact = payload.replacingOccurrences(of: " ", with: "", options: .literal)
+                .replacingOccurrences(of: "\r", with: "", options: .literal)
+                .replacingOccurrences(of: "\n", with: "", options: .literal)
+                .replacingOccurrences(of: "\t", with: "", options: .literal)
+            guard let data = Data(base64Encoded: compact) else { return nil }
+            return ([UInt8](data), type)
+        }
+        return (Array((payload.removingPercentEncoding ?? payload).utf8), type)
+    }
+}

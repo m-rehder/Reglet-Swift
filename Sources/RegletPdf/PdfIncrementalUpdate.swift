@@ -1,0 +1,142 @@
+import Foundation
+import RegletCore
+
+/// Appends a revision to an existing PDF (ISO 32000-1, 7.5.6): new and replaced objects, a
+/// cross-reference section that lists only them, and a trailer with `/Prev`. The bytes of the earlier
+/// revisions stay untouched, so a signature over them keeps its value. Encrypted files are refused.
+final class PdfIncrementalUpdate {
+    private let file: PdfFile
+    private let existing: [UInt8]
+    private var objects: [(number: Int, body: [UInt8])] = []
+    private var offsets: [Int: Int] = [:]
+    private var next: Int
+    private let previousOffset: Int
+
+    init(_ file: PdfFile, _ existing: [UInt8]) throws {
+        guard case .reference? = file.trailer["Root"] else {
+            throw RegletError.validation("PDF catalog is missing.")
+        }
+        guard !file.isEncrypted else {
+            throw RegletError.validation(
+                "An incremental update of an encrypted PDF is not supported; the appended objects would not be encrypted.")
+        }
+        self.file = file
+        self.existing = existing
+        if case let .integer(size)? = file.trailer["Size"] { next = Int(size) } else { next = 1 }
+        previousOffset = try Self.findStartXref(existing)
+    }
+
+    /// Reserves a new object number.
+    func reserve() -> Int {
+        defer { next += 1 }
+        return next
+    }
+
+    func writeObject(_ number: Int, _ body: (PdfTokenWriter) -> Void) {
+        let tokens = PdfTokenWriter()
+        tokens.writeRaw("\(number) 0 obj\n")
+        body(tokens)
+        tokens.writeRaw("\nendobj\n")
+        objects.append((number, tokens.bytes))
+    }
+
+    /// An object whose body is already serialised.
+    func writeRawObject(_ number: Int, _ body: [UInt8]) {
+        objects.append((number, Array("\(number) 0 obj\n".utf8) + body + Array("\nendobj\n".utf8)))
+    }
+
+    func writeStreamObject(_ number: Int, _ data: [UInt8]) {
+        objects.append((number, Array("\(number) 0 obj\n<< /Length \(data.count) >>\nstream\n".utf8)
+                            + data + Array("\nendstream\nendobj\n".utf8)))
+    }
+
+    /// The offset an object had in the result of `complete()`.
+    func offsetOf(_ number: Int) throws -> Int {
+        guard let offset = offsets[number] else {
+            throw RegletError.validation("The update does not write object \(number).")
+        }
+        return offset
+    }
+
+    /// The file with the revision appended.
+    func complete() -> [UInt8] {
+        var output = existing
+        if let last = output.last, last != UInt8(ascii: "\n") { output.append(UInt8(ascii: "\n")) }
+
+        var sorted: [Int: Int] = [:]
+        for (number, body) in objects {
+            sorted[number] = output.count
+            offsets[number] = output.count
+            output += body
+        }
+        let crossReference = output.count
+        let tokens = PdfTokenWriter()
+        tokens.writeRaw("xref\n")
+        for number in sorted.keys.sorted() {
+            tokens.writeRaw("\(number) 1\n" + String(format: "%010d", sorted[number]!) + " 00000 n \n")
+        }
+        tokens.writeRaw("trailer\n")
+        tokens.writeDictionary { writer in
+            writer.writeName("Size"); writer.writeInteger(Int64(max(next, (sorted.keys.max() ?? 0) + 1)))
+            writer.writeName("Root"); PdfValueWriter.write(writer, file.trailer["Root"]!)
+            if let info = file.trailer["Info"] { writer.writeName("Info"); PdfValueWriter.write(writer, info) }
+            if let id = file.trailer["ID"] { writer.writeName("ID"); PdfValueWriter.write(writer, id) }
+            writer.writeName("Prev"); writer.writeInteger(Int64(previousOffset))
+        }
+        tokens.writeRaw("\nstartxref\n\(crossReference)\n%%EOF\n")
+        return output + tokens.bytes
+    }
+
+    private static func findStartXref(_ data: [UInt8]) throws -> Int {
+        let marker = Array("startxref".utf8)
+        var index = data.count - marker.count
+        while index >= 0 {
+            if Array(data[index..<index + marker.count]) == marker {
+                var position = index + marker.count
+                while position < data.count, data[position] <= 32 { position += 1 }
+                let start = position
+                while position < data.count, data[position] >= 48, data[position] <= 57 { position += 1 }
+                if position > start, let value = Int(String(decoding: data[start..<position], as: UTF8.self)) {
+                    return value
+                }
+            }
+            index -= 1
+        }
+        throw RegletError.validation("The PDF has no startxref; an incremental update is not possible.")
+    }
+}
+
+/// Writes a parsed `PdfValue` back as PDF syntax (an object copied into a new revision).
+enum PdfValueWriter {
+    static func write(_ writer: PdfTokenWriter, _ value: PdfValue) {
+        switch value {
+        case .null: writer.writeNull()
+        case let .boolean(flag): writer.writeBoolean(flag)
+        case let .integer(number): writer.writeInteger(number)
+        case let .real(number): writer.writeRaw(real(number) + " ")
+        case let .string(bytes): writer.writeLiteralString(bytes)
+        case let .name(name): writer.writeName(name)
+        case let .reference(number): writer.writeReference(number)
+        case let .array(items): writer.writeArray { inner in for item in items { write(inner, item) } }
+        case let .dictionary(dictionary): writeDictionary(writer, dictionary)
+        case let .stream(stream): writeDictionary(writer, stream.dictionary)
+        }
+    }
+
+    static func writeDictionary(_ writer: PdfTokenWriter, _ dictionary: PdfDictionary, skipping skipped: Set<String> = []) {
+        writer.writeDictionary { inner in
+            for key in dictionary.entries.keys.sorted() where !skipped.contains(key) {
+                inner.writeName(key)
+                write(inner, dictionary.entries[key]!)
+            }
+        }
+    }
+
+    private static func real(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
+        var text = String(format: "%.10f", value)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text.isEmpty || text == "-" ? "0" : text
+    }
+}

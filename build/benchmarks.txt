@@ -1,0 +1,13 @@
+# Phase 30 (analogue of the .NET phase U): thresholds for build/run-benchmarks.sh.
+# Format: scenario  maxDurationMs  maxBytes
+# The limits are deliberately generous (several times the measured value) so that
+# a slower CI machine does not flap; coarse regressions are still detected. The
+# measured reference values on an Apple Silicon machine are roughly:
+#   pdf-1000-pages ~40 ms, pdf-10000-pages ~390 ms, docx/odt-10000-bloecke ~14 ms,
+#   parallel-8x1000-pages ~75 ms.
+pdf-1000-pages        1000    20971520
+pdf-10000-pages       8000    262144000
+docx-10000-bloecke    2000    20971520
+odt-10000-bloecke     2000    26214400
+pdf-large-image       5000    209715200
+parallel-8x1000-pages 4000    209715200

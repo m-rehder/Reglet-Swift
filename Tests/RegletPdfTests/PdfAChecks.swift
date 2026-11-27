@@ -1,0 +1,181 @@
+import Foundation
+import XCTest
+@testable import RegletCore
+@testable import RegletPdf
+
+/// Port of the .NET `PdfAChecks`: phase R, PDF/A. Checks the archive output
+/// (R02), attachments (R03), XMP consistency (R04) and — if configured — the
+/// external validator (R01/R05).
+final class PdfAChecks: XCTestCase {
+    /// R02: the supplied ICC profile is structurally valid (header, tag table, tags).
+    func testBuildsValidSrgbIccProfile() {
+        let profile = PdfIccProfile.srgb()
+        XCTAssertEqual(readU32(profile, 0), UInt32(profile.count), "Profile size matches.")
+        XCTAssertEqual(readU32(profile, 8), 0x0210_0000, "ICC version 2.1.")
+        XCTAssertEqual(ascii(profile, 36, 4), "acsp")
+        XCTAssertEqual(ascii(profile, 12, 4), "mntr")
+        XCTAssertEqual(ascii(profile, 16, 4), "RGB ")
+        XCTAssertEqual(ascii(profile, 20, 4), "XYZ ")
+
+        let tagCount = Int(readU32(profile, 128))
+        XCTAssertGreaterThanOrEqual(tagCount, 9, "At least 9 tags.")
+
+        var signatures = Set<String>()
+        for index in 0..<tagCount {
+            let entry = 132 + index * 12
+            signatures.insert(ascii(profile, entry, 4))
+            let tagOffset = Int(readU32(profile, entry + 4))
+            let tagSize = Int(readU32(profile, entry + 8))
+            XCTAssertTrue(
+                tagOffset >= 0 && tagSize > 0 && tagOffset + tagSize <= profile.count,
+                "Tag lies in the profile.")
+        }
+        for required in ["desc", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC", "cprt"] {
+            XCTAssertTrue(signatures.contains(required), "Tag '\(required)' present.")
+        }
+    }
+
+    /// R02: PDF/A-2b with OutputIntent, trailer ID and consistent XMP.
+    func testWritesPdfA2b() throws {
+        let bytes = try write(.pdfA2b, attachments: nil)
+        let text = latin1(bytes)
+
+        XCTAssertTrue(text.contains("/OutputIntents ["))
+        XCTAssertTrue(text.contains("/S /GTS_PDFA1"))
+        XCTAssertTrue(text.contains("/DestOutputProfile "))
+        XCTAssertTrue(text.contains("/N 3 "))
+        XCTAssertTrue(text.contains("/ID [<"))
+        XCTAssertTrue(text.contains("<pdfaid:part>2</pdfaid:part>"))
+        XCTAssertTrue(text.contains("<pdfaid:conformance>B</pdfaid:conformance>"))
+
+        // PDF/A forbids the standard 14 fonts; only the embedded font may occur.
+        XCTAssertFalse(text.contains("/BaseFont /Helvetica"), "No default font in PDF/A.")
+        XCTAssertTrue(text.contains("/FontFile2 "))
+        XCTAssertEqual(PdfValidator.validate(bytes), [])
+    }
+
+    /// R02: without an embedded font PDF/A is rejected.
+    func testRejectsPdfAWithoutEmbeddedFont() throws {
+        let document = try PortableDocumentBuilder().paragraph("Hallo").build()
+        var output: [UInt8] = []
+        XCTAssertThrowsError(
+            try PdfDocumentWriter.write(
+                document, to: &output, options: PdfWriteOptions(pdfA: .pdfA2b)),
+            "PDF/A without an embedded font must fail."
+        ) { error in
+            guard case .unsupported = error as? RegletError else {
+                return XCTFail("Expected an unsupported error, got \(error).")
+            }
+        }
+    }
+
+    /// R03: PDF/A-3 embeds attachments as /EmbeddedFile with a relationship.
+    func testWritesPdfA3Attachments() throws {
+        let attachment = PdfAttachment(
+            name: "daten.txt", data: Array("Anhang".utf8),
+            mimeType: "text/plain", description: "Sample data", relationship: "Data")
+
+        let bytes = try write(.pdfA3b, attachments: [attachment])
+        let text = latin1(bytes)
+        XCTAssertTrue(text.contains("<pdfaid:part>3</pdfaid:part>"))
+        XCTAssertTrue(text.contains("/Type /EmbeddedFile "))
+        XCTAssertTrue(text.contains("/Subtype /text#2Fplain"))
+        XCTAssertTrue(text.contains("/Type /Filespec"))
+        XCTAssertTrue(text.contains("/AFRelationship /Data"))
+        XCTAssertTrue(text.contains("/EmbeddedFiles "))
+        XCTAssertTrue(text.contains("(daten.txt)"))
+        XCTAssertEqual(PdfValidator.validate(bytes), [])
+    }
+
+    /// R03: PDF/A-2 rejects attachments.
+    func testRejectsAttachmentsInPdfA2() throws {
+        let attachment = PdfAttachment(name: "a.txt", data: Array("x".utf8))
+        let document = try PortableDocumentBuilder().paragraph("Hallo").build()
+        var output: [UInt8] = []
+        XCTAssertThrowsError(
+            try PdfDocumentWriter.write(
+                document, to: &output,
+                options: PdfWriteOptions(pdfA: .pdfA2b, attachments: [attachment])),
+            "Attachments in PDF/A-2 must fail."
+        ) { error in
+            guard case .invalidArgument = error as? RegletError else {
+                return XCTFail("Expected an invalidArgument error, got \(error).")
+            }
+        }
+    }
+
+    /// R01/R05: use veraPDF from PATH, with an optional explicit executable path.
+    func testValidatesWithVeraPdfWhenConfigured() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let verapdf = environment["REGLET_VERAPDF"] ?? environment["PATH"]?
+            .split(separator: ":").map { "\($0)/verapdf" }
+            .first(where: FileManager.default.isExecutableFile(atPath:))
+        guard let verapdf, FileManager.default.isExecutableFile(atPath: verapdf)
+        else {
+            throw XCTSkip("PDF/A validator skipped (veraPDF not installed or not on PATH).")
+        }
+
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reglet-pdfa-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: path) }
+        try Data(try write(.pdfA2b, attachments: nil)).write(to: path)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: verapdf)
+        process.arguments = ["--format", "text", path.path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "veraPDF reports deviations.")
+    }
+
+    // MARK: - Helpers
+
+    private func write(_ conformance: PdfAConformance, attachments: [PdfAttachment]?) throws -> [UInt8] {
+        let document = try PortableDocumentBuilder().paragraph("Hallo").build()
+        var output: [UInt8] = []
+        _ = try PdfDocumentWriter.write(
+            document, to: &output,
+            options: PdfWriteOptions(
+                fonts: ["" : PdfHalloFont.build()], pdfA: conformance, attachments: attachments))
+        return output
+    }
+
+    /// R02: the trailer document ID is derived stably from the metadata.
+    func testDocumentIdIsStable() {
+        var metadata = DocumentMetadata(
+            title: "Titel", author: "Autor", subject: "Thema", language: "de-DE")
+        metadata = DocumentMetadata(
+            title: metadata.title, author: metadata.author, subject: metadata.subject,
+            language: metadata.language, created: Date(timeIntervalSince1970: 1_700_000_000))
+
+        let first = PdfAWriter.documentId(metadata)
+        let second = PdfAWriter.documentId(metadata)
+        XCTAssertEqual(first.original, second.original)
+        XCTAssertEqual(first.changing, second.changing)
+        XCTAssertEqual(first.original.count, 16)
+        XCTAssertEqual(first.changing.count, 16)
+        XCTAssertNotEqual(first.original, first.changing)
+
+        let changed = PdfAWriter.documentId(
+            DocumentMetadata(title: "Anders", author: "Autor", subject: "Thema", language: "de-DE"))
+        XCTAssertNotEqual(first.original, changed.original)
+    }
+
+    /// The .NET `"O"` round-trip format for the ID seed.
+    func testIsoTimestampMatchesDotNetRoundTrip() {
+        XCTAssertEqual(
+            PdfAWriter.isoTimestamp(Date(timeIntervalSince1970: 1_700_000_000)),
+            "2023-11-14T22:13:20.0000000+00:00")
+    }
+
+    private func readU32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24) | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8) | UInt32(bytes[offset + 3])
+    }
+
+    private func ascii(_ bytes: [UInt8], _ offset: Int, _ count: Int) -> String {
+        String(decoding: bytes[offset..<(offset + count)], as: UTF8.self)
+    }
+}

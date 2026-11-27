@@ -1,0 +1,34 @@
+# reglet-mcp
+
+The Reglet MCP server (ADR-0045) in Swift: nine tools that create, convert, read, fill and validate DOCX,
+ODT, PDF, HTML and XLSX files, over stdio.
+
+```
+cd apps/reglet-mcp
+swift build -c release
+.build/release/reglet-mcp --root ~/Documents/Reports
+```
+
+Tools read and write files only inside the `--root` directories (default: the working directory); neither
+`..` nor a symbolic link leads out, also not a link whose target does not exist yet. An existing file is
+replaced only with `overwrite: true`, and always through a temporary file, so a failed write keeps it.
+
+| Tool | |
+|---|---|
+| `create_document` | Markdown → DOCX, ODT, PDF or HTML |
+| `convert_document` | between DOCX, ODT, PDF and HTML |
+| `read_document` | a document as Markdown-like text |
+| `fill_template` | `{{Name}}` placeholders of a DOCX or ODT template |
+| `validate_file` | DOCX, XLSX, ODT/ODS or PDF against the standards |
+| `read_workbook` / `create_workbook` | XLSX as tab-separated rows; codes such as `01067` stay text |
+| `merge_pdfs` / `extract_pdf_pages` | PDF pages |
+
+A client configuration (for example Claude Desktop):
+
+```json
+{ "mcpServers": { "reglet": { "command": "/path/to/reglet-mcp", "args": ["--root", "/path/to/files"] } } }
+```
+
+This package depends on the official [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk) and
+its dependencies (Apple's swift-log, swift-nio, swift-system and others); the Reglet library package
+(`../..`) stays free of dependencies.

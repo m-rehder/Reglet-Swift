@@ -1,0 +1,120 @@
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "reglet-swift",
+    platforms: [
+        .macOS(.v12)
+    ],
+    products: [
+        .library(name: "Reglet", targets: ["Reglet"]),
+        .library(name: "RegletCore", targets: ["RegletCore"]),
+        .library(name: "RegletFonts", targets: ["RegletFonts"]),
+        .library(name: "RegletOdt", targets: ["RegletOdt"]),
+        .library(name: "RegletDocx", targets: ["RegletDocx"]),
+        .library(name: "RegletPdf", targets: ["RegletPdf"]),
+        .library(name: "RegletHtml", targets: ["RegletHtml"]),
+        .library(name: "RegletXlsx", targets: ["RegletXlsx"]),
+        .library(name: "RegletValidation", targets: ["RegletValidation"]),
+        .library(name: "RegletHyphenation", targets: ["RegletHyphenation"]),
+    ],
+    targets: [
+        .target(name: "RegletXml"),
+        .target(name: "RegletCrypto", dependencies: ["RegletXml"]),
+        .target(name: "RegletCore", dependencies: ["RegletXml"]),
+        .target(name: "RegletFonts", dependencies: ["RegletCore"]),
+        // Optional TeX hyphenation patterns of 24 languages; the facade does not reference it.
+        .target(
+            name: "RegletHyphenation",
+            dependencies: ["RegletCore"],
+            exclude: ["THIRD-PARTY-NOTICES.md"],
+            resources: [.copy("Patterns")]),
+        .target(name: "RegletOdt", dependencies: ["RegletCore", "RegletXml", "RegletFonts", "RegletCrypto"]),
+        .target(name: "RegletDocx", dependencies: ["RegletCore", "RegletXml", "RegletFonts", "RegletCrypto"]),
+        .target(
+            name: "RegletPdf",
+            dependencies: ["RegletCore", "RegletXml", "RegletFonts", "RegletCrypto"]
+        ),
+        .target(name: "RegletHtml", dependencies: ["RegletCore"]),
+        .target(name: "RegletXlsx", dependencies: ["RegletCore", "RegletXml"]),
+        // Document validator (ADR-0044); ECMA-376 and ODF schemas embedded unmodified.
+        .target(
+            name: "RegletValidation",
+            dependencies: ["RegletCore", "RegletXml", "RegletPdf"],
+            exclude: ["THIRD-PARTY-NOTICES.md"],
+            resources: [.copy("Schemas")]),
+        .target(
+            name: "Reglet",
+            dependencies: [
+                "RegletCore", "RegletFonts", "RegletOdt",
+                "RegletDocx", "RegletPdf", "RegletHtml", "RegletXml",
+            ]
+        ),
+        // Examples (phase 29): runnable consumers of the package.
+        .executableTarget(
+            name: "MinimalExample",
+            dependencies: ["Reglet", "RegletCore"],
+            path: "examples/MinimalExample"),
+        .executableTarget(
+            name: "FullExample",
+            dependencies: ["Reglet", "RegletCore"],
+            path: "examples/FullExample"),
+        .executableTarget(
+            name: "Samples",
+            dependencies: [
+                "Reglet", "RegletCore", "RegletDocx",
+                "RegletOdt", "RegletPdf",
+            ],
+            path: "examples/Samples"),
+        // Performance/memory sanity (phase 30, analogue of the .NET phase U).
+        .executableTarget(
+            name: "Benchmarks",
+            dependencies: ["Reglet", "RegletCore", "RegletPdf"],
+            path: "benchmarks"),
+        // Cross-parity helper (phase 30): writes the parity document for the
+        // comparison against the .NET reference. Build tool, not shipped.
+        .executableTarget(
+            name: "ParityWriter",
+            dependencies: ["Reglet", "RegletCore"],
+            path: "tools/ParityWriter"),
+        .testTarget(
+            name: "RegletCoreTests",
+            dependencies: ["RegletCore", "RegletXml"]),
+        .testTarget(name: "RegletXmlTests", dependencies: ["RegletXml"]),
+        .testTarget(name: "RegletCryptoTests", dependencies: ["RegletCrypto"]),
+        .testTarget(name: "RegletFontsTests", dependencies: ["RegletFonts"]),
+        .testTarget(
+            name: "RegletOdtTests",
+            dependencies: ["RegletOdt", "RegletCore", "RegletXml"]),
+        .testTarget(
+            name: "RegletDocxTests",
+            dependencies: ["RegletDocx", "RegletCore", "RegletXml"]),
+        .testTarget(
+            name: "RegletPdfTests",
+            dependencies: [
+                "RegletPdf", "RegletCore", "RegletFonts", "RegletHyphenation",
+                "RegletDocx", "RegletOdt", "RegletXml",
+            ],
+            exclude: ["Fixtures"]),
+        .testTarget(
+            name: "RegletValidationTests",
+            dependencies: ["RegletValidation", "RegletCore", "RegletDocx", "RegletOdt", "RegletPdf", "RegletXlsx"]),
+        .testTarget(
+            name: "RegletXlsxTests",
+            dependencies: ["RegletXlsx", "RegletCore"]),
+        .testTarget(
+            name: "RegletHyphenationTests",
+            dependencies: ["RegletHyphenation", "RegletCore"]),
+        .testTarget(
+            name: "RegletAccessibilityTests",
+            dependencies: [
+                "RegletCore", "RegletPdf", "RegletDocx", "RegletOdt",
+            ]),
+        .testTarget(
+            name: "RegletFacadeTests",
+            dependencies: [
+                "Reglet", "RegletCore", "RegletDocx", "RegletOdt", "RegletPdf", "RegletHtml",
+            ],
+            resources: [.copy("fixtures")]),
+    ]
+)

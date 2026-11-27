@@ -1,0 +1,20 @@
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj
+DerivedData/
+
+# Build artifacts
+artifacts/
+
+# OS / editor noise
+.DS_Store
+*~
+*.swp
+
+# The MCP server is an application: its dependency versions are pinned.
+!apps/reglet-mcp/Package.resolved
+
+# Python
+__pycache__/

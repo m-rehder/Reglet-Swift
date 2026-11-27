@@ -1,0 +1,250 @@
+import Foundation
+import RegletCore
+
+/// Writes a shape or text box (ADR-0022) as `wps:wsp` in an inline or anchored drawing. Word 2010
+/// and newer read it directly; the text of a text box is written like a body paragraph.
+enum DocxShapeWriter {
+    private static let wps = DocxConstants.wordprocessingShapeNamespace
+    private static let a = DocxConstants.drawingMainNamespace
+    private static let wp = DocxConstants.drawingWordprocessingNamespace
+
+    static func writeDrawingShape(
+        _ writer: XmlWriter, _ shape: DrawingShape, _ context: DocxWriteContext
+    ) throws {
+        let drawingId = context.takeDrawingId()
+        writer.startElement("w", "p", DocxConstants.wordprocessingML)
+        writer.startElement("w", "r", DocxConstants.wordprocessingML)
+        writer.startElement("w", "drawing", DocxConstants.wordprocessingML)
+
+        let anchored = shape.wrap != .none
+        writer.startElement("wp", anchored ? "anchor" : "inline", wp)
+        DocxImageWriter.writeImageDistances(writer)
+        if anchored {
+            writer.attribute("", "simplePos", "", "0")
+            writer.attribute("", "relativeHeight", "", "251658240")
+            writer.attribute("", "behindDoc", "", shape.wrap == .behind ? "1" : "0")
+            writer.attribute("", "locked", "", "0")
+            writer.attribute("", "layoutInCell", "", "1")
+            writer.attribute("", "allowOverlap", "", "1")
+            writer.startElement("wp", "simplePos", wp)
+            writer.attribute("", "x", "", "0")
+            writer.attribute("", "y", "", "0")
+            writer.endElement()
+            DocxImageWriter.writeImagePositions(writer, FloatPlacement(shape))
+        }
+        DocxImageWriter.writeImageExtent(writer, shape.width, shape.height)
+        if anchored {
+            writer.startElement("wp", "effectExtent", wp)
+            for side in ["l", "t", "r", "b"] { writer.attribute("", side, "", "0") }
+            writer.endElement()
+            DocxImageWriter.writeImageWrap(writer, shape.wrap)
+        }
+
+        writer.startElement("wp", "docPr", wp)
+        writer.attribute("", "id", "", String(drawingId))
+        writer.attribute("", "name", "", "Shape \(drawingId)")
+        if let altText = shape.altText, !altText.isEmpty {
+            writer.attribute("", "descr", "", try XmlText.clean(altText, context.xmlBehavior))
+        }
+        writer.endElement()
+
+        writer.startElement("a", "graphic", a)
+        writer.startElement("a", "graphicData", a)
+        writer.attribute("", "uri", "", wps)
+        try writeShapeBody(writer, shape, 0, 0, context)
+        for _ in 0..<6 { writer.endElement() }
+    }
+
+    /// The `wps:wsp` of a shape at an offset (EMU) in its parent: the drawing itself or a group.
+    private static func writeShapeBody(
+        _ writer: XmlWriter, _ shape: DrawingShape, _ offsetX: Int64, _ offsetY: Int64, _ context: DocxWriteContext,
+        insetScale: Double = 1
+    ) throws {
+        writer.startElement("wps", "wsp", wps)
+        writer.startElement("wps", "cNvSpPr", wps)
+        if shape.kind == .textBox { writer.attribute("", "txBox", "", "1") }
+        writer.endElement()
+
+        writer.startElement("wps", "spPr", wps)
+        writer.startElement("a", "xfrm", a)
+        if shape.rotation != 0 {
+            writer.attribute("", "rot", "", String(Int64(saturating: (shape.rotation * 60000.0).rounded(.toNearestOrEven))))
+        }
+        writePair(writer, "off", "x", "y", offsetX, offsetY)
+        writePair(writer, "ext", "cx", "cy", DocxXml.emu(shape.width), DocxXml.emu(shape.height))
+        writer.endElement()
+        writeGeometry(writer, shape)
+        if let fill = shape.fill {
+            writeColor(writer, "solidFill", fill)
+        } else {
+            writer.startElement("a", "noFill", a)
+            writer.endElement()
+        }
+        writer.startElement("a", "ln", a)
+        if let outline = shape.outline {
+            writer.attribute("", "w", "", String(DocxXml.emu(shape.outlineWidth)))
+            writeColor(writer, "solidFill", outline)
+            if shape.dash != .solid {
+                writer.startElement("a", "prstDash", a)
+                writer.attribute("", "val", "", shape.dash == .dash ? "dash" : "sysDot")
+                writer.endElement()
+            }
+        } else {
+            writer.startElement("a", "noFill", a)
+            writer.endElement()
+        }
+        writer.endElement()
+        writer.endElement()
+
+        if let content = shape.content {
+            writer.startElement("wps", "txbx", wps)
+            writer.startElement("w", "txbxContent", DocxConstants.wordprocessingML)
+            for block in content {
+                try DocxContentWriter.writeBlock(
+                    writer, block, availableWidth: max(1, DocxXml.twips(shape.width)), context)
+            }
+            if content.isEmpty {
+                // A text box needs at least one paragraph.
+                writer.startElement("w", "p", DocxConstants.wordprocessingML)
+                writer.endElement()
+            }
+            writer.endElement()
+            writer.endElement()
+        }
+
+        writer.startElement("wps", "bodyPr", wps)
+        if insetScale < 1 {
+            // A shrunk diagram shrinks the text margins too (Word's defaults: 0.1 in left and right, 0.05 in top and bottom).
+            for (name, emu) in [("lIns", 91440.0), ("tIns", 45720.0), ("rIns", 91440.0), ("bIns", 45720.0)] {
+                writer.attribute("", name, "", String(Int64((emu * insetScale).rounded(.toNearestOrAwayFromZero))))
+            }
+        }
+        writer.endElement()
+        writer.endElement()
+    }
+
+    private static let wpg = DocxConstants.wordprocessingGroupNamespace
+
+    /// A diagram (ADR-0030): an inline group of the shapes it expands to, scaled down to the available width.
+    static func writeDiagram(
+        _ writer: XmlWriter, _ diagram: Diagram, availableWidth: Int64, _ context: DocxWriteContext
+    ) throws {
+        let drawingId = context.takeDrawingId()
+        let scale = min(1.0, Double(max(1, availableWidth)) / Double(DocxXml.twips(diagram.width)))
+        let extentX = DocxXml.roundAway(Double(DocxXml.emu(diagram.width)) * scale)
+        let extentY = DocxXml.roundAway(Double(DocxXml.emu(diagram.height)) * scale)
+        writer.startElement("w", "p", DocxConstants.wordprocessingML)
+        writer.startElement("w", "r", DocxConstants.wordprocessingML)
+        writer.startElement("w", "drawing", DocxConstants.wordprocessingML)
+        writer.startElement("wp", "inline", wp)
+        DocxImageWriter.writeImageDistances(writer)
+        // wp:extent, not a:extent: Word rejects an inline drawing without its own extent.
+        writer.startElement("wp", "extent", wp)
+        writer.attribute("", "cx", "", String(extentX))
+        writer.attribute("", "cy", "", String(extentY))
+        writer.endElement()
+        writer.startElement("wp", "docPr", wp)
+        writer.attribute("", "id", "", String(drawingId))
+        writer.attribute("", "name", "", "Diagram \(drawingId)")
+        if let altText = diagram.altText, !altText.isEmpty {
+            writer.attribute("", "descr", "", try XmlText.clean(altText, context.xmlBehavior))
+        }
+        writer.endElement()
+        writer.startElement("a", "graphic", a)
+        writer.startElement("a", "graphicData", a)
+        writer.attribute("", "uri", "", wpg)
+        writer.startElement("wpg", "wgp", wpg)
+        writer.startElement("wpg", "cNvGrpSpPr", wpg)
+        writer.endElement()
+        writer.startElement("wpg", "grpSpPr", wpg)
+        writer.startElement("a", "xfrm", a)
+        writePair(writer, "off", "x", "y", 0, 0)
+        writePair(writer, "ext", "cx", "cy", extentX, extentY)
+        writePair(writer, "chOff", "x", "y", 0, 0)
+        // The shapes themselves are scaled (text included); scaling only the group would leave the text at full size.
+        writePair(writer, "chExt", "cx", "cy", extentX, extentY)
+        writer.endElement()
+        writer.endElement()
+        for placed in try DiagramLayout.scale(diagram.shapes, scale) {
+            try writeShapeBody(writer, placed.shape, DocxXml.emu(placed.x), DocxXml.emu(placed.y), context, insetScale: scale)
+        }
+        for _ in 0..<7 { writer.endElement() }
+    }
+
+    private static func writePair(
+        _ writer: XmlWriter, _ element: String, _ first: String, _ second: String, _ x: Int64, _ y: Int64
+    ) {
+        writer.startElement("a", element, a)
+        writer.attribute("", first, "", String(x))
+        writer.attribute("", second, "", String(y))
+        writer.endElement()
+    }
+
+    private static func writeColor(_ writer: XmlWriter, _ element: String, _ color: Color) {
+        writer.startElement("a", element, a)
+        writer.startElement("a", "srgbClr", a)
+        writer.attribute("", "val", "", String(color.description.dropFirst()))
+        writer.endElement()
+        writer.endElement()
+    }
+
+    private static func writeGeometry(_ writer: XmlWriter, _ shape: DrawingShape) {
+        guard let path = shape.path else {
+            let preset: String
+            switch shape.kind {
+            case .line: preset = "line"
+            case .roundRectangle: preset = "roundRect"
+            case .ellipse: preset = "ellipse"
+            default: preset = "rect"
+            }
+            writer.startElement("a", "prstGeom", a)
+            writer.attribute("", "prst", "", preset)
+            writer.startElement("a", "avLst", a)
+            writer.endElement()
+            writer.endElement()
+            return
+        }
+
+        writer.startElement("a", "custGeom", a)
+        for empty in ["avLst", "gdLst", "ahLst", "cxnLst"] {
+            writer.startElement("a", empty, a)
+            writer.endElement()
+        }
+        writer.startElement("a", "rect", a)
+        for (name, value) in [("l", "0"), ("t", "0"), ("r", "r"), ("b", "b")] {
+            writer.attribute("", name, "", value)
+        }
+        writer.endElement()
+        writer.startElement("a", "pathLst", a)
+        writer.startElement("a", "path", a)
+        writer.attribute("", "w", "", String(DocxXml.emu(shape.width)))
+        writer.attribute("", "h", "", String(DocxXml.emu(shape.height)))
+        for step in path {
+            switch step.command {
+            case .moveTo, .lineTo:
+                writer.startElement("a", step.command == .moveTo ? "moveTo" : "lnTo", a)
+                writePoint(writer, step.x, step.y)
+                writer.endElement()
+            case .cubicTo:
+                writer.startElement("a", "cubicBezTo", a)
+                writePoint(writer, step.x1, step.y1)
+                writePoint(writer, step.x2, step.y2)
+                writePoint(writer, step.x, step.y)
+                writer.endElement()
+            case .close:
+                writer.startElement("a", "close", a)
+                writer.endElement()
+            }
+        }
+        writer.endElement()
+        writer.endElement()
+        writer.endElement()
+    }
+
+    private static func writePoint(_ writer: XmlWriter, _ x: Length, _ y: Length) {
+        writer.startElement("a", "pt", a)
+        writer.attribute("", "x", "", String(DocxXml.emu(x)))
+        writer.attribute("", "y", "", String(DocxXml.emu(y)))
+        writer.endElement()
+    }
+}

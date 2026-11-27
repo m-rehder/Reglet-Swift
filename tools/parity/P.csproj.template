@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>DotNetReference</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="__REFERENCE__/src/Reglet/Reglet.csproj" />
+    <ProjectReference Include="__REFERENCE__/src/Reglet.Docx/Reglet.Docx.csproj" />
+    <ProjectReference Include="__REFERENCE__/src/Reglet.Odt/Reglet.Odt.csproj" />
+    <ProjectReference Include="__REFERENCE__/src/Reglet.Pdf/Reglet.Pdf.csproj" />
+    <ProjectReference Include="__REFERENCE__/src/Reglet.Core/Reglet.Core.csproj" />
+  </ItemGroup>
+</Project>
