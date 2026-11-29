@@ -221,9 +221,8 @@ final class DrawingShapeChecks: XCTestCase {
         let verapdf = environment["REGLET_VERAPDF"] ?? environment["PATH"]?
             .split(separator: ":").map { "\($0)/verapdf" }
             .first(where: FileManager.default.isExecutableFile(atPath:))
-        let fontPath = "/System/Library/Fonts/Supplemental/Arial.ttf"
         guard let verapdf, FileManager.default.isExecutableFile(atPath: verapdf),
-              let font = FileManager.default.contents(atPath: fontPath)
+              let font = PdfAFeatureChecks.systemFont()
         else { throw XCTSkip("veraPDF or the system font is not available.") }
 
         var output: [UInt8] = []

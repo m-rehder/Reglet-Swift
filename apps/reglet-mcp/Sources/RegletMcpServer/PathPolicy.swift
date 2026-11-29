@@ -18,7 +18,7 @@ public struct PathPolicy: Sendable {
     public init(_ roots: [String]) throws {
         var resolved: [String] = []
         for root in roots {
-            let real = Self.real(Self.absolute(root, base: FileManager.default.currentDirectoryPath))
+            let real = try Self.real(Self.absolute(root, base: FileManager.default.currentDirectoryPath))
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: real, isDirectory: &isDirectory), isDirectory.boolValue else {
                 throw ToolError("The root directory '\(root)' does not exist.")
@@ -57,7 +57,7 @@ public struct PathPolicy: Sendable {
     private func resolve(_ path: String) throws -> String {
         guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ToolError("A path is required.") }
         guard !path.contains("\0") else { throw ToolError("'\(path)' is not a valid path.") }
-        let real = Self.real(Self.absolute(path, base: roots[0]))
+        let real = try Self.real(Self.absolute(path, base: roots[0]))
         guard roots.contains(where: { Self.isInside(real, $0) }) else {
             throw ToolError("'\(path)' is outside the directories this server may use (\(roots.joined(separator: ", "))).")
         }
@@ -79,28 +79,31 @@ public struct PathPolicy: Sendable {
         return "/" + parts.joined(separator: "/")
     }
 
-    /// The final target of a path whose parts may be symbolic links (missing parts stay as they are). `links` counts
-    /// the links followed on the way, so a loop of links ends; the parts of the path itself are all resolved, however
-    /// deep it is.
-    static func real(_ path: String, links: Int = 0) -> String {
-        guard path != "/", links < 64 else { return path }
-        let parent = real((path as NSString).deletingLastPathComponent, links: links)
-        var current = (parent == "/" ? "" : parent) + "/" + (path as NSString).lastPathComponent
-        // Follow the chain of links at this place, a dangling final link included.
-        var hops = 0
-        while hops < 40, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current) {
-            hops += 1
-            let base = (current as NSString).deletingLastPathComponent
-            current = real(absolute(target, base: base), links: links + 1)
-        }
-        return current
+    /// The real path: the existing part through `realpath` (every link on the way and the spelling on disk, as the
+    /// OS sees them); a missing part stays as written, except that a dangling link is followed to its target. All links
+    /// on the way share one budget, so a loop of links is an error, not a hang.
+    static func real(_ path: String) throws -> String {
+        var links = 0
+        return try real(path, links: &links)
     }
 
+    private static func real(_ path: String, links: inout Int) throws -> String {
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        guard path != "/" else { return path }
+        let parent = try real((path as NSString).deletingLastPathComponent, links: &links)
+        let current = (parent == "/" ? "" : parent) + "/" + (path as NSString).lastPathComponent
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current) else { return current }
+        links += 1
+        guard links <= 40 else { throw ToolError("'\(path)' has too many levels of symbolic links.") }
+        return try real(absolute(target, base: parent), links: &links)
+    }
+
+    /// Existing parts carry their spelling on disk (`real`), so the comparison keeps case also on macOS, where a
+    /// volume may distinguish `reports` from `Reports`.
     static func isInside(_ path: String, _ root: String) -> Bool {
-        #if os(macOS)
-        // The default macOS file systems ignore case.
-        let path = path.lowercased(), root = root.lowercased()
-        #endif
-        return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+        path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
     }
 }

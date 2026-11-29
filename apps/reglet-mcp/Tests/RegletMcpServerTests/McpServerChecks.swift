@@ -141,6 +141,32 @@ final class McpServerChecks: XCTestCase {
         assertToolError("outside", "a deep path through a link out of the root") {
             try tools.readDocument(path: "link/" + deep + "/secret.docx", maxCharacters: nil)
         }
+        // Audit 2026-11-28 (Java/.NET): a link whose target runs through another link out of the root, for reading and
+        // writing; a long chain of links that ends outside; a loop of links.
+        try FileManager.default.createDirectory(atPath: file("folder"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: file("folder/out"), withDestinationPath: "../../" + outsideName)
+        try FileManager.default.createSymbolicLink(atPath: file("relchain.docx"), withDestinationPath: "folder/out/secret.docx")
+        try FileManager.default.createSymbolicLink(atPath: file("relchain-new.docx"), withDestinationPath: "folder/out/chained.docx")
+        assertToolError("outside", "a link chain out of the root, reading") { try tools.readDocument(path: "relchain.docx", maxCharacters: nil) }
+        assertToolError("outside", "a link chain out of the root, writing") {
+            try tools.createDocument(outputPath: "relchain-new.docx", markdown: "x", title: nil, overwrite: true)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside + "/chained.docx"), "nothing was written outside through a link chain")
+        try FileManager.default.createSymbolicLink(atPath: file("long0"), withDestinationPath: outside)
+        for index in 1...80 {
+            try FileManager.default.createSymbolicLink(atPath: file("long\(index)"), withDestinationPath: "long\(index - 1)")
+        }
+        assertToolError("", "a chain of 80 links out of the root") { try tools.readDocument(path: "long80/secret.docx", maxCharacters: nil) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside + "/long.docx"))
+        try FileManager.default.createSymbolicLink(atPath: file("long-new"), withDestinationPath: "long80")
+        assertToolError("", "writing through a chain of 80 links") {
+            try tools.createDocument(outputPath: "long-new/long.docx", markdown: "x", title: nil, overwrite: true)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside + "/long.docx"), "nothing was written outside through a long chain")
+        try FileManager.default.createSymbolicLink(atPath: file("loop-a.docx"), withDestinationPath: "loop-b.docx")
+        try FileManager.default.createSymbolicLink(atPath: file("loop-b.docx"), withDestinationPath: "loop-a.docx")
+        assertToolError("symbolic links", "a loop of links") { try tools.createDocument(outputPath: "loop-a.docx", markdown: "x", title: nil, overwrite: true) }
+
         _ = try tools.createDocument(outputPath: "inside.docx", markdown: "x", title: nil, overwrite: false)
         try FileManager.default.createSymbolicLink(atPath: file("alias.docx"), withDestinationPath: file("inside.docx"))
         XCTAssertNoThrow(try tools.readDocument(path: "alias.docx", maxCharacters: nil), "a link that stays inside the root is fine")
@@ -161,7 +187,13 @@ final class McpServerChecks: XCTestCase {
     /// One session over stdio, as a client runs the server.
     func testStdioSession() throws {
         _ = try tools.createDocument(outputPath: "letter.docx", markdown: "Dear Ms Jansen,", title: nil, overwrite: false)
-        let executable = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("reglet-mcp")
+        #if os(macOS)
+        let folder = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()  // .build/debug/<x>.xctest
+        #else
+        // Linux has no .xctest bundle: the tests run as `<x>-test-runner` in .build/debug itself.
+        let folder = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+        #endif
+        let executable = folder.appendingPathComponent("reglet-mcp")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw XCTSkip("the reglet-mcp executable is not built next to the tests") }
         let process = Process()
         process.executableURL = executable

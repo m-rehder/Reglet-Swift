@@ -227,7 +227,8 @@ final class PdfResourceManager {
     /// its content draws, so that a page taken out on its own does not carry the pictures of the others.
     func writePage(_ tokens: PdfTokenWriter, _ content: [UInt8]) {
         // shortcut: a form drawn on the page still points at the shared dictionary with every image; split it if SVG pages get extracted often.
-        let text = String(bytes: content, encoding: .isoLatin1) ?? ""
+        // Latin-1 by hand: Foundation 6.0 on Linux returns nil for String(bytes:encoding: .isoLatin1), so no image was found.
+        let text = String(String.UnicodeScalarView(content.map { Unicode.Scalar($0) }))
         let pattern = try! NSRegularExpression(pattern: #"/((?:Im|Fm)\d+)\s+Do\b"#)
         let drawn = Set(pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
             .map { String(text[Range($0.range(at: 1), in: text)!]) })

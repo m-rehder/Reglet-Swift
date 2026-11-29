@@ -400,7 +400,8 @@ package enum BidiAlgorithm {
         var stack: [(index: Int, paired: Int)] = []
         var pairs: [(open: Int, close: Int)] = []
         for index in 0..<work.count {
-            guard let bracket = BidiData.bracket(codePoints[sequence[index]]) else { continue }
+            // BD14/BD15: only a bracket whose current type is ON counts (an override LRO/RLO turns it into L/R).
+            guard let bracket = BidiData.bracket(codePoints[sequence[index]]), work[index] == .on else { continue }
 
             if bracket.isOpen {
                 // BD16: the bracket stack is limited to 63 elements; on overflow the

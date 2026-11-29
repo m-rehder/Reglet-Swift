@@ -5,18 +5,33 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# Linux (Swift 6.0) and macOS, the MCP server, and the comparison with the .NET reference (as the self-hosted CI).
+defaults:
+  run:
+    shell: bash
+
 jobs:
   linux:
     runs-on: ubuntu-latest
     container:
-      image: swift:6.2
+      image: swift:6.0
     steps:
       - uses: actions/checkout@v4
+      - name: Tools
+        run: command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
       - name: Build (release)
         run: swift build -c release
-      # Without the .NET reference the parity tests skip.
+      # Includes the ZIP cross check via python3 (ZipInteropTests). Without the .NET reference the parity tests
+      # skip; the cross-parity job runs them.
       - name: Test
         run: swift test
+      - name: Zero-Dependency
+        run: build/check-zero-dependency.sh
+      - name: Examples
+        run: build/run-examples.sh
 
   macos:
     runs-on: macos-latest
@@ -26,3 +41,45 @@ jobs:
         run: swift build -c release
       - name: Test
         run: swift test
+      - name: MCP server tests
+        run: swift test --package-path apps/reglet-mcp
+
+  # The MCP server package (apps/reglet-mcp): its MCP SDK needs Swift 6.1 or later.
+  mcp-server-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: MCP server tests
+        run: swift test --package-path apps/reglet-mcp
+
+  # Compares the output with the .NET reference (Reglet main) and validates PDF/A with veraPDF.
+  cross-parity:
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.0
+    env:
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+      REGLET_REFERENCE: /tmp/Reglet
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reference
+        run: git clone -q --depth 1 https://github.com/m-rehder/Reglet.git "$REGLET_REFERENCE"
+      - name: Tools
+        run: |
+          apt-get update -qq && apt-get install -y -qq curl python3 unzip default-jre-headless fonts-liberation
+          curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir /opt/dotnet
+          # veraPDF only ships an IzPack installer; it installs unattended from build/verapdf-auto-install.xml.
+          # Pinned with its checksum, so a new veraPDF release with stricter rules cannot turn the run red on its own.
+          curl -sSfL -o /tmp/verapdf.zip https://software.verapdf.org/releases/1.30/verapdf-greenfield-1.30.4-installer.zip
+          echo "04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23  /tmp/verapdf.zip" | sha256sum -c -
+          unzip -q /tmp/verapdf.zip -d /tmp/verapdf-installer
+          java -jar /tmp/verapdf-installer/verapdf-greenfield-1.30.4/verapdf-izpack-installer-1.30.4.jar build/verapdf-auto-install.xml
+          /opt/verapdf/verapdf --version
+      - name: Cross parity
+        run: PATH="/opt/dotnet:$PATH" build/cross-parity.sh
+      - name: Reference parity and PDF/A tests
+        run: |
+          PATH="/opt/dotnet:/opt/verapdf:$PATH" swift test \
+            --filter "PdfReferenceParityTests|testBidiCharacterConformance|PdfAChecks|PdfAFeatureChecks|testShapesKeepPdfAConformance"

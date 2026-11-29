@@ -1357,7 +1357,9 @@ final class SvgConverter {
             reports.append("SVG: an embedded image of an unsupported type is not drawn.")
             return
         }
-        guard let data = Data(base64Encoded: String(reference[marker.upperBound...]), options: .ignoreUnknownCharacters) else {
+        // Foundation 6.0 on Linux decodes text without any base64 character to empty data instead of nil.
+        guard let data = Data(base64Encoded: String(reference[marker.upperBound...]), options: .ignoreUnknownCharacters),
+              !data.isEmpty else {
             reports.append("SVG: an embedded image is not valid base64 and is not drawn.")
             return
         }

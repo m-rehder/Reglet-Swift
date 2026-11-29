@@ -5,12 +5,18 @@ import Foundation
 
 /// Forms, charts and barcodes stay PDF/A-2b conformant (checked with veraPDF when it and a system font exist).
 final class PdfAFeatureChecks: XCTestCase {
+    /// Arial on macOS, the metric-compatible Liberation Sans on Linux (package fonts-liberation).
+    static func systemFont() -> Data? {
+        ["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+            .lazy.compactMap(FileManager.default.contents(atPath:)).first
+    }
+
     private func validate(_ document: PortableDocument, _ name: String) throws {
         let environment = ProcessInfo.processInfo.environment
         let verapdf = environment["REGLET_VERAPDF"] ?? environment["PATH"]?
             .split(separator: ":").map { "\($0)/verapdf" }
             .first(where: FileManager.default.isExecutableFile(atPath:))
-        guard let verapdf, let font = FileManager.default.contents(atPath: "/System/Library/Fonts/Supplemental/Arial.ttf")
+        guard let verapdf, let font = PdfAFeatureChecks.systemFont()
         else { throw XCTSkip("veraPDF or the system font is not available.") }
         var output: [UInt8] = []
         let result = try PdfDocumentWriter.write(
