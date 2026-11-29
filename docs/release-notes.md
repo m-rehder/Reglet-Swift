@@ -1,5 +1,29 @@
 # Release notes
 
+## 1.7.18
+
+Fixes on top of 1.7.17; it still follows Reglet 1.7.17 (.NET).
+
+### Security
+
+- MCP server: a chain of symbolic links (`a → sub/x`, `sub → ../outside`) or a path spelled in different case could
+  reach files outside the allowed roots. The path policy now resolves link chains as a whole (at most 40 links, also
+  for loops) and compares paths with their spelling on disk.
+
+### Fixed
+
+- Linux: with swift-corelibs Foundation 6.0, PDF pages lost their images (the page resources stayed empty because
+  ISO Latin-1 decoding returned nil); the content is now mapped to Latin-1 by hand.
+- Linux: an embedded SVG whose base64 data decodes to nothing is refused as invalid.
+- Bidi: a bracket forced to L or R by LRO/RLO is no longer paired (BD14/BD15), as in Reglet (.NET); all cases of the
+  bidi character conformance test pass.
+
+### CI
+
+- Linux on Swift 6.0 with the zero-dependency check and the examples; the MCP server on Linux; a job that compares the
+  output with the .NET reference and validates PDF/A-2b with veraPDF 1.30.4. The PDF/A tests use Liberation Sans on
+  Linux.
+
 ## 1.7.17
 
 The Swift port follows Reglet 1.7.17 (.NET): every change since 1.0.0 is ported, including the readers (DOCX, ODT,

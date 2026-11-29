@@ -72,7 +72,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`,
 `RegletDocx` or `RegletPdf`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.7.17")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.7.18")
 ```
 
 ## Five-minute example
