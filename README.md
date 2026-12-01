@@ -4,7 +4,7 @@ Reglet is a cross-platform Swift package that creates, reads and converts **DOCX
 **HTML** documents, writes and reads **workbooks** for Excel (XLSX) and LibreOffice Calc (ODS), and validates these
 files — using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.9.1. The .NET
+This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.10.0. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -74,7 +74,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDo
 `RegletHyphenation`, and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.9.1")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.10.0")
 ```
 
 ## Five-minute example

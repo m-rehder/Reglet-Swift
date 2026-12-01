@@ -152,11 +152,15 @@ private final class HtmlPagePainter {
         let css: String
     }
 
-    /// A text piece with its position in PDF space, for the reading order of PdfDocumentReader.
+    /// A text piece with its position in PDF space (for the reading order of PdfDocumentReader), its placement in page
+    /// space, its advance as the PDF has it, its style (font, size, paint, as CSS) and its clip.
     private struct TextItem {
         let x, y, size, endX: Double
         let text: String
-        let markup: String
+        let placement: Matrix
+        let advance: Double
+        let style: String
+        let clip: String?
     }
 
     private struct State {
@@ -194,6 +198,8 @@ private final class HtmlPagePainter {
     private var faceOrder: [String] = []
     private(set) var definitions = ""
     private var reported = Set<String>()
+    private var textClasses: [String: String] = [:]
+    private var textClassOrder: [String] = []
     private var clipCount = 0
     private var pageNumber = 0
 
@@ -226,7 +232,7 @@ private final class HtmlPagePainter {
 
         output += "<div class=\"\(prefix)page\" data-page=\"\(pageNumber)\" style=\"width:\(n(width))pt;height:\(n(height))pt\">"
             + "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \(n(width)) \(n(height))\">\n" + graphics
-        Self.writeTexts(texts, &output)
+        writeTexts(texts, &output)
         output += "</svg></div>\n"
     }
 
@@ -236,11 +242,24 @@ private final class HtmlPagePainter {
             output += "@font-face{font-family:\"\(entry.family)\";src:url(data:font/ttf;base64,"
                 + Data(entry.face.fileData).base64EncodedString() + ") format(\"truetype\")}"
         }
+        for style in textClassOrder {
+            output += "." + textClasses[style]! + "{" + style + "}"
+        }
     }
 
-    /// Text goes last and in the order PdfDocumentReader extracts it, so selection, search and copy
-    /// follow the reading order.
-    private static func writeTexts(_ texts: [TextItem], _ output: inout String) {
+    /// The class of a text style; font, size and paint are written once per document, not on every text.
+    private func textClass(_ style: String) -> String {
+        if let name = textClasses[style] { return name }
+        let name = token + "-t\(textClasses.count + 1)"
+        textClasses[style] = name
+        textClassOrder.append(style)
+        return name
+    }
+
+    /// Text goes last and in the order PdfDocumentReader extracts it, so selection, search and copy follow the reading
+    /// order. Pieces of a line that go on where the one before ends, in the same style, become one text whose length is
+    /// the sum of their PDF advances; a gap (justification, a tab, kerning) starts a new text at its own place.
+    private func writeTexts(_ texts: [TextItem], _ output: inout String) {
         var lines: [[TextItem]] = []
         // A stable sort, as .NET's OrderByDescending.
         for item in texts.enumerated().sorted(by: { $0.element.y != $1.element.y ? $0.element.y > $1.element.y : $0.offset < $1.offset }).map(\.element) {
@@ -251,8 +270,11 @@ private final class HtmlPagePainter {
             }
         }
         for line in lines {
+            let ordered = line.enumerated().sorted(by: { $0.element.x != $1.element.x ? $0.element.x < $1.element.x : $0.offset < $1.offset }).map(\.element)
             var previous: TextItem?
-            for item in line.enumerated().sorted(by: { $0.element.x != $1.element.x ? $0.element.x < $1.element.x : $0.offset < $1.offset }).map(\.element) {
+            var index = 0
+            while index < ordered.count {
+                let item = ordered[index]
                 // An invisible space where the reader inserts one, so a copied line keeps its words apart.
                 if let previous, !previous.text.hasSuffix(" "), !item.text.hasPrefix(" ") {
                     let size = max(1, min(previous.size, item.size))
@@ -260,10 +282,45 @@ private final class HtmlPagePainter {
                         output += "<text x=\"\(n(previous.endX))\" y=\"\(n(-previous.y))\" font-size=\"\(n(max(1, previous.size)))\" fill-opacity=\"0\"> </text>"
                     }
                 }
-                output += item.markup
-                previous = item
+                var text = item.text
+                var advance = item.advance
+                var last = index
+                while last + 1 < ordered.count, Self.continues(ordered[last], ordered[last + 1]) {
+                    last += 1
+                    text += ordered[last].text
+                    advance += ordered[last].advance
+                }
+                writeText(item, text, advance, &output)
+                previous = ordered[last]
+                index = last + 1
             }
             output += "\n"
+        }
+    }
+
+    /// Whether a piece goes on seamlessly from the one before: same style and clip, upright and not mirrored, same
+    /// baseline, no gap.
+    private static func continues(_ before: TextItem, _ next: TextItem) -> Bool {
+        let (a, b) = (before.placement, next.placement)
+        return before.style == next.style && before.clip == next.clip && before.advance > 0 && next.advance > 0
+            && a.a > 0 && a.d > 0 && abs(a.b) < 1e-9 && abs(a.c) < 1e-9 && abs(a.a - b.a) < 1e-9 && abs(a.d - b.d) < 1e-9
+            && abs(b.b) < 1e-9 && abs(b.c) < 1e-9 && abs(a.f - b.f) < 0.001 && abs(next.x - before.endX) < 0.01
+    }
+
+    private func writeText(_ first: TextItem, _ text: String, _ advance: Double, _ output: inout String) {
+        let m = first.placement
+        var element = "<text class=\"\(textClass(first.style))\""
+        if abs(m.a - 1) < 1e-9, abs(m.b) < 1e-9, abs(m.c) < 1e-9, abs(m.d - 1) < 1e-9 {
+            element += " x=\"\(n(m.e))\" y=\"\(n(m.f))\""
+        } else {
+            element += " transform=\"\(self.m(m))\""
+        }
+        if advance > 0 { element += " textLength=\"\(n(advance))\" lengthAdjust=\"spacingAndGlyphs\"" }
+        element += ">" + Self.escape(text) + "</text>"
+        if let clip = first.clip {
+            output += "<g clip-path=\"url(#\(clip))\">\(element)</g>"
+        } else {
+            output += element
         }
     }
 
@@ -490,24 +547,20 @@ private final class HtmlPagePainter {
         let paint: String
         switch state.render {
         case 1:
-            paint = " fill=\"none\" stroke=\"\(state.stroke)\" stroke-width=\"\(n(state.lineWidth))\"\(opacity("stroke-opacity", state.strokeAlpha))"
+            paint = "fill:none;stroke:\(state.stroke);stroke-width:\(n(state.lineWidth))\(cssOpacity("stroke-opacity", state.strokeAlpha))"
         case 2:
-            paint = " fill=\"\(state.fill)\"\(opacity("fill-opacity", state.fillAlpha)) stroke=\"\(state.stroke)\" stroke-width=\"\(n(state.lineWidth))\"\(opacity("stroke-opacity", state.strokeAlpha))"
+            paint = "fill:\(state.fill)\(cssOpacity("fill-opacity", state.fillAlpha));stroke:\(state.stroke);stroke-width:\(n(state.lineWidth))\(cssOpacity("stroke-opacity", state.strokeAlpha))"
         case 3:
-            paint = " fill-opacity=\"0\""
+            paint = "fill-opacity:0"
         default:
-            paint = " fill=\"\(state.fill)\"\(opacity("fill-opacity", state.fillAlpha))"
+            paint = "fill:\(state.fill)\(cssOpacity("fill-opacity", state.fillAlpha))"
         }
-        var markup = "<text transform=\"\(m(placement))\" font-size=\"\(n(state.fontSize))\" style=\"\(font.css)\"" + paint
-        if advance > 0 { markup += " textLength=\"\(n(advance))\" lengthAdjust=\"spacingAndGlyphs\"" }
-        markup += ">" + Self.escape(content) + "</text>"
-        if let clip = state.clip { markup = "<g clip-path=\"url(#\(clip))\">\(markup)</g>" }
 
         // Page space has y down; the negated y orders lines like the reader's y-up baselines.
         let end = Matrix.multiply(after, state.ctm)
         texts.append(TextItem(
             x: start.e, y: -start.f, size: state.fontSize * max(abs(start.d), abs(start.b)), endX: end.e,
-            text: content, markup: markup))
+            text: content, placement: placement, advance: advance, style: "\(font.css);font-size:\(n(state.fontSize))px;\(paint)", clip: state.clip))
         return after
     }
 
@@ -654,6 +707,10 @@ private final class HtmlPagePainter {
     }
 
     private func point(_ x: Double, _ y: Double) -> String { n(x) + " " + n(y) }
+
+    private func cssOpacity(_ name: String, _ value: Double) -> String {
+        value < 1 ? ";\(name):\(n(max(0, value)))" : ""
+    }
 
     private func opacity(_ name: String, _ value: Double) -> String {
         value < 1 ? " \(name)=\"\(n(max(0, value)))\"" : ""

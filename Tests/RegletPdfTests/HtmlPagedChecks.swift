@@ -106,12 +106,12 @@ final class HtmlPagedChecks: XCTestCase {
         XCTAssertEqual(try matches(html, "<use href=").count, 2, "the image drawn twice is embedded once")
 
         // The text matrix is (1 0 0 1 x baseline) in page space; right-aligned text ends at 220.
-        let text = try XCTUnwrap(try matches(html, #"<text transform="matrix\(([^)]*)\)"[^>]*textLength="([^"]+)"[^>]*>Hallo</text>"#).first)
-        let matrix = text[1].split(separator: " ").compactMap { Double($0) }
-        let length = try XCTUnwrap(Double(text[2]))
-        XCTAssertEqual(matrix[4] + length, 220, accuracy: 0.01, "the right-aligned text ends at its point")
+        let text = try XCTUnwrap(try matches(html, #"<text class="[^"]+" x="([^"]+)" y="([^"]+)" textLength="([^"]+)"[^>]*>Hallo</text>"#).first)
+        let x = try XCTUnwrap(Double(text[1]))
+        let length = try XCTUnwrap(Double(text[3]))
+        XCTAssertEqual(x + length, 220, accuracy: 0.01, "the right-aligned text ends at its point")
         // Centre anchor with ascender 800 and descender 200: the baseline is 12 * 0.3 below the point.
-        XCTAssertEqual(matrix[5], 43.6, accuracy: 0.01, "the text sits on the PDF's baseline")
+        XCTAssertEqual(try XCTUnwrap(Double(text[2])), 43.6, accuracy: 0.01, "the text sits on the PDF's baseline")
         XCTAssertFalse(try matches(html, #"<path d="M20 791.89L220 791.89" transform="matrix\(1 0 0 -1 0 841.89\)""#).isEmpty,
                        "the line is at the PDF's place")
     }
@@ -126,12 +126,31 @@ final class HtmlPagedChecks: XCTestCase {
             ])]),
         ])
         let (html, _) = try self.html(document, PdfWriteOptions())
-        let texts = try matches(html, #"<text transform="matrix\(1 0 0 1 ([\d.]+) [\d.]+\)"[^>]*textLength="([\d.]+)""#)
+        let texts = try matches(html, #"<text class="[^"]+" x="([\d.]+)" y="[\d.]+" textLength="([\d.]+)""#)
             .map { (x: Double($0[1])!, length: Double($0[2])!) }
-        XCTAssertGreaterThanOrEqual(texts.count, 8, "the words are drawn")
+        XCTAssertEqual(texts.count, 5, "one text per run of one style")
         for index in 0..<(texts.count - 1) {
             XCTAssertEqual(texts[index].x + texts[index].length, texts[index + 1].x, accuracy: 0.01, "text \(index) ends where the next begins")
         }
+    }
+
+    // A line of one style is one text element with classes for font, size and fill, not one element per word.
+    func testTextDocumentsStaySmall() throws {
+        let words = "the quick brown fox jumps over a lazy dog while five boxing wizards jump quickly".split(separator: " ").map(String.init)
+        let paragraphs: [Block] = (0..<40).map { index in
+            Paragraph(inlines: [TextRun(text: (0..<60).map { words[($0 * 7 + index) % words.count] }.joined(separator: " ") + ".")])
+        }
+        let document = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: paragraphs)])
+        var pdf: [UInt8] = []
+        _ = try PdfDocumentWriter.write(document, to: &pdf, options: PdfWriteOptions())
+        let (html, _) = try self.html(document, PdfWriteOptions(), try PdfHtmlOptions(output: .fragment))
+        let pdfTexts = try PdfDocumentReader.readPageTexts(pdf)
+        let htmlTexts = try pageTexts(html)
+        XCTAssertGreaterThanOrEqual(pdfTexts.count, 3, "several pages")
+        XCTAssertLessThanOrEqual(html.utf8.count, pdf.count * 4, "the HTML is at most four times the PDF")
+        XCTAssertEqual(htmlTexts.map(squeeze), pdfTexts.map(squeeze), "the text and its reading order are still the PDF's")
+        XCTAssertFalse(html.contains("<text transform"), "upright text has x and y, no matrix")
+        XCTAssertTrue(try matches(html, "<text[^>]* style=").isEmpty, "text has a class, no inline style")
     }
 
     func testFragmentsAreScoped() throws {

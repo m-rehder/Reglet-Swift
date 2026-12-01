@@ -1,5 +1,16 @@
 # Release notes
 
+## 1.10.0
+
+The Swift port follows Reglet 1.10.0 (.NET).
+
+### Paged HTML
+
+- Much smaller output, as in Reglet (.NET): the text of a line in one style is one SVG `text` instead of one per word
+  and space, with font, size and colour as a class of the document instead of inline on every element, and upright
+  text placed by `x` and `y`. A document of plain paragraphs comes to about the size of its PDF (before some twenty
+  times). Every text still ends where it ends in the PDF; selection, search and copy keep the reading order.
+
 ## 1.9.1
 
 The Swift port follows Reglet 1.9.1 (.NET).
