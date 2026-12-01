@@ -86,7 +86,7 @@ enum PdfHtmlWriter {
         pdfOptions.signature = nil
         var pdf: [UInt8] = []
         let result = try PdfDocumentWriter.write(document, to: &pdf, options: pdfOptions, isCancelled: isCancelled)
-        let fonts = try PdfDocumentBuilder.resolveFonts(pdfOptions, UnsupportedFeatureHandler(.warn))
+        let fonts = try PdfDocumentBuilder.resolveFonts(pdfOptions)
         let handler = UnsupportedFeatureHandler(pdfOptions.unsupportedContent)
         let text = try PdfDocumentReader.pagesToHtml(pdf, document.metadata, fonts, html, handler, isCancelled)
         output.append(contentsOf: Array(text.utf8))

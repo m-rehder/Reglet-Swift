@@ -63,7 +63,10 @@ public enum XlsxWorkbookReader {
         for row in xml.firstElement(s, "sheetData")?.elements(s, "row") ?? [] {
             // Clamped, so a huge r followed by a row without one cannot overflow; the cell check rejects it.
             rowNumber = min(max(int(row, "r") ?? rowNumber + 1, 0), CellReference.maxRow + 1)
-            if ["1", "true"].contains(row.attribute("", "customHeight") ?? ""), let height = double(row, "ht") {
+            // A hidden row is height 0, as the model and both writers keep it.
+            if ["1", "true"].contains(row.attribute("", "hidden") ?? ""), (1...CellReference.maxRow).contains(rowNumber) {
+                sheet.rowHeights[rowNumber] = 0
+            } else if ["1", "true"].contains(row.attribute("", "customHeight") ?? ""), let height = double(row, "ht") {
                 sheet.rowHeights[rowNumber] = height
             }
             var columnNumber = 0
@@ -77,7 +80,7 @@ public enum XlsxWorkbookReader {
         // An overlapping or malformed merge in a foreign file is skipped rather than failing the whole read. Each
         // merge is checked against the earlier ones, so a hostile file with very many merges is cut off.
         for merge in (xml.firstElement(s, "mergeCells")?.elements(s, "mergeCell") ?? []).prefix(maxMerges) {
-            guard let reference = merge.attribute("", "ref"), reference.contains(":"), let range = try? CellRange(reference),
+            guard let reference = merge.attribute("", "ref"), reference.contains(":"), let range = parseRange(reference),
                   range.first != range.last, !sheet.mergedRanges.contains(where: { $0.overlaps(range) }) else { continue }
             sheet.addReadMerge(range)
         }
@@ -136,7 +139,7 @@ public enum XlsxWorkbookReader {
             }
         }
         if let text, !text.isEmpty {
-            try cell.setFormulaResult(text, cached: value)
+            try cell.setFormulaResult(XlsxFormula.fromFile(text), cached: value)
         } else if let value {
             try cell.setReadValue(value)
         }
@@ -309,4 +312,19 @@ public enum XlsxWorkbookReader {
             }
         }
     }
+
+    /// A range: `A1:B2`, or whole rows (`1:3`) and columns (`$A:$C`), as LibreOffice saves a merge of the whole sheet.
+    private static func parseRange(_ text: String) -> CellRange? {
+        let parts = text.replacingOccurrences(of: "$", with: "").split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        if parts.count == 2, parts.allSatisfy({ (1...7).contains($0.count) && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+           let firstRow = Int(parts[0]), let lastRow = Int(parts[1]), firstRow >= 1, lastRow >= firstRow, lastRow <= CellReference.maxRow {
+            return try? CellRange(CellAddress(row: firstRow, column: 1), CellAddress(row: lastRow, column: CellReference.maxColumn))
+        }
+        if parts.count == 2, parts.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy { $0.isASCII && $0.isLetter } }),
+           let first = CellReference.parse(parts[0] + "1"), let last = CellReference.parse(parts[1] + "1"), last.column >= first.column {
+            return try? CellRange(CellAddress(row: 1, column: first.column), CellAddress(row: CellReference.maxRow, column: last.column))
+        }
+        return try? CellRange(text)
+    }
 }
+

@@ -5,6 +5,7 @@ import RegletDocx
 import RegletOdt
 import RegletPdf
 import RegletValidation
+import RegletOds
 import RegletXlsx
 
 /// The tools of the Reglet MCP server (ADR-0045). Every path is checked by `PathPolicy`; a tool throws
@@ -93,7 +94,8 @@ public struct DocumentTools: Sendable {
 
     public func readWorkbook(path: String, maxRows: Int?) throws -> String {
         let input = try paths.existing(path)
-        let workbook = try guarded { try XlsxWorkbookReader.read(try Self.readFile(input)) }
+        let bytes = try Self.readFile(input)
+        let workbook = try guarded { Self.isOds(input) ? try OdsWorkbookReader.read(bytes) : try XlsxWorkbookReader.read(bytes) }
         let limit = min(max(maxRows ?? 200, 1), 100_000)
         let invariant = Locale(identifier: "en_US_POSIX")
         var text = ""
@@ -126,9 +128,12 @@ public struct DocumentTools: Sendable {
         return text
     }
 
+    static func isOds(_ path: String) -> Bool { path.lowercased().hasSuffix(".ods") }
+
     public func createWorkbook(outputPath: String, sheets: [SheetInput], header: Bool, overwrite: Bool) throws -> String {
         let path = try paths.writable(outputPath, overwrite: overwrite)
-        guard path.lowercased().hasSuffix(".xlsx") else { throw ToolError("A workbook is written as .xlsx.") }
+        let ods = Self.isOds(path)
+        guard ods || path.lowercased().hasSuffix(".xlsx") else { throw ToolError("A workbook is written as .xlsx or .ods.") }
         guard !sheets.isEmpty else { throw ToolError("A workbook needs at least one sheet.") }
         let workbook = Workbook()
         for input in sheets {
@@ -163,7 +168,9 @@ public struct DocumentTools: Sendable {
                 sheet.pageSetup.fitToPagesTall = 0
             }
         }
-        let result = try Self.writeFile(path) { bytes in try XlsxWorkbookWriter.write(workbook, to: &bytes) }
+        let result = try Self.writeFile(path) { bytes in
+            ods ? try OdsWorkbookWriter.write(workbook, to: &bytes) : try XlsxWorkbookWriter.write(workbook, to: &bytes)
+        }
         return Self.written(path, result)
     }
 

@@ -212,6 +212,8 @@ public enum XlsxWorkbookWriter {
                 }
                 writer.attribute("", "ht", "", number(height))
                 writer.attribute("", "customHeight", "", "1")
+                // As Excel saves a hidden row; LibreOffice ignores a height of 0 without it.
+                if height == 0 { writer.attribute("", "hidden", "", "1") }
             }
             for cell in byRow[row] ?? [] {
                 if cell.isTooLong {
@@ -276,7 +278,7 @@ public enum XlsxWorkbookWriter {
         let style = try styles.index(cell.style, cell.value)
         if style != 0 { writer.attribute("", "s", "", number(style)) }
         if let formula = cell.formula {
-            writer.element("", "f", main, formula)
+            writer.element("", "f", main, XlsxFormula.toFile(formula))
             writer.endElement()
             return
         }

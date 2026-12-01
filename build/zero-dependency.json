@@ -11,6 +11,7 @@
     "Sources/RegletPdf",
     "Sources/RegletHtml",
     "Sources/RegletXlsx",
+    "Sources/RegletOds",
     "Sources/RegletValidation",
     "Sources/Reglet"
   ],

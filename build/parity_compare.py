@@ -150,6 +150,9 @@ def main():
         summary.append(f"html.html: {'identical' if same else 'DIFFERENT'}")
         if not same:
             problems.append("html.html: bytes differ between Swift and .NET")
+        common, found = compare_zip("workbook.ods", f"{swift_dir}/workbook.ods", f"{ref_dir}/workbook.ods")
+        summary.append(f"workbook.ods: {len(common)} XML parts compared")
+        problems += found
         common, found = compare_pdf("annotations.pdf", f"{swift_dir}/annotations.pdf", f"{ref_dir}/annotations.pdf")
         summary.append(f"annotations.pdf: {len(common)} objects compared")
         problems += found

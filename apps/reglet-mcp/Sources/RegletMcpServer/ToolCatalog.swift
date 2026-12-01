@@ -61,17 +61,17 @@ public enum ToolCatalog {
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
         Tool(
             name: "read_workbook",
-            description: "Reads an Excel workbook (.xlsx) and returns each sheet as tab-separated rows of the values as Excel shows them; formulas are shown as =FORMULA when the file has no calculated value.",
+            description: "Reads a workbook (Excel .xlsx or LibreOffice .ods) and returns each sheet as tab-separated rows of the values as the spreadsheet shows them; formulas are shown as =FORMULA when the file has no calculated value.",
             inputSchema: schema([
-                "path": property("string", "The workbook to read (.xlsx)."),
+                "path": property("string", "The workbook to read (.xlsx or .ods)."),
                 "max_rows": property("integer", "The most rows to return per sheet (default 200)."),
             ], required: ["path"]),
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
         Tool(
             name: "create_workbook",
-            description: "Creates an Excel workbook (.xlsx). Each sheet is a name and rows of cells; a cell that parses as a number (invariant culture, e.g. 12.5) becomes a number, one starting with = becomes a formula (calculated when Excel opens the file), anything else text. The first row can be a bold header.",
+            description: "Creates a workbook, Excel (.xlsx) or LibreOffice (.ods) by the file extension. Each sheet is a name and rows of cells; a cell that parses as a number (invariant culture, e.g. 12.5) becomes a number, one starting with = becomes a formula (calculated when the spreadsheet opens the file), anything else text. The first row can be a bold header.",
             inputSchema: schema([
-                "output_path": property("string", "The file to write (.xlsx)."),
+                "output_path": property("string", "The file to write (.xlsx or .ods)."),
                 "sheets": .object([
                     "type": .string("array"),
                     "description": .string("The sheets, in order."),

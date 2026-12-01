@@ -79,7 +79,7 @@ package enum CellFormatter {
         if let exponent = tokens.firstIndex(where: { $0.kind == .exponent }) {
             return sign + scientific(value, tokens, exponent, locale)
         }
-        if let slash = tokens.firstIndex(where: { $0.kind == .literal && $0.value == "/" }), slash > 0, tokens[slash - 1].kind == .digits {
+        if let slash = tokens.firstIndex(where: { $0.kind == .literal && $0.value == "/" && !$0.quoted }), slash > 0, tokens[slash - 1].kind == .digits {
             return sign + fraction(value, tokens, slash, locale)
         }
         return sign + distribute(value, tokens, locale)
@@ -206,7 +206,7 @@ package enum CellFormatter {
             denominatorEnd += 1
         } else {
             while denominatorEnd < tokens.count, tokens[denominatorEnd].kind == .literal,
-                  tokens[denominatorEnd].value.count == 1, let digit = tokens[denominatorEnd].value.first, digit.isASCII, digit.isNumber {
+                  !tokens[denominatorEnd].value.isEmpty, tokens[denominatorEnd].value.allSatisfy({ $0.isASCII && $0.isNumber }) {
                 fixedDenominator += tokens[denominatorEnd].value
                 denominatorEnd += 1
             }
@@ -488,7 +488,7 @@ package enum CellFormatter {
         return (Int(yearOfEra + era * 400 + (month <= 2 ? 1 : 0)), Int(month), Int(day))
     }
 
-    private static func isMinute(_ tokens: [Token], _ index: Int) -> Bool {
+    package static func isMinute(_ tokens: [Token], _ index: Int) -> Bool {
         guard tokens[index].value.count <= 2 else { return false }
         let before = tokens[..<index].last { $0.kind == .date }
         let after = tokens[(index + 1)...].first { $0.kind == .date }
@@ -502,7 +502,7 @@ package enum CellFormatter {
 
     // MARK: - Tokens
 
-    private static func sections(_ code: String) -> [String] {
+    package static func sections(_ code: String) -> [String] {
         let characters = Array(code)
         var sections: [String] = []
         var start = 0
@@ -527,16 +527,18 @@ package enum CellFormatter {
         return sections
     }
 
-    private enum TokenKind {
+    package enum TokenKind {
         case literal, digits, percent, text, date, amPm, general, condition, exponent
     }
 
-    private struct Token {
-        let kind: TokenKind
-        let value: String
+    /// A token of a format code; `quoted` marks a literal in quotes or after a backslash (`\/` is no fraction).
+    package struct Token {
+        package let kind: TokenKind
+        package let value: String
+        package var quoted = false
     }
 
-    private static func tokens(_ section: String) -> [Token] {
+    package static func tokens(_ section: String) -> [Token] {
         let characters = Array(section)
         var tokens: [Token] = []
         func starts(_ prefix: String, at index: Int) -> Bool {
@@ -550,10 +552,10 @@ package enum CellFormatter {
             switch character {
             case "\"":
                 let end = characters[(index + 1)...].firstIndex(of: "\"") ?? characters.count
-                tokens.append(Token(kind: .literal, value: String(characters[(index + 1)..<end])))
+                tokens.append(Token(kind: .literal, value: String(characters[(index + 1)..<end]), quoted: true))
                 index = end
             case "\\" where index + 1 < characters.count:
-                tokens.append(Token(kind: .literal, value: String(characters[index + 1])))
+                tokens.append(Token(kind: .literal, value: String(characters[index + 1]), quoted: true))
                 index += 1
             case "_" where index + 1 < characters.count:
                 // Space as wide as the next character: one space is the closest plain text.
@@ -598,6 +600,13 @@ package enum CellFormatter {
             case _ where starts("A/P", at: index):
                 tokens.append(Token(kind: .amPm, value: "A/P"))
                 index += 2
+            case "/" where index + 1 < characters.count && ("1"..."9").contains(characters[index + 1]):
+                // A fixed denominator (# ?/16, # ?/100) is one literal; its zeros are no digit placeholders.
+                var end = index + 1
+                while end + 1 < characters.count && characters[end + 1].isASCII && characters[end + 1].isNumber { end += 1 }
+                tokens.append(Token(kind: .literal, value: "/"))
+                tokens.append(Token(kind: .literal, value: String(characters[(index + 1)...end])))
+                index = end
             case _ where starts("General", at: index):
                 tokens.append(Token(kind: .general, value: "General"))
                 index += 6

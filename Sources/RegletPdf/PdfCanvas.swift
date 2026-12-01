@@ -62,7 +62,7 @@ public final class PdfCanvas {
         let resources = PdfResourceManager()
         shared = PdfCanvasShared(PdfFontCatalog(
             PdfStandardFontManager(file, resources), embeddedFonts: PdfTrueTypeFontManager(file, resources, kerning: options.kerning, ligatures: options.ligatures),
-            embeddedSources: try PdfDocumentBuilder.resolveFonts(options, UnsupportedFeatureHandler(.warn)),
+            embeddedSources: try PdfDocumentBuilder.resolveFonts(options),
             requireEmbeddedFonts: options.pdfA != .none, defaultFamily: DocumentDefaults.default.fontFamily))
     }
 

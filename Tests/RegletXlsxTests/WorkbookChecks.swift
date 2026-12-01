@@ -326,6 +326,15 @@ final class WorkbookChecks: XCTestCase {
         XCTAssertEqual(XlsxFormula.shift("SUM(A:A)+SUM($B:C)+SUM(1:3)+SUM($2:$2)+SUM(Sheet2!D:D)+LOG10(A1)", rows: 1, columns: 1),
                        "SUM(B:B)+SUM($B:D)+SUM(2:4)+SUM($2:$2)+SUM(Sheet2!E:E)+LOG10(B2)")
         XCTAssertEqual(XlsxFormula.shift("SUM(XFD:XFD)", rows: 0, columns: 1), "SUM(#REF!)")
+        // Audit 6, nit: structured references with nested brackets and ' escapes are left alone.
+        XCTAssertEqual(XlsxFormula.shift("SUM(Table1[[#This Row],[Q']A1]])+A1", rows: 1, columns: 0), "SUM(Table1[[#This Row],[Q']A1]])+A2")
+        // Audit 6, F5: a name with a non-ASCII letter is one name, not a name and a reference.
+        XCTAssertEqual(XlsxFormula.shift("Umsätze2024*A1+GrößeA1", rows: 1, columns: 0), "Umsätze2024*A2+GrößeA1")
+        XCTAssertEqual(XlsxFormula.toFile("ÄXOR(1,0)"), "ÄXOR(1,0)")
+        let future = XlsxFormula.toFile("CONCAT(\"IFS(\",'T.DIST(x'!A1)&concat(A1)+SUM(FILTER(A1:A3,A1:A3>0))+_xlfn.XLOOKUP(1,A:A,B:B)+MY.IFS(1)+SUM(A1)")
+        XCTAssertEqual(future, "_xlfn.CONCAT(\"IFS(\",'T.DIST(x'!A1)&_xlfn.concat(A1)+SUM(_xlfn._xlws.FILTER(A1:A3,A1:A3>0))+_xlfn.XLOOKUP(1,A:A,B:B)+MY.IFS(1)+SUM(A1)",
+                       "newer functions get _xlfn. once (FILTER also _xlws.), strings, sheet names and other names stay")
+        XCTAssertEqual(XlsxFormula.fromFile(future), "CONCAT(\"IFS(\",'T.DIST(x'!A1)&concat(A1)+SUM(FILTER(A1:A3,A1:A3>0))+XLOOKUP(1,A:A,B:B)+MY.IFS(1)+SUM(A1)")
     }
 
     /// Audit 2026-11-24 (§37): names and texts beyond Excel's limits are kept on reading; many merges stay fast.
@@ -349,6 +358,34 @@ final class WorkbookChecks: XCTestCase {
         XCTAssertEqual(sheet.mergedRanges.count, 10_000, "merges stop at 10,000")
         var output: [UInt8] = []
         XCTAssertThrowsError(try XlsxWorkbookWriter.write(workbook, to: &output), "writing a name Excel refuses is an error")
+
+        // Whole-row and whole-column merges (LibreOffice saves a merge of the whole sheet as 1:1048576) and hidden rows.
+        func sheetOf(_ sheetData: String, _ mergeCells: String) throws -> Worksheet {
+            let zip = ZipWriter()
+            _ = try zip.add("xl/workbook.xml", Array("<workbook xmlns=\"\(main)\" xmlns:r=\"\(rel)\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>".utf8))
+            _ = try zip.add("xl/_rels/workbook.xml.rels", Array("<Relationships xmlns=\"\(pkg)\"><Relationship Id=\"rId1\" Type=\"\(rel)/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>".utf8))
+            _ = try zip.add("xl/worksheets/sheet1.xml", Array("<worksheet xmlns=\"\(main)\"><sheetData>\(sheetData)</sheetData><mergeCells>\(mergeCells)</mergeCells></worksheet>".utf8))
+            return try XCTUnwrap(try XlsxWorkbookReader.read(zip.finalize()).worksheets.first)
+        }
+        let lines = try sheetOf(
+            #"<row r="1"><c r="A1"><v>1</v></c></row><row r="7" hidden="true" ht="13.8"/><row r="8" hidden="1" customHeight="1" ht="20"/>"#,
+            #"<mergeCell ref="1:2"/><mergeCell ref="$5:$5"/><mergeCell ref="1:1048576"/>"#)
+        XCTAssertEqual(lines.mergedRanges.map(\.description), ["A1:XFD2", "A5:XFD5"])
+        XCTAssertEqual(lines.rowHeights[7], 0)
+        XCTAssertEqual(lines.rowHeights[8], 0)
+        XCTAssertEqual(try sheetOf("", #"<mergeCell ref="$D:$E"/><mergeCell ref="G:G"/>"#).mergedRanges.map(\.description), ["D1:E1048576", "G1:G1048576"])
+        XCTAssertEqual(try sheetOf("", #"<mergeCell ref="1:1048576"/>"#).mergedRanges.map(\.description), ["A1:XFD1048576"])
+
+        // A height of 0 is written as a hidden row, which LibreOffice and Excel hide.
+        let hidden = Workbook()
+        let hiddenSheet = try hidden.addWorksheet("S")
+        try hiddenSheet.cell("A1").setValue(.number(1))
+        hiddenSheet.rowHeights[2] = 0
+        var hiddenBytes: [UInt8] = []
+        try XlsxWorkbookWriter.write(hidden, to: &hiddenBytes)
+        let sheetXml = String(decoding: try XCTUnwrap(try ZipReader(hiddenBytes).read("xl/worksheets/sheet1.xml")), as: UTF8.self)
+        XCTAssertTrue(sheetXml.contains(#"<row r="2" ht="0" customHeight="1" hidden="1""#), sheetXml)
+        XCTAssertEqual(try XlsxWorkbookReader.read(hiddenBytes).worksheets.first?.rowHeights[2], 0)
 
         let renamed = Workbook()
         let target = try renamed.addWorksheet("S")

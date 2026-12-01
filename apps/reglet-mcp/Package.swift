@@ -21,6 +21,7 @@ let package = Package(
                 .product(name: "RegletDocx", package: "reglet-swift"),
                 .product(name: "RegletOdt", package: "reglet-swift"),
                 .product(name: "RegletXlsx", package: "reglet-swift"),
+                .product(name: "RegletOds", package: "reglet-swift"),
                 .product(name: "RegletValidation", package: "reglet-swift"),
                 .product(name: "MCP", package: "swift-sdk"),
             ]),

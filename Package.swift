@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "RegletPdf", targets: ["RegletPdf"]),
         .library(name: "RegletHtml", targets: ["RegletHtml"]),
         .library(name: "RegletXlsx", targets: ["RegletXlsx"]),
+        .library(name: "RegletOds", targets: ["RegletOds"]),
         .library(name: "RegletValidation", targets: ["RegletValidation"]),
         .library(name: "RegletHyphenation", targets: ["RegletHyphenation"]),
     ],
@@ -37,6 +38,8 @@ let package = Package(
         ),
         .target(name: "RegletHtml", dependencies: ["RegletCore"]),
         .target(name: "RegletXlsx", dependencies: ["RegletCore", "RegletXml"]),
+        // Workbooks as ODS (ADR-0047); the facade does not reference it.
+        .target(name: "RegletOds", dependencies: ["RegletCore", "RegletXml"]),
         // Document validator (ADR-0044); ECMA-376 and ODF schemas embedded unmodified.
         .target(
             name: "RegletValidation",
@@ -75,7 +78,7 @@ let package = Package(
         // comparison against the .NET reference. Build tool, not shipped.
         .executableTarget(
             name: "ParityWriter",
-            dependencies: ["Reglet", "RegletCore"],
+            dependencies: ["Reglet", "RegletCore", "RegletOds"],
             path: "tools/ParityWriter"),
         .testTarget(
             name: "RegletCoreTests",
@@ -102,6 +105,9 @@ let package = Package(
         .testTarget(
             name: "RegletXlsxTests",
             dependencies: ["RegletXlsx", "RegletCore"]),
+        .testTarget(
+            name: "RegletOdsTests",
+            dependencies: ["RegletOds", "RegletCore", "RegletValidation"]),
         .testTarget(
             name: "RegletHyphenationTests",
             dependencies: ["RegletHyphenation", "RegletCore"]),

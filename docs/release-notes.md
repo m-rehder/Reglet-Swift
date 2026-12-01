@@ -1,5 +1,67 @@
 # Release notes
 
+## 1.9.0
+
+The Swift port follows Reglet 1.9.0 (.NET).
+
+### Workbooks (ODS)
+
+- New target `RegletOds` (ADR-0047, step 1), as in Reglet (.NET): `OdsWorkbookWriter` writes a `Workbook` as ODS for
+  LibreOffice Calc — text, rich text, numbers, dates, booleans, cell styles, merged ranges, column widths and row
+  heights, formulas translated to OpenFormula (LibreOffice calculates them on load), number formats as ODF data styles,
+  images anchored at cells and the page setup. The XML is byte-identical with the .NET writer. `OdsWorkbookReader`
+  reads ODS workbooks back, also the files LibreOffice saves. The MCP server's `create_workbook` and `read_workbook` accept `.ods`.
+
+### XLSX
+
+- Functions Excel added from 2010 on (`CONCAT`, `IFS`, `XLOOKUP`, `FILTER`, …) are written with Excel's `_xlfn.` prefix,
+  as in Reglet (.NET); the reader removes it.
+- ODS formulas: functions whose ODF name differs from Excel's are translated both ways (`FORMULATEXT` is ODF's
+  `FORMULA`, `SKEW.P` `SKEWP`, Excel's old statistics functions `LEGACY.*`), and 99 functions get `COM.MICROSOFT.`, as
+  LibreOffice saves them.
+- `CellFormatter` shows fractions with a fixed denominator of two or more digits (`# ?/100`) right, and a slash in
+  quotes or after a backslash is no fraction.
+- The reader reads merges of whole rows and columns (`1:1048576`, as LibreOffice saves a merge of the whole sheet) and
+  hidden rows (height 0); the writer marks a row of height 0 `hidden="1"`, which LibreOffice needs.
+- Shared formulas: names with non-ASCII letters (`Umsätze2024`) and nested structured references stay as they are.
+
+### Hardening and fixes (audit)
+
+- The ODS reader bounds what small hostile files make it do (cells from repeated rows, text length, digit counts);
+  NaN and infinite values drop the value, not the file.
+- The ODS writer checks widths and heights as for XLSX, stores equal image data once, writes merged ranges as repeated
+  covered cells and reports number formats ODF cannot show.
+- HTML: a page field's font no longer resizes the text around it; a column width below 0.1 % is none.
+- `FontCollection.fromDirectory` throws when not one font file can be read.
+
+## 1.8.0
+
+The Swift port follows Reglet 1.8.0 (.NET).
+
+### HTML
+
+- Tables are read as a browser shows them: without a `border` attribute (or with `border="0"`) a table has no grid,
+  and columns are sized by their content (`autoFit`). Percent widths are read from `<col>`/`<colgroup>` or the cells of
+  the first row (`width` attribute or `style="width:…"`); columns without a width share the rest, and widths that do
+  not fit the table are ignored and reported. A table's own percent `width` becomes its width. Pixel widths are still
+  ignored. HTML→ODT reports once that ODT has no column widths by content.
+- A paragraph right after a table gets the paragraph spacing before it.
+- `<span data-field="page">` and `<span data-field="pages">` are read as page number and page count fields; the
+  paragraph takes the font size and family around its first field.
+
+### Fonts
+
+- `FontCollection.fromDirectory` no longer fails when several fonts claim the same family and style (Light, Condensed
+  and Regular of one macOS `.ttc`): the weight closest to 400 (700 for bold) wins, then a plain style name, then the
+  first file. Fonts it cannot use (CFF outlines, corrupted files) are skipped; only an unreadable directory throws.
+
+### PDF
+
+- A font whose license forbids embedding (OS/2 fsType) is reported only when text asks for its family and gets another
+  font because of it, once per font; before, every such font of the collection was reported.
+- A table column sized to its longest word (AutoFit) could split that word through rounding; the column now keeps
+  0.01 pt of slack.
+
 ## 1.7.18
 
 Fixes on top of 1.7.17; it still follows Reglet 1.7.17 (.NET).

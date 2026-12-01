@@ -76,9 +76,15 @@ final class McpServerChecks: XCTestCase {
         assertToolError("not a valid sheet name", "a sheet name Excel refuses") {
             try tools.createWorkbook(outputPath: "bad.xlsx", sheets: [.init(name: "a/b", rows: [])], header: true, overwrite: false)
         }
-        assertToolError(".xlsx", "create_workbook writes .xlsx only") {
+        assertToolError(".xlsx or .ods", "create_workbook writes .xlsx or .ods only") {
             try tools.createWorkbook(outputPath: "bad.docx", sheets: [.init(name: "S", rows: [])], header: true, overwrite: false)
         }
+        _ = try tools.createWorkbook(outputPath: "sums.ods", sheets: [.init(name: "Items", rows: [
+            ["Item", "Qty", "Price", "Total"], ["Arm", "4", "89.9", "=B2*C2"], ["Note", "n/a", "", ""],
+        ])], header: true, overwrite: false)
+        XCTAssertEqual(try tools.readWorkbook(path: "sums.ods", maxRows: nil), sheet, "an ODS workbook reads the same as its XLSX twin")
+        let odsSums = try tools.validateFile(path: "sums.ods")
+        XCTAssertTrue(odsSums.contains("ODS: valid"), odsSums)
 
         _ = try tools.createDocument(outputPath: "report.pdf", markdown: Self.markdown, title: nil, overwrite: false)
         _ = try tools.mergePdfs(inputPaths: ["report.pdf", "report.pdf"], outputPath: "both.pdf", overwrite: false)

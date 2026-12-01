@@ -34,6 +34,69 @@ foreach (var (name, output) in new[] { ("parity", document), ("styles", StyledDo
 }
 
 {
+    // ADR-0047: the workbook as ODS; the XML parts must be byte-identical.
+    var workbook = new Workbook();
+    var sheet = workbook.AddWorksheet("Costs 2026");
+    sheet.Cell("A1").Value = "Item";
+    sheet.Cell("B1").Value = "  two  spaces\tand a tab";
+    sheet.Cell("C1").Value = "line 1\nline 2";
+    sheet.Cell("A2").Value = 12.5;
+    sheet.Cell("B2").Value = new DateOnly(2026, 11, 30);
+    sheet.Cell("C2").Value = new DateTime(2026, 11, 30, 14, 5, 0);
+    sheet.Cell("D2").Value = true;
+    sheet.Cell("E2").Value = new RichText(new RichTextRun("bold "), new RichTextRun("red", new CellFont { Bold = true, Color = Color.FromHex("C00000"), Name = "Liberation Serif" }));
+    sheet.Cell("A1").Style = new CellStyle
+    {
+        Font = new CellFont { Bold = true, Size = 14 },
+        Fill = Color.FromHex("DDEEFF"),
+        Border = CellBorders.All(new CellBorderLine(CellBorderStyle.Medium, Color.FromHex("336699"))),
+        HorizontalAlignment = CellHorizontalAlignment.Center,
+        VerticalAlignment = CellVerticalAlignment.Top,
+        WrapText = true,
+    };
+    sheet.Cell("A3").Style = new CellStyle { Indent = 2 };
+    sheet.Cell("A3").Value = "indented";
+    sheet.Cell("F6").Value = "far";
+    sheet.Merge("A5:C5");
+    sheet.Cell("A5").Value = "merged";
+    sheet.ColumnWidths[1] = 20;
+    sheet.ColumnWidths[2] = 20;
+    sheet.RowHeights[1] = 30;
+    workbook.AddWorksheet("Second").Cell("A1").Value = 1;
+    foreach (var (reference, formula) in new[] { ("B1", "A1*2"), ("C1", "SUM(A1:B1)"), ("D1", "'Costs 2026'!A2+1"), ("E1", "IF(A1>0,\"pos\",\"neg\")"), ("F1", "CONCAT(\"a\",\"b\")"), ("G1", "AND(TRUE,NOT(FALSE))"), ("H1", "ROUND(2.345,2)"), ("I1", "_xlfn.TEXTJOIN(\"-\",TRUE,\"x\",\"y\")"), ("J1", "SUM($A$1:B1)*(1+1)") })
+    {
+        workbook["Second"].Cell(reference).Formula = formula;
+    }
+
+    var formats = workbook.AddWorksheet("Formats");
+    var codes = new[] { "0", "0.00", "#,##0", "#,##0.00", "#,##0.00;[Red]-#,##0.00", "#,##0.00;(#,##0.00);\"-\"", "0%", "0.0%", "0.00E+00", "# ?/?", "?/?", "# ?/8", "000-00-0000", "#,##0,", "[$€-407] #,##0.00", "#,##0.00 [$€-407]", "[>=100]\"big \"0;[<0]\"neg \"0;\"small \"0", "d.m.yyyy", "dd.mm.yyyy hh:mm", "dddd, d. mmmm yyyy", "mmm yy", "h:mm AM/PM", "[h]:mm:ss", "mm:ss.0", "@", "\"Nr. \"@", "General", "0.0#", "#.00", "0.00\" kg\"", "yyyy-mm-dd" };
+    for (var row = 0; row < codes.Length; row++)
+    {
+        formats.Cell(row + 1, 1).Value = codes[row].Contains('@') ? "text" : 1234.567;
+        formats.Cell(row + 1, 2).Value = codes[row].Contains('@') ? "text" : -45000.75;
+        formats.Cell(row + 1, 1).Style = new CellStyle { NumberFormat = codes[row] };
+        formats.Cell(row + 1, 2).Style = new CellStyle { NumberFormat = codes[row] };
+    }
+
+    var parityPng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8DwHwQZGBgAJPIF+08CpZgAAAAASUVORK5CYII=");
+    formats.Images.Add(new WorksheetImage(parityPng, 2, 3) { WidthPixels = 80, HeightPixels = 40, AlternativeText = "Logo" });
+    formats.PageSetup = formats.PageSetup with
+    {
+        Orientation = PageOrientation.Landscape,
+        PaperSize = SheetPaperSize.Letter,
+        FitToPagesWide = 1,
+        FitToPagesTall = 0,
+        Margins = new PageMargins(Length.FromCentimeters(1), Length.FromCentimeters(2), Length.FromCentimeters(3), Length.FromCentimeters(4)),
+        PrintArea = "A1:B20",
+        RepeatRows = (2, 3),
+    };
+
+    await using var stream = File.Create(Path.Combine(directory, "workbook.ods"));
+    await new OdsWorkbookWriter().WriteAsync(workbook, stream);
+    Console.WriteLine("written: workbook.ods");
+}
+
+{
     // OF-F01: the PDF with non-link annotations.
     await using var stream = File.Create(Path.Combine(directory, "annotations.pdf"));
     await new PdfDocumentWriter().WriteAsync(document, stream, new PdfWriteOptions

@@ -20,7 +20,7 @@ replaced only with `overwrite: true`, and always through a temporary file, so a 
 | `read_document` | a document as Markdown-like text |
 | `fill_template` | `{{Name}}` placeholders of a DOCX or ODT template |
 | `validate_file` | DOCX, XLSX, ODT/ODS or PDF against the standards |
-| `read_workbook` / `create_workbook` | XLSX as tab-separated rows; codes such as `01067` stay text |
+| `read_workbook` / `create_workbook` | XLSX or ODS as tab-separated rows; codes such as `01067` stay text |
 | `merge_pdfs` / `extract_pdf_pages` | PDF pages |
 
 A client configuration (for example Claude Desktop):

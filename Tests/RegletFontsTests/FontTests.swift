@@ -155,5 +155,33 @@ final class FontCollectionTests: XCTestCase {
         XCTAssertEqual(collection.count, 2)
         XCTAssertEqual(collection.familyNames, ["Dir"])
         XCTAssertEqual(collection.faces("Dir").map(\.styleName), ["Regular", "Bold"])
+
+        // Light, Condensed and Regular all claim "normal" (as in a macOS .ttc): the directory still loads, and the
+        // weight closest to 400 with a plain style name wins, not the first file. The same for bold.
+        try Data(SyntheticFont.build(family: "Dir", style: "Light", weight: 300))
+            .write(to: directory.appendingPathComponent("0-light.ttf"))
+        try Data(SyntheticFont.build(family: "Dir", style: "Condensed", weight: 400))
+            .write(to: directory.appendingPathComponent("1-condensed.ttf"))
+        try Data(SyntheticFont.build(family: "Dir", style: "Semibold", weight: 600, fsSelection: 0x20))
+            .write(to: directory.appendingPathComponent("2-semibold.ttf"))
+        let crowded = try FontCollection.fromDirectory(directory.path)
+        XCTAssertEqual(crowded.faces("Dir").map(\.styleName), ["Regular", "Bold"])
+
+        // A corrupted file and a CFF font (as in every macOS font directory) are skipped, the others stay.
+        try Data([1, 2, 3, 4]).write(to: directory.appendingPathComponent("3-broken.ttf"))
+        try Data(Array("OTTO".utf8) + [UInt8](repeating: 0, count: 8)).write(to: directory.appendingPathComponent("4-cff.ttf"))
+        let skipped = try FontCollection.fromDirectory(directory.path)
+        XCTAssertEqual(skipped.faces("Dir").map(\.styleName), ["Regular", "Bold"])
+
+        // Audit 6, nit: when no font file can be read at all (no permission), that is an error, not an empty collection.
+        let locked = directory.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        let file = locked.appendingPathComponent("a.ttf")
+        try Data(SyntheticFont.build(family: "Locked", style: "Regular")).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+        if (try? Data(contentsOf: file)) == nil {
+            XCTAssertThrowsError(try FontCollection.fromDirectory(locked.path), "a directory whose fonts cannot be read is an error")
+        }
     }
 }

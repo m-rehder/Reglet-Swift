@@ -165,6 +165,8 @@ final class HtmlConverter {
         var runFormat: HtmlFormat?
         var run = ""
         var pendingSpace = false
+        /// The format around the first page field; fields have no format of their own and take the paragraph's.
+        var fieldFormat: HtmlFormat?
         /// How often the inlines were flushed into a paragraph (a block inside a link does that).
         var flushes = 0
 
@@ -253,20 +255,47 @@ final class HtmlConverter {
         try trimmedLast(builder)
         if !builder.inlines.isEmpty {
             try count()
-            output.append(Paragraph(inlines: builder.inlines, style: builder.style ?? ParagraphStyle.default))
+            var style = builder.style ?? ParagraphStyle.default
+            if let field = builder.fieldFormat, style.fontSize == nil, style.fontFamily == nil {
+                style.fontSize = try field.size.map { try Length(points: $0) }
+                style.fontFamily = field.family
+                // The field takes the paragraph's font; text without a size or font of its own keeps the default it had.
+                builder.inlines = try pin(builder.inlines, size: style.fontSize != nil, family: style.fontFamily != nil)
+            }
+            // A browser puts a paragraph's top margin after a table; the model only has the space after paragraphs.
+            if output.last is TableBlock, style.spaceBefore == nil { style.spaceBefore = Typography.paragraphSpaceAfter }
+            output.append(Paragraph(inlines: builder.inlines, style: style))
         }
         output.append(contentsOf: builder.images)
         builder.inlines.removeAll()
         builder.images.removeAll()
         builder.pendingSpace = false
+        builder.fieldFormat = nil
         builder.flushes += 1
     }
 
     private func copy(_ run: TextRun, _ text: String) throws -> TextRun {
+        try copy(run, text, fontSize: run.fontSize, fontFamily: run.fontFamily)
+    }
+
+    private func copy(_ run: TextRun, _ text: String, fontSize: Length?, fontFamily: String?) throws -> TextRun {
         try TextRun(
             text: text, bold: run.bold, italic: run.italic, underline: run.underline, strikethrough: run.strikethrough,
-            baseline: run.baseline, background: run.background, fontFamily: run.fontFamily, fontSize: run.fontSize,
+            baseline: run.baseline, background: run.background, fontFamily: fontFamily, fontSize: fontSize,
             color: run.color)
+    }
+
+    /// The inlines with the document's default size and font on text runs (also in links) that have none.
+    private func pin(_ inlines: [Inline], size: Bool, family: Bool) throws -> [Inline] {
+        try inlines.map { inline in
+            if let run = inline as? TextRun, (size && run.fontSize == nil) || (family && run.fontFamily == nil) {
+                return try copy(run, run.text,
+                                fontSize: run.fontSize ?? (size ? DocumentDefaults.default.fontSize : nil),
+                                fontFamily: run.fontFamily ?? (family ? DocumentDefaults.default.fontFamily : nil))
+            }
+            if let link = inline as? Hyperlink { return try Hyperlink(target: link.target, inlines: try pin(link.inlines, size: size, family: family)) }
+            return inline
+        }
     }
 
     private func count() throws {
@@ -311,6 +340,15 @@ final class HtmlConverter {
             }
 
             let inner = HtmlStyles.apply(format, child, Self.baseSize)
+            if let field = child.attribute("data-field"), let pageField = Self.pageField(field) {
+                // <span data-field="page"> and "pages": the content is only a placeholder for the browser.
+                try closeRun(builder)
+                builder.inlines.append(pageField)
+                if builder.fieldFormat == nil { builder.fieldFormat = inner }
+                builder.pendingSpace = false
+                continue
+            }
+
             if name == "a", let href = child.attribute("href"), !href.isEmpty {
                 try closeRun(builder)
                 var start = builder.inlines.count
@@ -387,6 +425,14 @@ final class HtmlConverter {
         try flush(builder, &output)
     }
 
+    private static func pageField(_ name: String) -> Inline? {
+        switch HtmlStyles.trim(name).lowercased() {
+        case "page": return PageNumberField()
+        case "pages": return PageCountField()
+        default: return nil
+        }
+    }
+
     private func readList(_ list: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ level: Int) throws {
         let ordered = list.name == "ol"
         usesBullet = usesBullet || !ordered
@@ -457,13 +503,59 @@ final class HtmlConverter {
         if tableRows.isEmpty { return }
 
         try count()
-        let border: ParagraphBorder? = (HtmlStyles.parseDigits(table.attribute("border")).map { $0 > 0 } ?? false) ? try ParagraphBorder() : nil
+        // As in a browser: no grid without a border attribute, columns sized by their content unless widths are given.
+        let border: ParagraphBorder = (HtmlStyles.parseDigits(table.attribute("border")).map { $0 > 0 } ?? false) ? try ParagraphBorder() : .none
+        let percents = columnPercents(table, rows, tableRows)
+        let tableWidth = Self.percent(table).flatMap { $0 <= TableBlock.maxWidthPercent ? $0 : nil }
         do {
-            output.append(try TableBlock(rows: tableRows, border: border))
+            output.append(try TableBlock(
+                rows: tableRows, border: border, widthPercent: tableWidth,
+                columnWidthPercents: percents, autoFit: percents == nil))
         } catch is RegletError {
             warn("HTML: a table with inconsistent rows is read as text.")
             for cell in tableRows.flatMap({ $0.cells }) { output.append(contentsOf: cell.blocks) }
         }
+    }
+
+    /// Column widths in percent from `col` elements or, without them, from the cells of the first row; columns
+    /// without a width share the rest. Nil when no column has a percent width or the widths do not fit the table.
+    // shortcut: only percent widths are read (pixel widths are ignored); add pixels when templates need fixed widths.
+    private func columnPercents(_ table: HtmlNode, _ rows: [(row: HtmlNode, inHead: Bool)], _ tableRows: [TableRow]) -> [Double]? {
+        let cols = table.children.flatMap { $0.name == "colgroup" ? $0.children : [$0] }.filter { $0.name == "col" }
+        // The width of a col applies to each column it spans; the width of a cell to all its columns together.
+        let sources: [(node: HtmlNode, span: Int, share: Int)] = !cols.isEmpty
+            ? cols.map { ($0, Self.span($0.attribute("span")), 1) }
+            : (rows.first?.row.children ?? []).filter { $0.name == "td" || $0.name == "th" }.map {
+                let span = Self.span($0.attribute("colspan"))
+                return ($0, span, span)
+            }
+        let columns = tableRows.map { $0.cells.reduce(0) { $0 + $1.columnSpan } }.max() ?? 0
+        var declared: [Double?] = []
+        for source in sources {
+            // More declared columns than the table has cannot fit; stop before many col spans grow the list.
+            if declared.count > columns { break }
+            let percent = Self.percent(source.node).map { $0 / Double(source.share) }
+            declared.append(contentsOf: repeatElement(percent, count: source.span))
+        }
+
+        if declared.allSatisfy({ $0 == nil }) { return nil }
+        let known = declared.reduce(0) { $0 + ($1 ?? 0) }
+        let missing = declared.filter { $0 == nil }.count
+        if declared.count != columns || known > 100 + 1e-9 || (missing > 0 && known >= 100) {
+            warn("HTML: column widths that do not fit the table are ignored.")
+            return nil
+        }
+
+        return declared.map { $0 ?? (100 - known) / Double(missing) }
+    }
+
+    /// A width in percent from the `style` or the `width` attribute; nil for other units.
+    /// Below 0.1 % a browser keeps the content's width; the column is one without a width of its own.
+    private static func percent(_ element: HtmlNode) -> Double? {
+        guard let raw = HtmlStyles.declarations(element.attribute("style"))["width"] ?? element.attribute("width") else { return nil }
+        let value = HtmlStyles.trim(raw)
+        guard value.hasSuffix("%"), let percent = HtmlStyles.parseDouble(String(value.dropLast())), percent.isFinite, percent >= 0.1 else { return nil }
+        return percent
     }
 
     private static func span(_ value: String?) -> Int {

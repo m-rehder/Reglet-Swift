@@ -105,6 +105,68 @@ final class HtmlChecks: XCTestCase {
         XCTAssertEqual(table.rows.count, 2)
         XCTAssertTrue(table.rows[0].isHeader)
         XCTAssertEqual(table.rows[1].cells[0].columnSpan, 2)
+        XCTAssertNotEqual(table.border?.style, BorderStyle.none, "border=1 draws a grid")
+        XCTAssertTrue(table.autoFit && table.columnWidthPercents == nil, "columns by content")
+
+        // As in a browser: no border attribute, no grid; percent widths from the first row, the rest shared.
+        let plain = blocks(try read("<table width=\"100%\"><tr><td style=\"width:50%\">a<td>b<td>c</table><p>after</p>"))
+        let widths = try XCTUnwrap(plain[0] as? TableBlock)
+        XCTAssertEqual(widths.border?.style, BorderStyle.none)
+        XCTAssertFalse(widths.autoFit)
+        XCTAssertEqual(widths.widthPercent, 100)
+        XCTAssertEqual(widths.columnWidthPercents, [50, 25, 25])
+        // Audit 6, nit: a width below 0.1 % is none, so the column shares the rest.
+        let tiny = try XCTUnwrap(blocks(try read("<table width=\"100%\"><tr><td width=\"1e-300%\">a<td width=\"50%\">b</table>"))[0] as? TableBlock)
+        XCTAssertEqual(tiny.columnWidthPercents, [50, 50])
+        XCTAssertEqual((plain[1] as? Paragraph)?.style.spaceBefore, Typography.paragraphSpaceAfter, "space after a table")
+
+        // col elements win over the cells; a col span repeats its width, a colspan shares it; widths that do not fit are reported.
+        let cols = try XCTUnwrap(blocks(try read("<table><colgroup><col width=\"20%\"><col span=\"2\" width=\"40%\"></colgroup><tr><td width=\"90%\">a<td>b<td>c</table>"))[0] as? TableBlock)
+        XCTAssertEqual(cols.columnWidthPercents, [20, 40, 40])
+        let tooWide = try read("<table><tr><td width=\"80%\">a<td width=\"40%\">b<tr><td colspan=\"2\" width=\"10%\">c</table>")
+        XCTAssertNil((blocks(tooWide)[0] as? TableBlock)?.columnWidthPercents)
+        XCTAssertEqual(tooWide.warnings.count, 1)
+        let shared = try XCTUnwrap(blocks(try read("<table><tr><td colspan=\"2\" width=\"60%\">a<td>b<tr><td>c<td>d<td>e</table>"))[0] as? TableBlock)
+        XCTAssertEqual(shared.columnWidthPercents, [30, 30, 40])
+
+        // A column sized to its longest word keeps the word whole (it was split by rounding: "Pos" | ".").
+        var pdf: [UInt8] = []
+        try DocumentWriter.write(try read("<table><tr><th>Pos.<th>B</table>").document, to: &pdf, format: .pdf)
+        let text = try DocumentReader.readPdfPages(pdf)[0]
+        XCTAssertTrue(text.hasPrefix("Pos. B"), text)
+    }
+
+    func testReadsPageFields() throws {
+        // <span data-field="page|pages"> become page fields; the paragraph takes the font around the first field.
+        let html = "<p><span style=\"font-size:8pt\">Seite <span data-field=\"page\">9</span> von <span data-field=\"pages\">9</span></span></p>"
+        let paragraph = try XCTUnwrap(blocks(try read(html))[0] as? Paragraph)
+        XCTAssertEqual(paragraph.inlines.count, 4)
+        XCTAssertEqual((paragraph.inlines[0] as? TextRun)?.text, "Seite ")
+        XCTAssertTrue(paragraph.inlines[1] is PageNumberField)
+        XCTAssertEqual((paragraph.inlines[2] as? TextRun)?.text, " von ")
+        XCTAssertTrue(paragraph.inlines[3] is PageCountField)
+        XCTAssertEqual(paragraph.style.fontSize, try Length(points: 8))
+        let other = try XCTUnwrap(blocks(try read("<p><span data-field=\"other\">x</span></p>"))[0] as? Paragraph)
+        XCTAssertEqual((other.inlines.first as? TextRun)?.text, "x")
+
+        // Audit 6, H1: text around the field keeps its own size; only the field takes the paragraph's.
+        let big = try XCTUnwrap(blocks(try read("<p>Seite <span data-field=\"page\" style=\"font-size:30pt\">1</span> von <a href=\"https://example.org\">x</a></p>"))[0] as? Paragraph)
+        XCTAssertEqual(big.style.fontSize, try Length(points: 30))
+        XCTAssertEqual((big.inlines[0] as? TextRun)?.fontSize, try Length(points: 11))
+        XCTAssertEqual((big.inlines[2] as? TextRun)?.fontSize, try Length(points: 11))
+        XCTAssertEqual(((big.inlines[3] as? Hyperlink)?.inlines.first as? TextRun)?.fontSize, try Length(points: 11))
+        let small = try XCTUnwrap(blocks(try read("<p><span style=\"font-size:8pt\">Seite <span data-field=\"page\">1</span></span> and more text</p>"))[0] as? Paragraph)
+        XCTAssertEqual((small.inlines[0] as? TextRun)?.fontSize, try Length(points: 8))
+        XCTAssertEqual((small.inlines.last as? TextRun)?.fontSize, try Length(points: 11))
+
+        let document = try PortableDocument(DocumentMetadata(), Section(
+            blocks: [Paragraph(TextRun(text: "a")), PageBreak(), Paragraph(TextRun(text: "b"))],
+            footer: HeaderFooter(paragraph)))
+        var pdf: [UInt8] = []
+        try DocumentWriter.write(document, to: &pdf, format: .pdf)
+        let pages = try DocumentReader.readPdfPages(pdf)
+        XCTAssertEqual(pages.count, 2)
+        XCTAssertTrue(pages[1].contains("Seite 2 von 2"), pages.joined(separator: " / "))
     }
 
     private func sample() throws -> PortableDocument {

@@ -1,6 +1,7 @@
 import Foundation
 import Reglet
 import RegletCore
+import RegletOds
 import RegletPdf
 
 // Phase 30 cross-parity helper: writes the fixed parity document to DOCX, ODT and
@@ -438,6 +439,53 @@ do {
     _ = try DocumentWriter.write(
         try htmlDocument(), toFile: (directory as NSString).appendingPathComponent("html.html"))
     print("written: html.html")
+    // ADR-0047: the workbook as ODS; the XML parts must be byte-identical.
+    let workbook = Workbook()
+    let sheet = try workbook.addWorksheet("Costs 2026")
+    try sheet.cell("A1").setValue(.text("Item"))
+    try sheet.cell("B1").setValue(.text("  two  spaces\tand a tab"))
+    try sheet.cell("C1").setValue(.text("line 1\nline 2"))
+    try sheet.cell("A2").setValue(.number(12.5))
+    try sheet.cell("B2").setValue(.date(Date(timeIntervalSince1970: 1_795_996_800)))
+    try sheet.cell("C2").setValue(.date(Date(timeIntervalSince1970: 1_795_996_800 + 14 * 3600 + 5 * 60)))
+    try sheet.cell("D2").setValue(.boolean(true))
+    try sheet.cell("E2").setValue(.richText(try RichText([
+        RichTextRun("bold "),
+        RichTextRun("red", font: CellFont(name: "Liberation Serif", bold: true, color: try Color(hex: "C00000"))),
+    ])))
+    try sheet.cell("A1").style = CellStyle(
+        font: CellFont(size: 14, bold: true), fill: try Color(hex: "DDEEFF"),
+        border: .all(CellBorderLine(.medium, color: try Color(hex: "336699"))),
+        horizontalAlignment: .center, verticalAlignment: .top, wrapText: true)
+    try sheet.cell("A3").style = CellStyle(indent: 2)
+    try sheet.cell("A3").setValue(.text("indented"))
+    try sheet.cell("F6").setValue(.text("far"))
+    try sheet.merge("A5:C5")
+    try sheet.cell("A5").setValue(.text("merged"))
+    sheet.columnWidths[1] = 20
+    sheet.columnWidths[2] = 20
+    sheet.rowHeights[1] = 30
+    try workbook.addWorksheet("Second").cell("A1").setValue(.number(1))
+    for (reference, formula) in [("B1", "A1*2"), ("C1", "SUM(A1:B1)"), ("D1", "'Costs 2026'!A2+1"), ("E1", "IF(A1>0,\"pos\",\"neg\")"), ("F1", "CONCAT(\"a\",\"b\")"), ("G1", "AND(TRUE,NOT(FALSE))"), ("H1", "ROUND(2.345,2)"), ("I1", "_xlfn.TEXTJOIN(\"-\",TRUE,\"x\",\"y\")"), ("J1", "SUM($A$1:B1)*(1+1)")] {
+        try workbook["Second"]!.cell(reference).formula = formula
+    }
+    let formats = try workbook.addWorksheet("Formats")
+    let codes = ["0", "0.00", "#,##0", "#,##0.00", "#,##0.00;[Red]-#,##0.00", "#,##0.00;(#,##0.00);\"-\"", "0%", "0.0%", "0.00E+00", "# ?/?", "?/?", "# ?/8", "000-00-0000", "#,##0,", "[$€-407] #,##0.00", "#,##0.00 [$€-407]", "[>=100]\"big \"0;[<0]\"neg \"0;\"small \"0", "d.m.yyyy", "dd.mm.yyyy hh:mm", "dddd, d. mmmm yyyy", "mmm yy", "h:mm AM/PM", "[h]:mm:ss", "mm:ss.0", "@", "\"Nr. \"@", "General", "0.0#", "#.00", "0.00\" kg\"", "yyyy-mm-dd"]
+    for (row, code) in codes.enumerated() {
+        for (column, number) in [(1, 1234.567), (2, -45000.75)] {
+            let cell = try formats.cell(row: row + 1, column: column)
+            try cell.setValue(code.contains("@") ? .text("text") : .number(number))
+            cell.style = CellStyle(numberFormat: code)
+        }
+    }
+    let parityPng: [UInt8] = Array(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGP4z8DwHwQZGBgAJPIF+08CpZgAAAAASUVORK5CYII=")!)
+    formats.images.append(try WorksheetImage(parityPng, at: CellAddress(row: 2, column: 3), widthPixels: 80, heightPixels: 40, alternativeText: "Logo"))
+    formats.pageSetup = SheetPageSetup(
+        orientation: .landscape, paperSize: .letter, fitToPagesWide: 1, fitToPagesTall: 0,
+        margins: try PageMargins(top: try Length(centimeters: 1), right: try Length(centimeters: 2), bottom: try Length(centimeters: 3), left: try Length(centimeters: 4)),
+        printArea: try CellRange("A1:B20"), repeatRows: 2...3)
+    _ = try OdsWorkbookWriter.write(workbook, toFile: (directory as NSString).appendingPathComponent("workbook.ods"))
+    print("written: workbook.ods")
 } catch {
     FileHandle.standardError.write(Data("ParityWriter error: \(error)\n".utf8))
     exit(1)

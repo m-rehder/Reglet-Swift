@@ -1519,6 +1519,15 @@ RegletFonts: property FontMatch.syntheticBold
 RegletFonts: property FontMatch.syntheticItalic
 RegletFonts: struct FontCollection
 RegletFonts: struct FontMatch
+RegletOds: enum OdsWorkbookReader
+RegletOds: enum OdsWorkbookWriter
+RegletOds: init OdsWriteOptions.init(options:)
+RegletOds: method OdsWorkbookReader.read(_:isCancelled:)
+RegletOds: method OdsWorkbookWriter.write(_:to:options:isCancelled:)
+RegletOds: method OdsWorkbookWriter.write(_:toFile:options:isCancelled:)
+RegletOds: property OdsWriteOptions.default
+RegletOds: property OdsWriteOptions.options
+RegletOds: struct OdsWriteOptions
 RegletOdt: enum OdtDocumentReader
 RegletOdt: enum OdtDocumentWriter
 RegletOdt: enum OdtSignatureReader

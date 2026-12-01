@@ -22,7 +22,7 @@ identical, and the readers give the same model.
 | Security | Encrypted DOCX and ODT, signed DOCX and ODT, limits against malicious input |
 | Validation | `DocumentValidator` checks DOCX, XLSX, ODT/ODS and PDF files for what Word, Excel, LibreOffice and PDF readers reject: package structure, content types and relationships, the ECMA-376 schemas with Office's markup compatibility, ODF mimetype, manifest and the ODF 1.3/1.4 RELAX NG schemas, PDF cross-references, page tree, content streams and fonts; findings with part and line (`RegletValidation`) |
 | AI agents | An MCP server (`reglet-mcp`, package `reglet-mcp`) gives agents nine tools: create documents from Markdown, convert, read, fill templates, validate, create and read workbooks, merge and split PDFs; files only inside the directories it is given |
-| Workbooks | Excel (XLSX) workbooks written and read (`RegletXlsx`): sheets, text, numbers, dates, rich text, formulas recalculated on open, number formats, fonts, fills, borders, alignment, merged cells, column widths and row heights, images, page setup with fit to page, print area and repeated rows; values formatted as Excel shows them |
+| Workbooks | Excel (XLSX) workbooks written and read (`RegletXlsx`): sheets, text, numbers, dates, rich text, formulas recalculated on open, number formats, fonts, fills, borders, alignment, merged cells, column widths and row heights, images, page setup with fit to page, print area and repeated rows; values formatted as Excel shows them. The same workbook as ODS for LibreOffice Calc (`RegletOds`: written and read with values, rich text, formulas, number formats, styles, merged cells, geometry, images and page setup) |
 
 The exact state of every feature per format is in the [feature matrix](https://github.com/m-rehder/Reglet/blob/main/docs/feature-matrix.md).
 
@@ -35,6 +35,7 @@ The exact state of every feature per format is in the [feature matrix](https://g
 | Portable Document Format (PDF) | `.pdf` | ISO 32000-1 (PDF 1.7), PDF/A-2/3 |
 | HTML | `.html` | HTML5 |
 | SpreadsheetML (XLSX) | `.xlsx` | ECMA-376 (`RegletXlsx`) |
+| OpenDocument Spreadsheet (ODS) | `.ods` | ODF 1.3 (`RegletOds`) |
 
 Each format is written and read. Reading takes the content into the model; it does not convert foreign files
 pixel-exactly.
@@ -72,7 +73,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`,
 `RegletDocx` or `RegletPdf`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.7.18")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.9.0")
 ```
 
 ## Five-minute example

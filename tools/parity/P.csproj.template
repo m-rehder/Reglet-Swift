@@ -12,5 +12,6 @@
     <ProjectReference Include="__REFERENCE__/src/Reglet.Odt/Reglet.Odt.csproj" />
     <ProjectReference Include="__REFERENCE__/src/Reglet.Pdf/Reglet.Pdf.csproj" />
     <ProjectReference Include="__REFERENCE__/src/Reglet.Core/Reglet.Core.csproj" />
+    <ProjectReference Include="__REFERENCE__/src/Reglet.Ods/Reglet.Ods.csproj" />
   </ItemGroup>
 </Project>

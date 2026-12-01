@@ -197,12 +197,14 @@ enum PdfDocumentBuilder {
         }
 
         let standardFonts = PdfStandardFontManager(file, resources)
-        let embeddedSources = try resolveFonts(options, handler)
+        let allFonts = try mergeFonts(options)
         let embeddedFonts = PdfTrueTypeFontManager(file, resources, kerning: options.kerning, ligatures: options.ligatures)
         let fontCatalog = PdfFontCatalog(
-            standardFonts, embeddedFonts: embeddedFonts, embeddedSources: embeddedSources,
+            standardFonts, embeddedFonts: embeddedFonts, embeddedSources: allFonts?.filtered { $0.canEmbed },
             requireEmbeddedFonts: options.pdfA != .none,
-            defaultFamily: document.defaults.fontFamily)
+            defaultFamily: document.defaults.fontFamily,
+            restrictedFonts: allFonts?.filtered { !$0.canEmbed },
+            handler: handler)
 
         // Headers, footers and page decoration are drawn on every page; their
         // warnings are collected here and reported once each.
@@ -505,12 +507,15 @@ enum PdfDocumentBuilder {
         }
     }
 
-    /// Merges `PdfWriteOptions.fontCollection` and `PdfWriteOptions.fonts` together
-    /// and checks the embedding rights. A font that per OS/2 must not be embedded is
-    /// reported (warning or error depending on `unsupportedContent`).
-    static func resolveFonts(
-        _ options: PdfWriteOptions, _ handler: UnsupportedFeatureHandler
-    ) throws -> FontCollection? {
+    /// The fonts of `PdfWriteOptions.fontCollection` and `PdfWriteOptions.fonts` that may be embedded. A font whose
+    /// license (OS/2 fsType) forbids embedding is left out; its text falls back to the standard fonts (or, for PDF/A,
+    /// is rejected). The writer reports such a font only when text asks for it (`PdfFontCatalog`).
+    static func resolveFonts(_ options: PdfWriteOptions) throws -> FontCollection? {
+        try mergeFonts(options)?.filtered { $0.canEmbed }
+    }
+
+    /// Merges `PdfWriteOptions.fontCollection` and `PdfWriteOptions.fonts`.
+    static func mergeFonts(_ options: PdfWriteOptions) throws -> FontCollection? {
         var fonts = options.fontCollection
         if let legacy = options.fonts, !legacy.isEmpty {
             var collection = fonts ?? FontCollection.empty
@@ -526,18 +531,7 @@ enum PdfDocumentBuilder {
             fonts = collection
         }
 
-        guard let fonts else { return nil }
-
-        for family in fonts.familyNames.sorted() {
-            for face in fonts.faces(family) where !face.canEmbed {
-                try handler.report(
-                    "PDF: the font '\(face.postScriptName)' does not permit embedding according to its license (OS/2 fsType) and is not used.")
-            }
-        }
-
-        // A font whose license forbids embedding is not embedded; its text falls back
-        // to the standard fonts.
-        return fonts.filtered { $0.canEmbed }
+        return fonts
     }
 
     static func writeInfo(_ tokens: PdfTokenWriter, _ metadata: DocumentMetadata) {

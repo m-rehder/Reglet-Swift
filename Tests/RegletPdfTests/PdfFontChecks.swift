@@ -124,6 +124,22 @@ final class PdfFontChecks: XCTestCase {
                 return XCTFail("expected unsupported, got \(error)")
             }
         }
+
+        // A restricted font the document does not ask for (one of many in a font directory) is not reported, also not
+        // in fail mode; a restricted bold style is reported when bold text of the family is drawn with its regular style.
+        let unused = try PortableDocumentBuilder().paragraph { try $0.span("AB") }.build()
+        XCTAssertTrue(try PdfDocumentWriter.write(unused, to: &output, options: failOptions).warnings.isEmpty)
+        let mixed = try FontCollection.empty
+            .add(FontFace.load(PdfSyntheticFont.build(family: "Mix", style: "Regular")))
+            .add(FontFace.load(PdfSyntheticFont.build(family: "Mix", style: "Bold", weight: 700, fsSelection: 0x20, fsType: 0x0002)))
+        let regular = try PortableDocumentBuilder().paragraph { try $0.span("AB", fontFamily: "Mix") }.build()
+        XCTAssertTrue(try PdfDocumentWriter.write(regular, to: &output, options: PdfWriteOptions(fontCollection: mixed)).warnings.isEmpty)
+        let bold = try PortableDocumentBuilder()
+            .paragraph { try $0.span("AB", bold: true, fontFamily: "Mix") }
+            .paragraph { try $0.span("CD", bold: true, fontFamily: "Mix") }
+            .build()
+        let boldResult = try PdfDocumentWriter.write(bold, to: &output, options: PdfWriteOptions(fontCollection: mixed))
+        XCTAssertEqual(boldResult.warnings.filter { $0.message.contains("fsType") }.count, 1)
     }
 
     func testKeepsFullFontWhenSubsettingIsForbidden() throws {

@@ -54,7 +54,10 @@ public struct FontCollection: @unchecked Sendable {
     public var count: Int { families.values.reduce(0) { $0 + $1.count } }
 
     /// Loads all `.ttf` files and every font of the `.ttc` collections of a directory (non-recursive) under their
-    /// family name.
+    /// family name. When several fonts claim the same family and style (Light, Condensed and Regular of one family are
+    /// all "normal"), the one whose weight is closest to 400 (700 for bold) wins, then the one with a plain style name
+    /// (Regular, Bold, Italic, …), then the first in file order. Fonts that cannot be used are skipped; only a
+    /// directory that cannot be read throws.
     public static func fromDirectory(_ directory: String) throws -> FontCollection {
         let url = URL(fileURLWithPath: directory)
         guard let entries = try? FileManager.default.contentsOfDirectory(
@@ -65,10 +68,44 @@ public struct FontCollection: @unchecked Sendable {
             .filter { ["ttf", "ttc"].contains($0.pathExtension.lowercased()) }
             .map(\.path)
             .sorted()
-        var collection = FontCollection.empty
+        // Fonts that cannot be used (CFF outlines, corrupted or unreadable files) are skipped; a font directory in the
+        // wild usually holds some. One unusable font of a collection does not drop the others.
+        var faces: [FontFace] = []
+        var readError = false
         for file in files {
-            for face in try FontFace.loadCollectionFile(file) { collection = try collection.add(face) }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
+                readError = true
+                continue
+            }
+            guard let members = try? TrueTypeFont.collectionMembers([UInt8](data)) else { continue }
+            faces.append(contentsOf: members.compactMap { try? FontFace.load($0) })
         }
+        // Not one font file could be read (no permission, an I/O error): that is no empty directory.
+        if faces.isEmpty && readError { throw RegletError.font("The font files could not be read.") }
+        return try choose(faces)
+    }
+
+    private static let plainStyles: Set<String> = [
+        "REGULAR", "NORMAL", "PLAIN", "ROMAN", "BOOK", "BOLD", "ITALIC", "OBLIQUE", "BOLD ITALIC", "BOLD OBLIQUE",
+    ]
+
+    /// One font per family and style from fonts in file order: the weight closest to 400 (700 for bold), then a plain
+    /// style name, then the first. A family's Light, Condensed and Regular all claim "normal".
+    private static func choose(_ faces: [FontFace]) throws -> FontCollection {
+        struct Slot: Hashable { let family: String; let bold: Bool; let italic: Bool }
+        func rank(_ entry: (offset: Int, element: FontFace)) -> (Int, Int, Int) {
+            let face = entry.element
+            let plain = plainStyles.contains(face.styleName.trimmingCharacters(in: .whitespaces).uppercased()) ? 0 : 1
+            return (abs(face.weight - (face.isBold ? 700 : 400)), plain, entry.offset)
+        }
+        let groups = Dictionary(grouping: faces.enumerated()) {
+            Slot(family: $0.element.familyName.uppercased(), bold: $0.element.isBold, italic: $0.element.isItalic)
+        }
+        let chosen = groups.values
+            .map { group in group.min { rank($0) < rank($1) }! }
+            .sorted { $0.offset < $1.offset }
+        var collection = FontCollection.empty
+        for entry in chosen { collection = try collection.add(entry.element) }
         return collection
     }
 

@@ -971,8 +971,9 @@ extension PdfBlockRenderer {
                     let atoms = try extractAtoms(cell.blocks.filter { $0 is Paragraph || $0 is Heading }, cell).filter { $0.comment == nil }
                     let longestWord = atoms.filter { !$0.isTab && !$0.isHardBreak }.flatMap(splitAtSpaces).map(measureAtom).max() ?? 0
                     let longestLine = withMaximum ? wrapAtoms(atoms, .greatestFiniteMagnitude, nil).map(lineWidth).max() ?? 0 : 0
-                    minimum[column] = max(minimum[column], longestWord + padding)
-                    maximum[column] = max(maximum[column], max(longestWord, longestLine) + padding)
+                    // 0.01 pt of slack: a column exactly as wide as its longest word lost it to rounding and split it ("Pos" | ".").
+                    minimum[column] = max(minimum[column], longestWord + padding + 0.01)
+                    maximum[column] = max(maximum[column], max(longestWord, longestLine) + padding + 0.01)
                 }
                 column += span
             }

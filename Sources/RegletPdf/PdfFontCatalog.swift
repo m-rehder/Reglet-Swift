@@ -14,14 +14,25 @@ final class PdfFontCatalog {
     /// PDF/A forbids the standard 14 fonts. A request without an embedded font is
     /// remembered here and rethrown by the builder once the layout is done.
     private var pendingError: Error?
+    private let restrictedFonts: FontCollection?
+    private let handler: UnsupportedFeatureHandler?
+    // Each font once, by the face itself (several restricted fonts may share an empty PostScript name).
+    private var reportedRestricted: Set<ObjectIdentifier> = []
+
+    // Each family and style is looked up once; the catalog is asked for every run of text.
+    private var checkedRestricted: Set<String> = []
 
     init(
         _ standardFonts: PdfStandardFontManager,
         embeddedFonts: PdfTrueTypeFontManager?,
         embeddedSources: FontCollection?,
         requireEmbeddedFonts: Bool = false,
-        defaultFamily: String?
+        defaultFamily: String?,
+        restrictedFonts: FontCollection? = nil,
+        handler: UnsupportedFeatureHandler? = nil
     ) {
+        self.restrictedFonts = restrictedFonts
+        self.handler = handler
         self.standardFonts = standardFonts
         self.embeddedFonts = embeddedFonts
         self.embeddedSources = embeddedSources
@@ -33,6 +44,7 @@ final class PdfFontCatalog {
     var fallbackFamilies: [String] { embeddedFonts != nil ? embeddedSources?.fallbackFamilies ?? [] : [] }
 
     func getFont(_ family: String?, _ bold: Bool, _ italic: Bool) -> PdfFontHandle {
+        reportRestricted(family, bold, italic)
         if let embeddedFonts, let embeddedSources {
             // Without its own family, the default font is searched under the key ""
             // (e.g. for a document default installed as the empty family).
@@ -90,6 +102,33 @@ final class PdfFontCatalog {
             canEncode: { PdfWinAnsi.canEncode($0) })
         handles[standardKey] = handle
         return handle
+    }
+
+    /// Reports a font whose license forbids embedding once, when text asks for its family and gets another font
+    /// because of it; a restricted font the document never asks for is not reported.
+    private func reportRestricted(_ family: String?, _ bold: Bool, _ italic: Bool) {
+        guard let restrictedFonts, let handler else { return }
+        var lookup = (family == nil || family!.isEmpty) ? "" : family!
+        if lookup.isEmpty, !restrictedFonts.contains(lookup), let defaultFamily, !defaultFamily.isEmpty {
+            lookup = defaultFamily
+        }
+        guard checkedRestricted.insert(lookup.uppercased() + (bold ? ":b" : ":-") + (italic ? "i" : "-")).inserted else { return }
+
+        // Reported when the family has no embeddable font at all (its text falls back), or when the requested style
+        // exists only as a restricted font (an embeddable style of the family is drawn instead).
+        guard let restricted = restrictedFonts.match(lookup, bold: bold, italic: italic) else { return }
+        let embeddable = embeddedSources?.match(lookup, bold: bold, italic: italic)
+        let exact = { (match: FontMatch) in !match.syntheticBold && !match.syntheticItalic }
+        guard embeddable == nil || (exact(restricted) && !exact(embeddable!)) else { return }
+        guard reportedRestricted.insert(ObjectIdentifier(restricted.face)).inserted else { return }
+        let name = restricted.face.postScriptName.isEmpty ? "\(restricted.face.familyName) \(restricted.face.styleName)" : restricted.face.postScriptName
+        do {
+            try handler.report(
+                "PDF: the font '\(name)' does not permit embedding according to its license (OS/2 fsType) and is not used.")
+        } catch {
+            // With unsupportedContent = fail; thrown by `finish()` so that every call site stays non-throwing.
+            if pendingError == nil { pendingError = error }
+        }
     }
 
     /// Throws an error remembered while resolving fonts (PDF/A without an
