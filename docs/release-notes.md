@@ -1,5 +1,13 @@
 # Release notes
 
+## 1.10.1
+
+### Paged HTML
+
+- Fonts of the `FontCollection` are embedded as the subset of the characters the pages write with them, as in the PDF
+  and as in Reglet (.NET), instead of the whole file (a face whose licence forbids subsetting stays whole). A short
+  document in Arial and Arial Bold came to over twelve times its PDF and now comes to about twice it, fonts included.
+
 ## 1.10.0
 
 The Swift port follows Reglet 1.10.0 (.NET).

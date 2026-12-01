@@ -101,6 +101,30 @@ final class PdfSubsetChecks: XCTestCase {
                       "The subset name carries a six-letter tag.")
     }
 
+    /// Paged HTML (ADR-0039) embeds a font of the collection reduced to the glyphs of the characters its text writes,
+    /// with the cmap a browser needs for them; the widths stay the PDF's.
+    func testEmbedsSubsetFontInPagedHtml() throws {
+        let fontData = buildFont()
+        let document = try PortableDocumentBuilder()
+            .paragraph { try $0.span("AA", fontFamily: "F") }
+            .build()
+        var options = PdfWriteOptions()
+        options.fontCollection = try FontCollection.empty.add("F", FontFace.load(fontData))
+        var output: [UInt8] = []
+        _ = try PdfDocumentWriter.writeHtml(document, to: &output, options: options)
+
+        let html = String(decoding: output, as: UTF8.self)
+        let encoded = try XCTUnwrap(html.range(of: #"data:font/ttf;base64,[^)]+"#, options: .regularExpression))
+        let embedded = try XCTUnwrap(Data(base64Encoded: String(html[encoded].dropFirst("data:font/ttf;base64,".count)))).map { $0 }
+        let subset = try TrueTypeFont.load(embedded)
+        XCTAssertLessThan(embedded.count, fontData.count, "the HTML embeds the reduced font")
+        XCTAssertEqual(subset.glyphId(0x41), 3, "the written 'A' keeps its glyph")
+        XCTAssertEqual(subset.glyphId(0x42), 0, "the unused 'B' is dropped from the cmap")
+        XCTAssertEqual(subset.glyphId(0x1F600), 0, "the unused emoji is dropped from the cmap")
+        XCTAssertGreaterThan(glyphLength(embedded, 3), 0)
+        XCTAssertEqual(glyphLength(embedded, 5), 0, "only the written glyph keeps its outline")
+    }
+
     // MARK: - Helpers
 
     private func embeddedFontFile(_ pdf: [UInt8]) throws -> [UInt8] {

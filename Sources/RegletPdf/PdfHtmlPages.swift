@@ -147,9 +147,11 @@ private final class HtmlPagePainter {
 
     private static let maxFormDepth = 16
 
+    /// A PDF font: its decoder, its CSS, and the PostScript name of its face in the collection when that face is embedded.
     private struct FontInfo {
         let decoder: PdfFontDecoder
         let css: String
+        let face: String?
     }
 
     /// A text piece with its position in PDF space (for the reading order of PdfDocumentReader), its placement in page
@@ -196,6 +198,8 @@ private final class HtmlPagePainter {
     private var images: [ObjectIdentifier: String?] = [:]
     private var faces: [String: (family: String, face: FontFace)] = [:]
     private var faceOrder: [String] = []
+    /// The characters written in each embedded face; the face is embedded reduced to their glyphs.
+    private var written: [String: Set<Int>] = [:]
     private(set) var definitions = ""
     private var reported = Set<String>()
     private var textClasses: [String: String] = [:]
@@ -236,11 +240,20 @@ private final class HtmlPagePainter {
         output += "</svg></div>\n"
     }
 
+    /// The font file to embed: reduced to the glyphs of the characters the page text writes with it (with the browser's
+    /// cmap kept for them), as in the PDF; the whole file when the license forbids subsetting or the reduction is not
+    /// possible. The glyphs come from the characters, not from the PDF's glyph ids, since the browser lays out the text.
+    private static func embedded(_ face: FontFace, _ written: Set<Int>?) -> [UInt8] {
+        guard face.allowsSubsetting, let written else { return face.fileData }
+        let glyphs = Set(written.map { face.font.glyphId($0) }.filter { $0 != 0 })
+        return TrueTypeSubsetter.trySubset(face.font, glyphs) ?? face.fileData
+    }
+
     func writeStyles(_ output: inout String) {
         for name in faceOrder {
             guard let entry = faces[name] else { continue }
             output += "@font-face{font-family:\"\(entry.family)\";src:url(data:font/ttf;base64,"
-                + Data(entry.face.fileData).base64EncodedString() + ") format(\"truetype\")}"
+                + Data(Self.embedded(entry.face, written[name])).base64EncodedString() + ") format(\"truetype\")}"
         }
         for style in textClassOrder {
             output += "." + textClasses[style]! + "{" + style + "}"
@@ -541,6 +554,9 @@ private final class HtmlPagePainter {
         let start = Matrix.multiply(textMatrix, state.ctm)
         let after = Matrix.multiply(.translation(advance * state.scale, 0), textMatrix)
         guard !content.isEmpty else { return after }
+        if let faceName = font.face {
+            written[faceName, default: []].formUnion(content.unicodeScalars.map { Int($0.value) })
+        }
 
         // Glyphs upright in page space: rise and horizontal scaling in text space, then the text and page matrices.
         let placement = Matrix.multiply(Matrix(1, 0, 0, -1, 0, 0), Matrix.multiply(Matrix(state.scale, 0, 0, 1, 0, state.rise), start))
@@ -655,7 +671,7 @@ private final class HtmlPagePainter {
                 try report("the font '\(postScriptName)' is not in the font collection and is shown in a system font")
             }
         }
-        let info = FontInfo(decoder: decoder, css: css)
+        let info = FontInfo(decoder: decoder, css: css, face: faces[postScriptName] != nil ? postScriptName : nil)
         fonts[key] = info
         return info
     }
