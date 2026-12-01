@@ -1,9 +1,10 @@
 # Reglet (Swift)
 
 Reglet is a cross-platform Swift package that creates, reads and converts **DOCX**, **ODT**, **PDF** and
-**HTML** documents — using nothing but the Swift standard library and Foundation.
+**HTML** documents, writes and reads **workbooks** for Excel (XLSX) and LibreOffice Calc (ODS), and validates these
+files — using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.7.17. The .NET
+This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.9.0. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -21,7 +22,7 @@ identical, and the readers give the same model.
 | HTML | Simple editable HTML in and out; a page-faithful preview with the PDF's layout and embedded fonts, as a page or a fragment for a host page |
 | Security | Encrypted DOCX and ODT, signed DOCX and ODT, limits against malicious input |
 | Validation | `DocumentValidator` checks DOCX, XLSX, ODT/ODS and PDF files for what Word, Excel, LibreOffice and PDF readers reject: package structure, content types and relationships, the ECMA-376 schemas with Office's markup compatibility, ODF mimetype, manifest and the ODF 1.3/1.4 RELAX NG schemas, PDF cross-references, page tree, content streams and fonts; findings with part and line (`RegletValidation`) |
-| AI agents | An MCP server (`reglet-mcp`, package `reglet-mcp`) gives agents nine tools: create documents from Markdown, convert, read, fill templates, validate, create and read workbooks, merge and split PDFs; files only inside the directories it is given |
+| AI agents | An MCP server (`reglet-mcp`, package `reglet-mcp`) gives agents nine tools: create documents from Markdown, convert, read, fill templates, validate, create and read workbooks (XLSX or ODS), merge and split PDFs; files only inside the directories it is given |
 | Workbooks | Excel (XLSX) workbooks written and read (`RegletXlsx`): sheets, text, numbers, dates, rich text, formulas recalculated on open, number formats, fonts, fills, borders, alignment, merged cells, column widths and row heights, images, page setup with fit to page, print area and repeated rows; values formatted as Excel shows them. The same workbook as ODS for LibreOffice Calc (`RegletOds`: written and read with values, rich text, formulas, number formats, styles, merged cells, geometry, images and page setup) |
 
 The exact state of every feature per format is in the [feature matrix](https://github.com/m-rehder/Reglet/blob/main/docs/feature-matrix.md).
@@ -69,8 +70,8 @@ built as a single SwiftPM package with no external dependencies.
 ## Installation
 
 Add the package as a SwiftPM dependency (local path or Git URL) and depend on the product(s)
-you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`,
-`RegletDocx` or `RegletPdf`:
+you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDocx`, `RegletPdf`, `RegletHtml`,
+`RegletHyphenation`, and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
 .package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.9.0")
