@@ -116,6 +116,24 @@ final class HtmlPagedChecks: XCTestCase {
                        "the line is at the PDF's place")
     }
 
+    // Each word is drawn with the PDF's advance as textLength; a bold or italic standard font measured with the regular
+    // metrics was squeezed and left a gap before the next word.
+    func testStandardFontsKeepTheirWidths() throws {
+        let document = try PortableDocument(DocumentMetadata(), sections: [
+            try Section(blocks: [Paragraph(inlines: [
+                TextRun(text: "Please pay "), try TextRun(text: "the following", bold: true), TextRun(text: " by "),
+                try TextRun(text: "Friday", italic: true), TextRun(text: " now"),
+            ])]),
+        ])
+        let (html, _) = try self.html(document, PdfWriteOptions())
+        let texts = try matches(html, #"<text transform="matrix\(1 0 0 1 ([\d.]+) [\d.]+\)"[^>]*textLength="([\d.]+)""#)
+            .map { (x: Double($0[1])!, length: Double($0[2])!) }
+        XCTAssertGreaterThanOrEqual(texts.count, 8, "the words are drawn")
+        for index in 0..<(texts.count - 1) {
+            XCTAssertEqual(texts[index].x + texts[index].length, texts[index + 1].x, accuracy: 0.01, "text \(index) ends where the next begins")
+        }
+    }
+
     func testFragmentsAreScoped() throws {
         let fragment = try PdfHtmlOptions(output: .fragment, classPrefix: "doc-")
         let (html, _) = try self.html(try sample(), nil, fragment)

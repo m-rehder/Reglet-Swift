@@ -46,13 +46,14 @@ final class PdfFontDecoder {
         self.texTable = isType0 ? nil : PdfFontDecoder.texTable(baseFont)
         self.width = width
         self.isType0 = isType0
-        self.standardMetrics = isType0
-            ? nil : PdfStandardFontMetrics(PdfStandardFonts.resolve(baseFont, false, false))
         self.bold = baseFont.range(of: "Bold", options: .caseInsensitive) != nil
             || baseFont.range(of: "Black", options: .caseInsensitive) != nil
             || baseFont.range(of: "Heavy", options: .caseInsensitive) != nil
         self.italic = baseFont.range(of: "Italic", options: .caseInsensitive) != nil
             || baseFont.range(of: "Oblique", options: .caseInsensitive) != nil
+        // Without /Widths the standard metrics stand in; Helvetica-Bold needs the bold ones, not the family's regular.
+        self.standardMetrics = isType0
+            ? nil : PdfStandardFontMetrics(PdfStandardFonts.resolve(baseFont, bold, italic))
     }
 
     /// Bytes per character code.

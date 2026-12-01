@@ -1,5 +1,15 @@
 # Release notes
 
+## 1.9.1
+
+The Swift port follows Reglet 1.9.1 (.NET).
+
+### Fixes
+
+- Paged HTML (`writeHtml`): bold and italic text in the standard fonts (Helvetica, Times, Courier) is drawn with its own
+  width. It was measured with the regular font's widths, so a browser squeezed a bold word and left a gap after it; the
+  PDF itself was right. Text read from PDFs whose standard fonts have no width table gets the right widths too.
+
 ## 1.9.0
 
 The Swift port follows Reglet 1.9.0 (.NET).
