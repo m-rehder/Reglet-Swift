@@ -145,7 +145,7 @@ enum OdtAutomaticStyles {
                 }
             case let shape as DrawingShape:
                 runs.append(contentsOf: enumerateTextRuns(shape.content ?? []))
-            case let diagram as Diagram:
+            case let diagram as ShapeGroup:
                 runs.append(contentsOf: enumerateTextRuns(OdtDiagrams.shapes(diagram).flatMap { $0.shape.content ?? [] }))
             case let table as TableBlock:
                 for row in table.rows {

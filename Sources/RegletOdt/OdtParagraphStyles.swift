@@ -199,7 +199,7 @@ final class OdtParagraphStyles {
                 let scope = spacing.enterCompact()
                 keys.append(contentsOf: enumerate(shape.content ?? [], spacing: spacing, breaks: breaks, styles, sourceStyles))
                 _ = scope
-            case let diagram as Diagram:
+            case let diagram as ShapeGroup:
                 let scope = spacing.enterCompact()
                 keys.append(contentsOf: enumerate(OdtDiagrams.shapes(diagram).flatMap { $0.shape.content ?? [] }, spacing: spacing, breaks: breaks, styles, sourceStyles))
                 _ = scope

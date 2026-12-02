@@ -14,7 +14,16 @@ bundled font file. At runtime no Office programs, browsers or external processes
 - `Sources/RegletDocx`
 - `Sources/RegletPdf`
 - `Sources/RegletHtml`
+- `Sources/RegletHyphenation`
+- `Sources/RegletXlsx`
+- `Sources/RegletOds`
+- `Sources/RegletValidation`
 - `Sources/Reglet` (facade)
+
+`RegletHyphenation` and `RegletValidation` bundle text resources (TeX hyphenation patterns, the
+ECMA-376 and ODF schemas), each under its `THIRD-PARTY-NOTICES.md`. The MCP server under
+`apps/reglet-mcp` is a separate package with its own dependencies (the MCP Swift SDK) and is not
+covered by this statement.
 
 The internal targets `RegletXml` and `RegletCrypto` have no public product; they
 provide the XML pull parser and the cryptographic primitives that the writers and readers need

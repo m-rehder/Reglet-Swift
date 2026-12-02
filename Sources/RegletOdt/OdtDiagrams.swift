@@ -8,7 +8,7 @@ enum OdtDiagrams {
     @TaskLocal static var current: [ObjectIdentifier: [PlacedShape]]?
 
     /// The shapes to write for a diagram: shrunk to its place while a write is running, else its own.
-    static func shapes(_ diagram: Diagram) -> [PlacedShape] {
+    static func shapes(_ diagram: ShapeGroup) -> [PlacedShape] {
         current?[ObjectIdentifier(diagram)] ?? diagram.shapes
     }
 
@@ -27,7 +27,7 @@ enum OdtDiagrams {
         if depth > 32 { return }
         for block in blocks {
             switch block {
-            case let diagram as Diagram where map[ObjectIdentifier(diagram)] == nil:
+            case let diagram as ShapeGroup where map[ObjectIdentifier(diagram)] == nil:
                 map[ObjectIdentifier(diagram)] = try DiagramLayout.scale(
                     diagram.shapes, min(1, max(1, available) / diagram.width.points))
             case let list as ListBlock:

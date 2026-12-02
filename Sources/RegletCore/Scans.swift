@@ -209,6 +209,7 @@ package enum BlockScan {
             case let table as TableBlock: inner = table.rows.flatMap(\.cells).flatMap(\.blocks)
             case let list as ListBlock: inner = list.items.flatMap(\.blocks)
             case let shape as DrawingShape: inner = shape.content
+            case let area as PositionedArea: inner = area.items.flatMap { $0.content ?? [] }
             default: inner = more?(block)
             }
             if let inner { result += enumerate(inner, more: more) as [T] }

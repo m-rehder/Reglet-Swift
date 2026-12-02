@@ -125,15 +125,27 @@ enum DocxShapeWriter {
 
     private static let wpg = DocxConstants.wordprocessingGroupNamespace
 
-    /// A diagram (ADR-0030): an inline group of the shapes it expands to, scaled down to the available width.
-    static func writeDiagram(
-        _ writer: XmlWriter, _ diagram: Diagram, availableWidth: Int64, _ context: DocxWriteContext
+    /// A diagram (ADR-0030) or a positioned area (ADR-0048): an inline group of its shapes in a paragraph of its own,
+    /// scaled down to the available width. An area's text boxes have no inset and its paragraph no spacing, so it
+    /// takes its own height as in the PDF.
+    static func writeShapeGroup(
+        _ writer: XmlWriter, _ diagram: ShapeGroup, availableWidth: Int64, _ context: DocxWriteContext
     ) throws {
         let drawingId = context.takeDrawingId()
         let scale = min(1.0, Double(max(1, availableWidth)) / Double(DocxXml.twips(diagram.width)))
         let extentX = DocxXml.roundAway(Double(DocxXml.emu(diagram.width)) * scale)
         let extentY = DocxXml.roundAway(Double(DocxXml.emu(diagram.height)) * scale)
         writer.startElement("w", "p", DocxConstants.wordprocessingML)
+        if !diagram.isFigure {
+            writer.startElement("w", "pPr", DocxConstants.wordprocessingML)
+            writer.startElement("w", "spacing", DocxConstants.wordprocessingML)
+            writer.attribute("w", "before", DocxConstants.wordprocessingML, "0")
+            writer.attribute("w", "after", DocxConstants.wordprocessingML, "0")
+            writer.attribute("w", "line", DocxConstants.wordprocessingML, "240")
+            writer.attribute("w", "lineRule", DocxConstants.wordprocessingML, "auto")
+            writer.endElement()
+            writer.endElement()
+        }
         writer.startElement("w", "r", DocxConstants.wordprocessingML)
         writer.startElement("w", "drawing", DocxConstants.wordprocessingML)
         writer.startElement("wp", "inline", wp)
@@ -145,7 +157,7 @@ enum DocxShapeWriter {
         writer.endElement()
         writer.startElement("wp", "docPr", wp)
         writer.attribute("", "id", "", String(drawingId))
-        writer.attribute("", "name", "", "Diagram \(drawingId)")
+        writer.attribute("", "name", "", "\(diagram.isFigure ? "Diagram" : "Area") \(drawingId)")
         if let altText = diagram.altText, !altText.isEmpty {
             writer.attribute("", "descr", "", try XmlText.clean(altText, context.xmlBehavior))
         }
@@ -166,7 +178,7 @@ enum DocxShapeWriter {
         writer.endElement()
         writer.endElement()
         for placed in try DiagramLayout.scale(diagram.shapes, scale) {
-            try writeShapeBody(writer, placed.shape, DocxXml.emu(placed.x), DocxXml.emu(placed.y), context, insetScale: scale)
+            try writeShapeBody(writer, placed.shape, DocxXml.emu(placed.x), DocxXml.emu(placed.y), context, insetScale: diagram.isFigure ? scale : 0)
         }
         for _ in 0..<7 { writer.endElement() }
     }

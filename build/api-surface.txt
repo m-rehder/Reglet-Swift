@@ -262,6 +262,7 @@ RegletCore: class Paragraph
 RegletCore: class ParagraphBuilder
 RegletCore: class PortableDocument
 RegletCore: class PortableDocumentBuilder
+RegletCore: class PositionedArea
 RegletCore: class Section
 RegletCore: class TableBlock
 RegletCore: class TableBuilder
@@ -443,6 +444,7 @@ RegletCore: init PictureWatermark.init(_:mediaType:width:height:opacity:offsetX:
 RegletCore: init PortableDocument.init(_:_:)
 RegletCore: init PortableDocument.init(_:sections:defaults:styles:characterStyles:numbering:sourcePackage:sourceHasUnmodelledContent:sourceUnmodelledWarnings:)
 RegletCore: init PortableDocumentBuilder.init()
+RegletCore: init PositionedArea.init(width:height:items:altText:)
 RegletCore: init QrErrorCorrection.init(rawValue:)
 RegletCore: init ReadResult.init(document:warnings:)
 RegletCore: init ReadWarning.init(_:)
@@ -1151,6 +1153,11 @@ RegletCore: property PortableDocument.numbering
 RegletCore: property PortableDocument.sections
 RegletCore: property PortableDocument.sourcePackage
 RegletCore: property PortableDocument.styles
+RegletCore: property PositionedArea.altText
+RegletCore: property PositionedArea.height
+RegletCore: property PositionedArea.items
+RegletCore: property PositionedArea.maxItems
+RegletCore: property PositionedArea.width
 RegletCore: property QrErrorCorrection.hashValue
 RegletCore: property ReadResult.document
 RegletCore: property ReadResult.hasWarnings

@@ -220,8 +220,8 @@ final class PdfBlockRenderer {
             try renderFormField(field)
         case let chart as Chart:
             try renderChart(chart)
-        case let diagram as Diagram:
-            try renderDiagram(diagram)
+        case let group as ShapeGroup:
+            try renderShapeGroup(group)
         case let equation as Equation:
             try renderEquation(equation)
         case let figures as TableOfFigures:

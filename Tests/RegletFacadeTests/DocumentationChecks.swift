@@ -108,8 +108,8 @@ final class DocumentationChecks: XCTestCase {
     func testBenchmarkThresholdsCoverScenarios() throws {
         let thresholds = try contents("build/benchmarks.txt")
         for scenario in [
-            "pdf-1000-pages", "pdf-10000-pages", "docx-10000-bloecke",
-            "odt-10000-bloecke", "pdf-large-image", "parallel-8x1000-pages",
+            "pdf-1000-pages", "pdf-10000-pages", "docx-10000-blocks",
+            "odt-10000-blocks", "pdf-large-image", "parallel-8x1000-pages",
         ] {
             XCTAssertTrue(thresholds.contains(scenario), "missing benchmark threshold: \(scenario)")
         }

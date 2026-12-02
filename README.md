@@ -4,7 +4,7 @@ Reglet is a cross-platform Swift package that creates, reads and converts **DOCX
 **HTML** documents, writes and reads **workbooks** for Excel (XLSX) and LibreOffice Calc (ODS), and validates these
 files — using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.10.1. The .NET
+This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.11.0. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -15,14 +15,14 @@ identical, and the readers give the same model.
 | Text | Character and paragraph formatting, named styles, lists, links and bookmarks, right-to-left scripts, hyphenation |
 | Layout | Page sizes and margins, sections, headers and footers, columns, footnotes and endnotes, table of contents, fields |
 | Tables | Column widths (absolute, in percent of the table, fixed past the margin, or by content), widths up to 600 %, merged cells, shading, borders or none, cell padding per axis, table indent, rows kept on one page, repeating header rows, nested tables |
-| Graphics | Pictures (PNG, JPEG, SVG; in the flow, floating or in a line of text), shapes and text boxes (floating, anchored to the page, margin or paragraph), editable charts, barcodes and QR codes, flow diagrams, formulas |
+| Graphics | Pictures (PNG, JPEG, SVG; in the flow, floating or in a line of text), shapes and text boxes (floating, anchored to the page, margin or paragraph), positioned areas with text and shapes at fixed places in the flow, editable charts, barcodes and QR codes, flow diagrams, formulas |
 | Collaboration | Comments with replies, tracked changes |
 | Automation | Find and replace, templates with placeholders and repeating rows, mail merge from CSV, JSON, XML or Excel |
 | PDF | Embedded fonts with an East Asian font and fallback fonts for characters the named font lacks, PDF/A, encryption, digital signatures (incl. PAdES), form fields, watermarks, merge and split, text extraction, structure recovery (PDF to DOCX), pages drawn at fixed coordinates with text measurement (`PdfCanvas`), inspection of fonts and images for tests |
-| HTML | Simple editable HTML in and out; a page-faithful preview with the PDF's layout and embedded fonts, as a page or a fragment for a host page |
+| HTML | Simple editable HTML in and out (tables read as a browser shows them, with percent column widths; page number fields read from `<span data-field="page">`); a page-faithful preview with the PDF's layout and embedded fonts, as a page or a fragment for a host page |
 | Security | Encrypted DOCX and ODT, signed DOCX and ODT, limits against malicious input |
 | Validation | `DocumentValidator` checks DOCX, XLSX, ODT/ODS and PDF files for what Word, Excel, LibreOffice and PDF readers reject: package structure, content types and relationships, the ECMA-376 schemas with Office's markup compatibility, ODF mimetype, manifest and the ODF 1.3/1.4 RELAX NG schemas, PDF cross-references, page tree, content streams and fonts; findings with part and line (`RegletValidation`) |
-| AI agents | An MCP server (`reglet-mcp`, package `reglet-mcp`) gives agents nine tools: create documents from Markdown, convert, read, fill templates, validate, create and read workbooks (XLSX or ODS), merge and split PDFs; files only inside the directories it is given |
+| AI agents | An MCP server (`reglet-mcp`, package `reglet-mcp`) gives agents nine tools: create documents from Markdown, convert, read, fill templates, validate, create and read workbooks (XLSX or ODS), merge and split PDFs; files only inside the directories it is given (see [`apps/reglet-mcp`](apps/reglet-mcp/README.md); macOS 13+ or Linux; unlike the library it depends on the MCP Swift SDK) |
 | Workbooks | Excel (XLSX) workbooks written and read (`RegletXlsx`): sheets, text, numbers, dates, rich text, formulas recalculated on open, number formats, fonts, fills, borders, alignment, merged cells, column widths and row heights, images, page setup with fit to page, print area and repeated rows; values formatted as Excel shows them. The same workbook as ODS for LibreOffice Calc (`RegletOds`: written and read with values, rich text, formulas, number formats, styles, merged cells, geometry, images and page setup) |
 
 The exact state of every feature per format is in the [feature matrix](https://github.com/m-rehder/Reglet/blob/main/docs/feature-matrix.md).
@@ -52,15 +52,15 @@ installations, browsers or external processes are required. Specifically:
 - **no external process**,
 - **no native platform libraries** beyond the Swift standard library and Foundation.
 
-All three writers produce their packages and bytes themselves: DOCX and ODT with an own ZIP
-and XML writer, PDF with an own syntax writer.
+All writers produce their bytes themselves: DOCX, ODT, XLSX and ODS with their own ZIP and XML
+writer, PDF with its own syntax writer, HTML as text.
 
 ## Platforms
 
 macOS 12+ and Linux are production platforms. The package is `swift-tools-version:5.9` and is
 built as a single SwiftPM package with no external dependencies.
 
-| Area | Status in version 1 |
+| Area | Status |
 | --- | --- |
 | macOS | Production platform |
 | Linux | Production platform |
@@ -74,7 +74,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDo
 `RegletHyphenation`, and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.10.1")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.11.0")
 ```
 
 ## Five-minute example
@@ -103,12 +103,12 @@ An equivalent example is verified as a compile-time test (`FacadeChecks.testRead
 
 `DocumentWriter.write(_:toFile:)` picks the format from the file extension; for byte output it
 is given explicitly. The format-specific options are passed to the matching overload
-(`DocxWriteOptions`, `OdtWriteOptions`, `PdfWriteOptions`), so the compiler already ensures
+(`DocxWriteOptions`, `OdtWriteOptions`, `PdfWriteOptions`, `HtmlWriteOptions`), so the compiler already ensures
 that format and options match:
 
-- `unsupportedContent` (`Warn`/`Fail`): unsupported features are collected as warnings or
+- `unsupportedContent` (`.warn`/`.fail`): unsupported features are collected as warnings or
   reported as errors — never silent data loss.
-- `invalidXmlCharacters` (`Replace`/`Fail`): handling of characters that XML 1.0 forbids.
+- `invalidXmlCharacters` (`.replace`/`.fail`): handling of characters that XML 1.0 forbids.
 - `limits` (`ResourceLimits`): limits for image size, blocks, table cells, text length.
 - `collectMetrics`: collects `WriteResult.metrics` (duration, pages, bytes); default `false`.
 - `streamNonSeekableOutput`: also writes directly to a non-seekable target without building the
@@ -164,7 +164,7 @@ A placeholder that stands alone in a paragraph is replaced by the bound blocks (
 lists, tables, images); a placeholder inside a paragraph by inline text. The paragraph and run
 styles at the placeholder apply as the basis for the inserted content. If the body placeholder
 is missing, the content is appended at the end; unbound placeholders remain and are reported.
-Placeholders in headers and footers are not yet bound.
+Placeholders in headers and footers are bound as well; DOCX `MERGEFIELD`s are filled too.
 
 ## Reading
 
@@ -181,17 +181,20 @@ and an explicit `DocumentFormat`. `readPdfPages(_:)` extracts the text of each P
 ## Mail merge
 
 `MailMerge.merge(template:rows:directory:format:)` binds a DOCX/ODT template with data rows
-and writes one document per row (`merge-001.docx`, …). PDF is reported as unsupported.
+and writes one document per row (`merge-001.docx`, …). PDF is reported as unsupported. The rows come
+from `MergeDataSource.fromCsvFile`, `fromJsonFile`, `fromXmlFile(_:rowElement:)` or
+`fromExcelFile` (optionally with `namedRange:`), and the same from bytes.
 
 ## Limitations
 
 - **Reading** takes the content into the model; what the model does not hold is reported as a warning, and a
   template's unknown parts survive a write.
 - **No pixel-identical** rendering between Word, LibreOffice and PDF.
-- **PDF:** no page breaks or notes in headers/footers (they are reported); images as PNG and
-  grayscale/RGB JPEG.
+- **PDF:** no page breaks or notes in headers/footers (they are reported); images as PNG,
+  grayscale/RGB JPEG (CMYK JPEG is refused) and SVG (a documented subset).
 - **DOCX and ODT:** no page breaks in headers/footers.
-- Details and the exact state per feature: [`docs/feature-matrix.md`](docs/feature-matrix.md).
+- Details and the exact state per feature: the [feature matrix](https://github.com/m-rehder/Reglet/blob/main/docs/feature-matrix.md)
+  of the .NET library, where each feature also notes its Swift port.
 
 ## Examples
 

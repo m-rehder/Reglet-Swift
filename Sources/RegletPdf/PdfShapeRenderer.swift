@@ -4,32 +4,34 @@ import RegletCore
 /// Shapes and text boxes in the PDF (ADR-0022), inline in the text flow or placed like a floating
 /// image. The text of a text box is laid out like a table cell of the box's size and clipped to it.
 extension PdfBlockRenderer {
-    /// A diagram (ADR-0030) in the text flow: its shapes at their positions in a reserved area, scaled down to
-    /// fit the page, text included.
-    func renderDiagram(_ diagram: Diagram) throws {
-        let spacing = min(6, page.height / 10)
-        let scale = min(1, min(max(1, page.width) / diagram.width.points,
-                               max(1, page.height - spacing) / diagram.height.points))
-        let height = diagram.height.points * scale
+    /// A diagram (ADR-0030) or a positioned area (ADR-0048) in the text flow: its shapes at their positions in a
+    /// reserved area, scaled down to fit the page, text included. A diagram is a figure followed by a small space; an
+    /// area takes exactly its height.
+    func renderShapeGroup(_ group: ShapeGroup) throws {
+        let spacing = group.isFigure ? min(6, page.height / 10) : 0
+        let scale = min(1, min(max(1, page.width) / group.width.points,
+                               max(1, page.height - spacing) / group.height.points))
+        let height = group.height.points * scale
         try page.ensureSpace(height + spacing)
         let left = page.left
         let top = page.cursor
-        page.beginStructure("Figure", diagram.altText)
-        try drawDiagramShapes(diagram, scale, left, top)
+        page.beginStructure(group.isFigure ? "Figure" : "Div", group.altText)
+        try drawShapeGroup(group, scale, left, top)
         page.endStructure()
         page.advance(height + spacing)
     }
 
-    /// The shapes of a diagram at their positions below the top-left corner, scaled.
-    func drawDiagramShapes(_ diagram: Diagram, _ scale: Double, _ left: Double, _ top: Double) throws {
-        for placed in try DiagramLayout.scale(diagram.shapes, scale) {
+    /// The shapes of a diagram or area at their positions below the top-left corner, scaled (text included).
+    func drawShapeGroup(_ group: ShapeGroup, _ scale: Double, _ left: Double, _ top: Double) throws {
+        let inset = group.isFigure ? 4 * scale : 0
+        for placed in try DiagramLayout.scale(group.shapes, scale) {
             let width = placed.shape.width.points
             let shapeHeight = placed.shape.height.points
             let x = left + placed.x.points
             let y = top - placed.y.points - shapeHeight
             page.drawShape(placed.shape, width, shapeHeight, x, y)
             if let content = placed.shape.content {
-                try drawTextBoxContent(content, width, shapeHeight, x, y, padding: 4 * scale)
+                try drawTextBoxContent(content, width, shapeHeight, x, y, padding: inset)
             }
         }
     }

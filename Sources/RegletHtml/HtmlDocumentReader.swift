@@ -374,6 +374,10 @@ final class HtmlConverter {
     private func block(_ element: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ listDepth: Int, _ outerStyle: ParagraphStyle?) throws {
         let name = element.name!
         let inner = HtmlStyles.apply(format, element, Self.baseSize)
+        if Self.isArea(element) {
+            try readArea(element, inner, &output, listDepth)
+            return
+        }
         let style = HtmlStyles.paragraph(of: element, outerStyle)
         switch name {
         case "h1", "h2", "h3", "h4", "h5", "h6":
@@ -417,6 +421,98 @@ final class HtmlConverter {
         default:
             try container(element, inner, style, &output, listDepth)
         }
+    }
+
+    /// A box with a height and position:relative whose element children are placed absolutely (ADR-0048).
+    private static func isArea(_ element: HtmlNode) -> Bool {
+        let style = HtmlStyles.declarations(element.attribute("style"))
+        return style["position"].map(HtmlStyles.trim) == "relative" && style["height"] != nil
+            && element.children.contains { !$0.isText && absolute($0) }
+    }
+
+    private static func absolute(_ element: HtmlNode) -> Bool {
+        HtmlStyles.declarations(element.attribute("style"))["position"].map(HtmlStyles.trim) == "absolute"
+    }
+
+    /// A positioned area (ADR-0048): each absolutely placed child becomes a text box at its left/top with its width and
+    /// height (its text, border and background), a box without text a rectangle, a box of no height or width a line.
+    /// The area is as wide as its width, else as its items reach.
+    private func readArea(_ element: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ listDepth: Int) throws {
+        let style = HtmlStyles.declarations(element.attribute("style"))
+        let height = HtmlStyles.parseLength(style["height"], Self.baseSize) ?? 0
+        var items: [DrawingShape] = []
+        for child in element.children {
+            if child.isText {
+                if !HtmlStyles.trim(child.text).isEmpty {
+                    warn("HTML: text in a positioned area outside its placed boxes is not read.")
+                }
+                continue
+            }
+            if !Self.absolute(child) {
+                warn("HTML: an element in a positioned area that is not placed absolutely is not read.")
+                continue
+            }
+            if let item = try item(child, format, listDepth, height) { items.append(item) }
+        }
+
+        let width: Double
+        if let given = HtmlStyles.parseLength(style["width"], 0), !HtmlStyles.trim(style["width"]!).hasSuffix("%") {
+            width = given
+        } else {
+            width = items.map { ($0.offsetX?.points ?? 0) + $0.width.points }.max() ?? 1
+        }
+        if height <= 0 || width <= 0 || items.count > PositionedArea.maxItems {
+            warn("HTML: a positioned area without a height or with too many items is not read.")
+            return
+        }
+        try count()
+        output.append(try PositionedArea(width: Length(points: width), height: Length(points: height), items: items))
+    }
+
+    private func item(_ child: HtmlNode, _ format: HtmlFormat, _ listDepth: Int, _ areaHeight: Double) throws -> DrawingShape? {
+        let style = HtmlStyles.declarations(child.attribute("style"))
+        func size(_ name: String) -> Double? { HtmlStyles.parseLength(style[name], Self.baseSize).map { max(0, $0) } }
+        let left = size("left") ?? 0
+        let top = size("top") ?? 0
+        let width = size("width") ?? 0
+        let height = size("height") ?? max(0, areaHeight - top)
+        let (outline, outlineWidth) = Self.border(style["border"] ?? style["border-top"] ?? style["border-left"])
+        let fill = HtmlStyles.parseColor(style["background-color"] ?? style["background"])
+        var blocks: [Block] = []
+        try container(child, HtmlStyles.apply(format, child, Self.baseSize), HtmlStyles.paragraph(of: child, nil), &blocks, listDepth)
+        if blocks.contains(where: { !($0 is Paragraph || $0 is Heading) }) {
+            warn("HTML: a positioned box holds paragraphs and headings only; lists, tables and images in it are not read.")
+            blocks.removeAll { !($0 is Paragraph || $0 is Heading) }
+        }
+
+        let kind: ShapeKind = !blocks.isEmpty ? .textBox : width == 0 || height == 0 ? .line : .rectangle
+        if (kind == .line && (outline == nil || (width == 0 && height == 0)))
+            || (kind == .textBox && (width == 0 || height == 0))
+            || (kind == .rectangle && outline == nil && fill == nil) {
+            return nil
+        }
+        return try DrawingShape(
+            kind, width: Length(points: width), height: Length(points: height),
+            content: kind == .textBox ? blocks : nil, fill: fill, outline: outline,
+            outlineWidth: Length(points: (outlineWidth ?? 0) > 0 ? outlineWidth! : 1),
+            offsetX: Length(points: left), offsetY: Length(points: top))
+    }
+
+    /// A CSS border shorthand ("0.5pt solid #000"): its colour (black when none is given) and width.
+    private static func border(_ value: String?) -> (color: Color?, width: Double?) {
+        guard let value, !HtmlStyles.trim(value).isEmpty, value.range(of: "none", options: .caseInsensitive) == nil else {
+            return (nil, nil)
+        }
+        var width: Double?
+        var color: Color?
+        for part in value.split(separator: " ") {
+            if part.first!.isASCII && (part.first!.isNumber || part.first == ".") {
+                width = HtmlStyles.parseLength(String(part), baseSize)
+            } else {
+                color = color ?? HtmlStyles.parseColor(String(part))
+            }
+        }
+        return (color ?? Color(r: 0, g: 0, b: 0), width)
     }
 
     private func container(_ element: HtmlNode, _ format: HtmlFormat, _ style: ParagraphStyle?, _ output: inout [Block], _ listDepth: Int) throws {

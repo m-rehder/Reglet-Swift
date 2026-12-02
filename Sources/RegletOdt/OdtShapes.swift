@@ -26,9 +26,12 @@ enum OdtShapes {
             switch block {
             case let shape as DrawingShape:
                 shapes.append((shape, false))
-            case let diagram as Diagram:
-                // The text of a diagram node is centred vertically (LibreOffice ignores the space above it).
-                shapes.append(contentsOf: OdtDiagrams.shapes(diagram).map { ($0.shape, $0.shape.kind == .textBox) })
+            case let diagram as ShapeGroup:
+                // The text of a diagram node is centred vertically (LibreOffice ignores the space above it); the
+                // text of a positioned area starts at the top of its box.
+                shapes.append(contentsOf: OdtDiagrams.shapes(diagram).map {
+                    ($0.shape, diagram.isFigure && $0.shape.kind == .textBox)
+                })
             case let list as ListBlock:
                 for item in list.items { collect(item.blocks, &shapes) }
             case let table as TableBlock:

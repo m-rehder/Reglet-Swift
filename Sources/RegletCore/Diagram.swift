@@ -184,3 +184,23 @@ public final class Diagram: Block {
         super.init()
     }
 }
+
+extension Diagram: ShapeGroup {
+    package var isFigure: Bool { true }
+}
+
+/// A block drawn as shapes at fixed places in a box of its own size: a `Diagram` or a `PositionedArea`. The writers
+/// place both alike.
+package protocol ShapeGroup: Block {
+    /// The width of the box.
+    var width: Length { get }
+    /// The height of the box.
+    var height: Length { get }
+    /// The shapes with the positions of their top left corners in the box, in drawing order.
+    var shapes: [PlacedShape] { get }
+    /// Alternative text for accessibility.
+    var altText: String? { get }
+    /// A figure (a diagram): tagged as a figure, its text boxes inset by 4 pt, followed by a small space. Otherwise a
+    /// part of the text (a positioned area): its text sits exactly where it is placed and the box takes its own height.
+    var isFigure: Bool { get }
+}

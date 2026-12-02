@@ -1,11 +1,24 @@
 # Release notes
 
+## 1.11.0
+
+The Swift port follows Reglet 1.11.0 (.NET).
+
+### Positioned areas
+
+- `PositionedArea` (ADR-0048), as in Reglet (.NET): a block of fixed size in the flow whose shapes and text boxes are
+  placed by their offsets, for forms with a fixed grid. PDF places the text exactly (no inset) and moves on by exactly
+  the area's height; DOCX and ODT write a group, HTML `position:absolute` boxes, which the HTML reader reads back.
+- The HTML reader reads CSS lengths in `mm`, `cm` and `in`.
+
 ## 1.10.1
+
+The Swift port follows Reglet 1.10.1 (.NET), which contains everything of 1.10.0.
 
 ### Paged HTML
 
 - Fonts of the `FontCollection` are embedded as the subset of the characters the pages write with them, as in the PDF
-  and as in Reglet (.NET), instead of the whole file (a face whose licence forbids subsetting stays whole). A short
+  and as in Reglet (.NET), instead of the whole file (a face whose license forbids subsetting stays whole). A short
   document in Arial and Arial Bold came to over twelve times its PDF and now comes to about twice it, fonts included.
 
 ## 1.10.0
@@ -15,7 +28,7 @@ The Swift port follows Reglet 1.10.0 (.NET).
 ### Paged HTML
 
 - Much smaller output, as in Reglet (.NET): the text of a line in one style is one SVG `text` instead of one per word
-  and space, with font, size and colour as a class of the document instead of inline on every element, and upright
+  and space, with font, size and color as a class of the document instead of inline on every element, and upright
   text placed by `x` and `y`. A document of plain paragraphs comes to about the size of its PDF (before some twenty
   times). Every text still ends where it ends in the PDF; selection, search and copy keep the reading order.
 
@@ -35,7 +48,7 @@ The Swift port follows Reglet 1.9.0 (.NET).
 
 ### Workbooks (ODS)
 
-- New target `RegletOds` (ADR-0047, step 1), as in Reglet (.NET): `OdsWorkbookWriter` writes a `Workbook` as ODS for
+- New target `RegletOds` ([ADR-0047](https://github.com/m-rehder/Reglet/blob/main/docs/decisions/ADR-0047-ods-workbooks.md), step 1), as in Reglet (.NET): `OdsWorkbookWriter` writes a `Workbook` as ODS for
   LibreOffice Calc — text, rich text, numbers, dates, booleans, cell styles, merged ranges, column widths and row
   heights, formulas translated to OpenFormula (LibreOffice calculates them on load), number formats as ODF data styles,
   images anchored at cells and the page setup. The XML is byte-identical with the .NET writer. `OdsWorkbookReader`

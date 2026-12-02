@@ -1,7 +1,8 @@
 # reglet-mcp
 
-The Reglet MCP server (ADR-0045) in Swift: nine tools that create, convert, read, fill and validate DOCX,
-ODT, PDF, HTML and XLSX files, over stdio.
+The Reglet MCP server ([ADR-0045](https://github.com/m-rehder/Reglet/blob/main/docs/decisions/ADR-0045-mcp-server.md))
+in Swift: nine tools that create, convert, read, fill and validate DOCX, ODT, PDF, HTML, XLSX and ODS files and merge
+or split PDFs, over stdio. Requires macOS 13+ or Linux.
 
 ```
 cd apps/reglet-mcp

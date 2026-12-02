@@ -510,16 +510,16 @@ extension PdfBlockRenderer {
                     page.drawMath(mathBox, x + shift, top - mathBox.ascent * mathScale, mathScale)
                     page.endStructure()
                 }))
-            case let diagram as Diagram:
+            case let group as ShapeGroup:
                 try flushText()
-                let diagramScale = min(1, min(available / diagram.width.points, maxBoxHeight / diagram.height.points))
-                let diagramWidth = diagram.width.points * diagramScale
-                let diagramHeight = diagram.height.points * diagramScale
-                var line = PdfCellLine(atoms: nil, width: diagramWidth, height: diagramHeight, draw: { [self] x, top in
-                    try drawDiagramShapes(diagram, diagramScale, x, top)
+                let groupScale = min(1, min(available / group.width.points, maxBoxHeight / group.height.points))
+                let groupWidth = group.width.points * groupScale
+                let groupHeight = group.height.points * groupScale
+                var line = PdfCellLine(atoms: nil, width: groupWidth, height: groupHeight, draw: { [self] x, top in
+                    try drawShapeGroup(group, groupScale, x, top)
                 })
-                line.figure = true
-                line.altText = diagram.altText
+                line.figure = group.isFigure
+                line.altText = group.altText
                 lines.append(line)
             case let field as FormField:
                 try flushText()

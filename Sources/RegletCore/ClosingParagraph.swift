@@ -22,7 +22,7 @@ package enum ClosingParagraph {
         case is TableOfContents, is TableOfFigures, is AlphabeticalIndex:
             return true
         // Written as a paragraph in the body only; in a band they are left out.
-        case is Diagram, is Equation, is Chart, is EmbeddedObject, is PageBreak, is ColumnBreak:
+        case is Diagram, is PositionedArea, is Equation, is Chart, is EmbeddedObject, is PageBreak, is ColumnBreak:
             return !inBand
         case let list as ListBlock where !list.items.isEmpty:
             let lastBlocks = list.items[list.items.count - 1].blocks

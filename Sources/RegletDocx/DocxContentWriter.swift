@@ -43,10 +43,11 @@ enum DocxContentWriter {
             try DocxMath.write(writer, equation)
         case is Equation:
             try context.handler.report("DOCX: an equation in a header or footer is not written.")
-        case let diagram as Diagram where context.bandName == nil:
-            try DocxShapeWriter.writeDiagram(writer, diagram, availableWidth: availableWidth, context)
-        case is Diagram:
-            try context.handler.report("DOCX: a diagram in a header or footer is not written.")
+        case let group as ShapeGroup where context.bandName == nil:
+            try DocxShapeWriter.writeShapeGroup(writer, group, availableWidth: availableWidth, context)
+        case let group as ShapeGroup:
+            try context.handler.report(
+                "DOCX: a \(group.isFigure ? "diagram" : "positioned area") in a header or footer is not written.")
         case let chart as Chart where context.bandName == nil && context.chartRelationships[ObjectIdentifier(chart)] != nil:
             try DocxCharts.writeInline(
                 writer, chart, context.chartRelationships[ObjectIdentifier(chart)]!, context.takeDrawingId(),

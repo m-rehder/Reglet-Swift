@@ -704,7 +704,7 @@ enum OdtContentWriter {
             try writeImageBlock(writer, image, images, paragraphStyles, xmlBehavior)
         case let shape as DrawingShape:
             try writeDrawingShape(writer, shape, textStyles, paragraphStyles, images, xmlBehavior, state)
-        case let diagram as Diagram:
+        case let diagram as ShapeGroup:
             try writeDiagram(writer, diagram, textStyles, paragraphStyles, images, xmlBehavior, state)
         case let equation as Equation where state.equations[ObjectIdentifier(equation)] != nil:
             try OdtMath.writePlacement(writer, equation, state.equations[ObjectIdentifier(equation)]!)
@@ -845,10 +845,10 @@ enum OdtContentWriter {
         writer.endElement()
     }
 
-    /// A diagram (ADR-0030): a group, anchored as a character, of the shapes it expands to.
+    /// A diagram (ADR-0030) or a positioned area (ADR-0048): a group, anchored as a character, of its shapes.
     private static func writeDiagram(
         _ writer: XmlWriter,
-        _ diagram: Diagram,
+        _ diagram: ShapeGroup,
         _ textStyles: [OdtTextStyleKey: String],
         _ paragraphStyles: OdtParagraphStyles,
         _ images: [ObjectIdentifier: OdtImageResource],
@@ -864,7 +864,7 @@ enum OdtContentWriter {
             writer.element("svg", "desc", OdtNamespaces.svg, cleaned)
         }
         for placed in OdtDiagrams.shapes(diagram) {
-            try writeShapeElement(writer, placed.shape, textStyles, paragraphStyles, images, xmlBehavior, state, placed)
+            try writeShapeElement(writer, placed.shape, textStyles, paragraphStyles, images, xmlBehavior, state, placed, figure: diagram.isFigure)
         }
         writer.endElement()
         writer.endElement()
@@ -878,7 +878,8 @@ enum OdtContentWriter {
         _ images: [ObjectIdentifier: OdtImageResource],
         _ xmlBehavior: InvalidXmlCharacterBehavior,
         _ state: OdtBlockState,
-        _ placed: PlacedShape?
+        _ placed: PlacedShape?,
+        figure: Bool = false
     ) throws {
         let element: String
         switch shape.kind {
@@ -889,7 +890,7 @@ enum OdtContentWriter {
         default: element = "rect"
         }
         writer.startElement("draw", element, OdtNamespaces.draw)
-        writer.attribute("draw", "style-name", OdtNamespaces.draw, OdtShapes.styleName(shape, centered: placed != nil && shape.kind == .textBox))
+        writer.attribute("draw", "style-name", OdtNamespaces.draw, OdtShapes.styleName(shape, centered: figure && shape.kind == .textBox))
         if placed == nil {
             writer.attribute("text", "anchor-type", OdtNamespaces.text, shape.wrap == .none ? "as-char" : "paragraph")
         }

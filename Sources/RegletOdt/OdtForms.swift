@@ -34,7 +34,7 @@ enum OdtForms {
                 for item in list.items { collect(item.blocks, &result) }
             case let shape as DrawingShape:
                 if let content = shape.content { collect(content, &result) }
-            case let diagram as Diagram:
+            case let diagram as ShapeGroup:
                 collect(OdtDiagrams.shapes(diagram).flatMap { $0.shape.content ?? [] }, &result)
             default:
                 break

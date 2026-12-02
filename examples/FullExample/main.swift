@@ -7,30 +7,30 @@ let created = ISO8601DateFormatter().date(from: "2026-09-24T00:00:00Z")
 
 let document = try PortableDocumentBuilder()
     .metadata(
-        title: "Monatsbericht",
+        title: "Monthly report",
         author: "Example Ltd",
-        subject: "Statusbericht",
-        keywords: ["bericht", "status"],
-        language: "de-DE",
+        subject: "Status report",
+        keywords: ["report", "status"],
+        language: "en-GB",
         created: created)
     .page(size: .a4, margins: .normal,
           lineNumbering: try LineNumbering(countBy: 5, distance: Length(points: 14)))
     .heading("September 2026", level: 1)
     .paragraph { p in
-        _ = p.text("Status: ").bold("bereit").text(" – seit ").italic("gestern")
+        _ = p.text("Status: ").bold("ready").text(" – since ").italic("yesterday")
     }
     .bulletList("Windows", "macOS", "Linux")
-    .numberedList("Planung", "Umsetzung", "Abnahme")
+    .numberedList("Planning", "Implementation", "Acceptance")
     .table { t in
         _ = t
             .columnWidths([try Length(centimeters: 6), try Length(centimeters: 4)])
-            .header("Kennzahl", "Wert")
+            .header("Metric", "Value")
             .row("Documents", "42")
             .row("Pages", "7")
     }
     .pageBreak()
-    .heading("Anhang", level: 2)
-    .paragraph("Ende des Berichts.")
+    .heading("Appendix", level: 2)
+    .paragraph("End of the report.")
     .build()
 
 let directory = CommandLine.arguments.count > 1

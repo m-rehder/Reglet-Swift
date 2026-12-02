@@ -122,8 +122,8 @@ func run() throws -> Int32 {
     let scenarios: [(String, () throws -> Int)] = [
         ("pdf-1000-pages", { try writePdf(1_000) }),
         ("pdf-10000-pages", { try writePdf(10_000) }),
-        ("docx-10000-bloecke", { try writeBlocks(.docx) }),
-        ("odt-10000-bloecke", { try writeBlocks(.odt) }),
+        ("docx-10000-blocks", { try writeBlocks(.docx) }),
+        ("odt-10000-blocks", { try writeBlocks(.odt) }),
         ("pdf-large-image", { try writeLargeImage() }),
         ("parallel-8x1000-pages", { try writeParallel() }),
     ]

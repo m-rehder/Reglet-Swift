@@ -84,7 +84,7 @@ private final class HtmlBuilder {
             out += " lang=\"" + Self.escape(language) + "\""
         }
         out += ">\n<head>\n<meta charset=\"utf-8\">\n<title>" + Self.escape(document.metadata.title ?? "") + "</title>\n"
-        out += "<style>body{font-family:serif;line-height:1.4;max-width:50em;margin:2em auto}table{border-collapse:collapse}td,th{padding:.2em .5em;vertical-align:top}table.b td,table.b th{border:1px solid #000}</style>\n</head>\n<body>\n"
+        out += "<style>body{font-family:serif;line-height:1.4;max-width:50em;margin:2em auto}table{border-collapse:collapse}td,th{padding:.2em .5em;vertical-align:top}table.b td,table.b th{border:1px solid #000}.area p,.area h1,.area h2,.area h3,.area h4,.area h5,.area h6{margin:0}</style>\n</head>\n<body>\n"
         for section in document.sections { try blocks(section.blocks) }
 
         if !notes.isEmpty {
@@ -156,6 +156,8 @@ private final class HtmlBuilder {
                 try writeTable(table)
             case let image as ImageBlock:
                 try writeImage(image)
+            case let area as PositionedArea:
+                try writeArea(area)
             case is ColumnBreak:
                 break
             case is PageBreak:
@@ -301,6 +303,44 @@ private final class HtmlBuilder {
         }
         out += "</table>\n"
     }
+
+    /// A positioned area (ADR-0048): a box of its size whose items are placed absolutely, text boxes with their text,
+    /// rectangles and ellipses with outline and fill, straight horizontal and vertical lines as borders.
+    private func writeArea(_ area: PositionedArea) throws {
+        out += "<div class=\"area\" style=\"position:relative;width:\(Self.pt(area.width));height:\(Self.pt(area.height))\">\n"
+        for item in area.items {
+            var css = "position:absolute;box-sizing:border-box;overflow:hidden;left:\(Self.pt(item.offsetX ?? .zero))"
+                + ";top:\(Self.pt(item.offsetY ?? .zero));width:\(Self.pt(item.width));height:\(Self.pt(item.height))"
+            let border = item.outline.map { outline in
+                let dash = item.dash == .solid ? "solid" : item.dash == .dash ? "dashed" : "dotted"
+                return "\(Self.pt(item.outlineWidth)) \(dash) \(Self.css(outline))"
+            }
+            switch item.kind {
+            case .line where item.height.points == 0 || item.width.points == 0:
+                css += (item.height.points == 0 ? ";border-top:" : ";border-left:") + (border ?? "1pt solid #000")
+            case .line, .freeform:
+                try report("A slanted line or a freeform shape in a positioned area")
+                continue
+            default:
+                if let border { css += ";border:" + border }
+                if let fill = item.fill { css += ";background:" + Self.css(fill) }
+                if item.kind == .ellipse {
+                    css += ";border-radius:50%"
+                } else if item.kind == .roundRectangle {
+                    css += ";border-radius:" + Self.pt(try Length(points: min(item.width.points, item.height.points) / 6))
+                }
+            }
+            out += "<div style=\"\(css)\">"
+            if let content = item.content {
+                out += "\n"
+                try blocks(content)
+            }
+            out += "</div>\n"
+        }
+        out += "</div>\n"
+    }
+
+    private static func pt(_ length: Length) -> String { number(length.points, decimals: 2) + "pt" }
 
     private func writeImage(_ image: ImageBlock, inLine: Bool = false) throws {
         try ImageGuard.check(image, limits: options.options.limits)

@@ -190,12 +190,12 @@ final class FacadeChecks: XCTestCase {
 
     func testReadmeExample() throws {
         let document = try PortableDocumentBuilder()
-            .metadata(title: "Monatsbericht", author: "Example Ltd")
+            .metadata(title: "Monthly report", author: "Example Ltd")
             .page(size: .a4, margins: .normal)
             .heading("September 2026", level: 1)
-            .paragraph { p in _ = p.text("Status: ").bold("bereit") }
+            .paragraph { p in _ = p.text("Status: ").bold("ready") }
             .bulletList("Windows", "macOS", "Linux")
-            .table { t in t.header("Kennzahl", "Wert").row("Documents", "42") }
+            .table { t in t.header("Metric", "Value").row("Documents", "42") }
             .build()
 
         XCTAssertEqual(document.sections.count, 1)

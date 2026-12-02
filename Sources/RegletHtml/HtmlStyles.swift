@@ -85,7 +85,7 @@ enum HtmlStyles {
         return nil
     }
 
-    /// A length in points; em and percent are measured against `reference`.
+    /// A length in points (pt, px, em, %, mm, cm, in; px without a unit); em and percent are measured against `reference`.
     static func parseLength(_ value: String?, _ reference: Double) -> Double? {
         guard let value, !trim(value).isEmpty else { return nil }
         let text = trim(value).lowercased()
@@ -99,6 +99,12 @@ enum HtmlStyles {
             (factor, number) = (reference, String(text.dropLast(2)))
         } else if text.hasSuffix("%") {
             (factor, number) = (reference / 100, String(text.dropLast(1)))
+        } else if text.hasSuffix("mm") {
+            (factor, number) = (72 / 25.4, String(text.dropLast(2)))
+        } else if text.hasSuffix("cm") {
+            (factor, number) = (72 / 2.54, String(text.dropLast(2)))
+        } else if text.hasSuffix("in") {
+            (factor, number) = (72, String(text.dropLast(2)))
         } else {
             (factor, number) = (0.75, text)
         }

@@ -23,7 +23,7 @@ enum OdtCharts {
     /// All blocks of type `T` in document order; ODT also places the text of diagram shapes.
     static func enumerate<T: Block>(_ blocks: [Block]) -> [T] {
         BlockScan.enumerate(blocks) { block in
-            (block as? Diagram).map { OdtDiagrams.shapes($0).flatMap { $0.shape.content ?? [] } }
+            (block as? ShapeGroup).map { OdtDiagrams.shapes($0).flatMap { $0.shape.content ?? [] } }
         }
     }
 
