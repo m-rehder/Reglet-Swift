@@ -2,6 +2,7 @@ import XCTest
 @testable import Reglet
 @testable import RegletCore
 @testable import RegletHtml
+import RegletXml
 
 /// HTML as a format (ADR-0032), port of the .NET `HtmlChecks`.
 final class HtmlChecks: XCTestCase {
@@ -259,7 +260,11 @@ final class HtmlChecks: XCTestCase {
             <table><tr><td>x<td colspan=2>y</table><img src="data:image/png;base64,AA" alt=pic></body></HTML>
             """
         let xhtml = try HtmlDocumentReader.toXhtml(html)
-        XCTAssertNotNil(try XMLDocument(xmlString: xhtml, options: []), xhtml)
+        // Reglet's own XML parser on every platform (Foundation's XMLDocument is not on Linux); it rejects a DOCTYPE.
+        func xml(_ text: String) throws -> XmlElement {
+            try XmlPullParser.parse(Array(text.replacingOccurrences(of: "<!DOCTYPE html>", with: "").utf8))
+        }
+        XCTAssertNoThrow(try xml(xhtml), xhtml)
         XCTAssertTrue(xhtml.hasPrefix("<!DOCTYPE html>") && !xhtml.contains("<script") && !xhtml.contains("note"), xhtml)
         XCTAssertTrue(xhtml.contains("<meta http-equiv=\"content-type\" content=\"text/html; charset=UTF-8\" />"), xhtml)
         XCTAssertTrue(xhtml.contains("div > p { color: red } /* a &amp; b */"), xhtml)
@@ -269,11 +274,11 @@ final class HtmlChecks: XCTestCase {
         // "]]>" may not stand in XML text: its > is escaped in a style sheet too, the child combinator stays raw.
         let cdataEnd = try HtmlDocumentReader.toXhtml("<style>a[title=\"]]>\"]{color:red} div > p{}</style><p>x</p>")
         XCTAssertTrue(cdataEnd.contains("]]&gt;") && cdataEnd.contains("div > p"), cdataEnd)
-        XCTAssertNoThrow(try XMLDocument(xmlString: cdataEnd, options: []))
-        let fragment = try XMLDocument(xmlString: try HtmlDocumentReader.toXhtml("<p>a<p>b"), options: [])
-        XCTAssertEqual(fragment.rootElement()?.name, "html")
-        let trailing = try XMLDocument(xmlString: try HtmlDocumentReader.toXhtml("<html><body><p>x</p></body></html>tail"), options: [])
-        XCTAssertEqual(trailing.rootElement()?.elements(forName: "body").first?.stringValue, "xtail")
+        XCTAssertNoThrow(try xml(cdataEnd))
+        let fragment = try xml(try HtmlDocumentReader.toXhtml("<p>a<p>b"))
+        XCTAssertEqual(fragment.name.localName, "html")
+        let trailing = try xml(try HtmlDocumentReader.toXhtml("<html><body><p>x</p></body></html>tail"))
+        XCTAssertEqual(trailing.allText, "xtail")
 
         func texts(_ result: ReadResult) -> String {
             blocks(result).map { block -> String in

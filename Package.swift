@@ -119,7 +119,7 @@ let package = Package(
         .testTarget(
             name: "RegletFacadeTests",
             dependencies: [
-                "Reglet", "RegletCore", "RegletDocx", "RegletOdt", "RegletPdf", "RegletHtml",
+                "Reglet", "RegletCore", "RegletDocx", "RegletOdt", "RegletPdf", "RegletHtml", "RegletXml",
             ],
             resources: [.copy("fixtures")]),
     ]
