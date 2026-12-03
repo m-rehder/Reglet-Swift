@@ -6,18 +6,20 @@ import RegletOdt
 import RegletPdf
 
 /// An example: suite (upstream), name, document, target formats and writer
-/// options.
+/// options; or, instead of a document, an action that writes its own files.
 struct Example {
-    /// The upstream suite (`pdfsharp` or `gembox`).
+    /// The suite (`pdfsharp`, `gembox` or `reglet`).
     let suite: String
     /// The example name (without suite).
     let name: String
-    /// The document to write.
-    let document: PortableDocument
+    /// The document to write; nil when `run` writes the files.
+    let document: PortableDocument?
     /// Formats to write to (default: DOCX, ODT, PDF).
     var formats: [String] = ["docx", "odt", "pdf"]
     /// Optional format-specific writer options per file extension.
     var optionsFor: ((String) -> SampleWriteOptions?)?
+    /// Instead of a document: gets the output directory and returns the files it wrote (a workbook).
+    var run: ((String) throws -> [String])?
 
     /// Unique file name prefix, e.g. `pdfsharp-hello-world`.
     var fullName: String { "\(suite)-\(name)" }

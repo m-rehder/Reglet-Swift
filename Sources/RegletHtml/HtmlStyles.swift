@@ -183,10 +183,28 @@ enum HtmlStyles {
         return parseColor(style["background-color"] ?? style["background"] ?? element.attribute("bgcolor"))
     }
 
+    /// The top, bottom and left margin of an element in points, from `margin` (one to four values, as in CSS) and
+    /// `margin-top`/`-bottom`/`-left`, which win; nil where none is given or the value is not a length (`auto`,
+    /// percentages). Negative margins count as 0; em is measured against `fontSize`.
+    static func margins(_ element: HtmlNode, _ fontSize: Double) -> (top: Double?, bottom: Double?, left: Double?) {
+        let style = declarations(element.attribute("style"))
+        // A percent margin is of the containing block's width, which the reader does not know; it is left out.
+        func length(_ value: String?) -> Double? {
+            guard let value, !trim(value).hasSuffix("%"), let points = parseLength(value, fontSize), points < 5000 else { return nil }
+            return max(0, points)
+        }
+        let parts = style["margin"].map { $0.split(whereSeparator: { $0.isWhitespace }).map(String.init) } ?? []
+        func part(_ indexes: Int...) -> String? { indexes.first { $0 < parts.count }.map { parts[$0] } }
+        let top = length(style["margin-top"] ?? part(0))
+        let bottom = length(style["margin-bottom"] ?? (parts.count >= 3 ? parts[2] : part(0)))
+        let left = length(style["margin-left"] ?? (parts.count == 4 ? parts[3] : part(1, 0)))
+        return (top, bottom, left)
+    }
+
     /// The paragraph style a block element asks for (alignment, left margin); nil when it asks for none.
     static func paragraph(of element: HtmlNode, _ outer: ParagraphStyle?) -> ParagraphStyle? {
         let alignment = alignment(of: element)
-        let margin = parseLength(declarations(element.attribute("style"))["margin-left"], 11)
+        let margin = margins(element, 11).left
         if alignment == nil && (margin == nil || margin! <= 0) { return outer }
 
         var style = outer ?? ParagraphStyle.default

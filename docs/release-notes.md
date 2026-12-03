@@ -1,5 +1,38 @@
 # Release notes
 
+## 1.12.1
+
+The Swift port follows Reglet 1.12.1 (.NET).
+
+### HTML: limits against crafted style sheets
+
+- Small crafted documents no longer hold up the HTML reader or exhaust its memory, as in Reglet (.NET): a long style
+  sheet without semicolons, a long `class` attribute against many class rules, and a rule with many declarations
+  matching many elements (at most 2 million copies, beyond that the style sheet is left out with a warning). Repeated
+  declarations and rules without declarations no longer cost time in proportion to their number squared.
+- `HtmlDocumentReader.toXhtml(_:)` escapes the `>` of `]]>` in a style sheet, which XML does not allow in text.
+
+## 1.12.0
+
+The Swift port follows Reglet 1.12.0 (.NET).
+
+### HTML: style sheets and print layout
+
+- The HTML reader applies the rules of `<style>` elements (ADR-0049): type, `*`, `.class` and `#id` selectors, their
+  compounds, the descendant and child combinators, ordered by specificity with the `style` attribute last. Rules for
+  print and all media apply, screen-only ones do not. Unsupported selectors are reported and left out; limits keep large
+  or crafted style sheets from slowing the reader.
+- `margin` on paragraphs and headings is their space before and after; headings keep their element's alignment and
+  indent. `table-layout: fixed` keeps the given or equal column widths; an absolute table width is a share of the text
+  width, at most all of it.
+- `HtmlDocumentReader.toXhtml(_:)` (ADR-0050) writes any HTML, HTML 4 included, as XHTML an XML parser reads.
+
+### PDF tables
+
+- In a table sized by its content, cells spanning several columns widen those columns to their text; a table whose text
+  stood only in such cells got columns as narrow as their padding. Tables with merged cells may wrap differently than in
+  1.11; a long unbroken value in a merged cell still breaks inside instead of squeezing other columns.
+
 ## 1.11.0
 
 The Swift port follows Reglet 1.11.0 (.NET).

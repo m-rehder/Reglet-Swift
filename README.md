@@ -4,7 +4,7 @@ Reglet is a cross-platform Swift package that creates, reads and converts **DOCX
 **HTML** documents, writes and reads **workbooks** for Excel (XLSX) and LibreOffice Calc (ODS), and validates these
 files — using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.11.0. The .NET
+This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.12.1. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -74,7 +74,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDo
 `RegletHyphenation`, and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.11.0")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.12.1")
 ```
 
 ## Five-minute example
@@ -205,11 +205,13 @@ swift run MinimalExample ./out
 swift run FullExample ./out
 swift run Samples --out ./out          # both suites
 swift run Samples gembox --out ./out   # only the GemBox suite
+swift run Samples reglet --out ./out   # a positioned area and an OpenDocument spreadsheet
 ```
 
 `MinimalExample` writes a small document, `FullExample` uses much of the feature set and
 prints warnings. `Samples` rebuilds the portable examples from the PDFsharp and GemBox example
-repositories (suites `pdfsharp` and `gembox`).
+repositories (suites `pdfsharp` and `gembox`); the suite `reglet` adds examples of Reglet's own gallery: a form head
+as a positioned area and a workbook as an OpenDocument spreadsheet.
 
 ## Contributing and security
 

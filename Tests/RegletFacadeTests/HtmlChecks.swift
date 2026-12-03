@@ -134,6 +134,155 @@ final class HtmlChecks: XCTestCase {
         try DocumentWriter.write(try read("<table><tr><th>Pos.<th>B</table>").document, to: &pdf, format: .pdf)
         let text = try DocumentReader.readPdfPages(pdf)[0]
         XCTAssertTrue(text.hasPrefix("Pos. B"), text)
+
+        // Cells over two columns size them too (all text of this table is in such cells); the empty width:0% columns stay narrow.
+        var spans: [UInt8] = []
+        try DocumentWriter.write(try read("<table><tr><th colspan=2>Kind<th style=\"width: 0%\"><th colspan=2>Reference<th style=\"width: 0%\">"
+            + "<tr><td colspan=2>X1<td><td colspan=2>REFERENCE_VALUE_1<td></table>").document, to: &spans, format: .pdf)
+        let spanText = try DocumentReader.readPdfPages(spans)[0]
+        XCTAssertTrue(spanText.contains("Reference") && spanText.contains("REFERENCE_VALUE_1"), spanText)
+        // A long unbroken value over several columns breaks inside; the label beside it keeps its word whole.
+        var longValue: [UInt8] = []
+        try DocumentWriter.write(try read("<table><tr><td>Description<td colspan=3>" + String(repeating: "A", count: 600) + "<tr><td>a<td>b<td>c<td>d</table>").document,
+            to: &longValue, format: .pdf)
+        XCTAssertTrue(try DocumentReader.readPdfPages(longValue)[0].hasPrefix("Description"))
+    }
+
+    func testReadsStylesheets() throws {
+        // ADR-0049: rules of <style> by type, class, id, compound and descendant; specificity, then order; the style attribute wins.
+        let html = """
+            <html><head><style type="text/css">
+            /* comment */
+            html { font-size: 10px }
+            @media screen { td { font-size: 30px } }
+            @media print { td.name { font-weight: bold } }
+            h1 { margin: 0; font-size: 1.7em }
+            .wide { width: 60% }
+            table.data td.wide { color: #ff0000 }
+            #x { font-style: italic }
+            td { color: #0000ff }
+            p:hover, p { text-align: right }
+            div > p { text-decoration: underline }
+            @page { margin: 1cm }
+            </style></head><body>
+            <h1>Title</h1>
+            <table class="data"><tr><td class="name wide">Label<td id="x" style="color:#00ff00">Value</table>
+            <div><p>child</p><section><p>grandchild</p></section></div>
+            </body></html>
+            """
+        let result = try read(html)
+        let b = blocks(result)
+        let title = try XCTUnwrap((b[0] as? Heading)?.inlines[0] as? TextRun)
+        XCTAssertEqual(title.fontSize?.points, 12.75)
+        let table = try XCTUnwrap(b[1] as? TableBlock)
+        XCTAssertEqual(table.columnWidthPercents, [60, 40])
+        let label = try XCTUnwrap((table.rows[0].cells[0].blocks[0] as? Paragraph)?.inlines[0] as? TextRun)
+        XCTAssertEqual(label.bold, true)
+        XCTAssertEqual(label.fontSize?.points, 7.5)
+        XCTAssertEqual(label.color?.red, 255)
+        let value = try XCTUnwrap((table.rows[0].cells[1].blocks[0] as? Paragraph)?.inlines[0] as? TextRun)
+        XCTAssertEqual(value.italic, true)
+        XCTAssertEqual(value.color?.green, 255)
+        let child = try XCTUnwrap(b[2] as? Paragraph)
+        let grandchild = try XCTUnwrap(b[3] as? Paragraph)
+        XCTAssertEqual(child.style.alignment, .right)
+        XCTAssertEqual((child.inlines[0] as? TextRun)?.underline, true)
+        XCTAssertNotEqual((grandchild.inlines[0] as? TextRun)?.underline, true)
+        XCTAssertTrue(result.warnings.contains { $0.message.contains("pseudo-classes") })
+        XCTAssertEqual(text(try XCTUnwrap(blocks(try read("<pre>a<style>p{color:red}</style>b</pre>"))[0] as? Paragraph)), "ab")
+
+        // A stray ";" between rules does not swallow the next one; a <style media="screen"> is left out.
+        let stray = try XCTUnwrap(blocks(try read("<style>p{color:#ff0000}; p{font-weight:bold}</style><style media=\"screen\">p{font-style:italic}</style><p>x"))[0] as? Paragraph)
+        XCTAssertEqual((stray.inlines[0] as? TextRun)?.bold, true)
+        XCTAssertNotEqual((stray.inlines[0] as? TextRun)?.italic, true)
+
+        // Each ancestor search is remembered, so a long descendant selector on a deep tree that never matches is quick.
+        let start = Date()
+        _ = try read("<style>z * * * * * * * * * * * {color:#ff0000}</style>" + String(repeating: "<div>", count: 250) + "x")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+        let huge = try read("<style>" + String(repeating: "p{color:#ff0000}", count: 20_000) + "</style>" + String(repeating: "<p>x</p>", count: 2_000))
+        XCTAssertTrue(huge.warnings.contains { $0.message.contains("too large") })
+    }
+
+    func testReadsCraftedStylesheetsQuickly() throws {
+        // Review of the Java port: a sheet without ";" (searched to its end for every rule), a long class attribute (split
+        // for every rule), many declarations on many elements (copied into every style until the memory ran out).
+        func quick(_ html: String, _ what: String, tooLarge: Bool = false) throws {
+            let start = Date()
+            let result = try read(html)
+            XCTAssertLessThan(Date().timeIntervalSince(start), 2, what)
+            if tooLarge { XCTAssertTrue(result.warnings.contains { $0.message.contains("too large") }, what) }
+        }
+        try quick("<style>" + String(repeating: "a{}", count: 400_000) + "</style><p>x</p>", "a long sheet without semicolons")
+        try quick("<style>" + String(repeating: ".y{}", count: 16_000) + "</style><p class=\"" + String(repeating: "z ", count: 24_000) + "\">x</p>",
+            "many class rules and a long class attribute")
+        try quick("<style>*{" + (0..<100_000).map { "x\($0):1" }.joined(separator: ";") + "}</style>" + String(repeating: "<p>x</p>", count: 2_000),
+            "many declarations on many elements", tooLarge: true)
+    }
+
+    func testReadsMarginsAndTableLayout() throws {
+        let b = blocks(try read("<h1 style=\"margin:0\">A</h1><h2 style=\"margin-top:0\">B</h2><p style=\"margin:2pt 0 4pt\">c</p><p style=\"margin:1em 0 0 18pt;font-size:10pt\">d</p><h3>E</h3>"))
+        let none = try XCTUnwrap(b[0] as? Heading).style
+        XCTAssertEqual(none.spaceBefore?.points, 0)
+        XCTAssertEqual(none.spaceAfter?.points, 0)
+        XCTAssertEqual(none.styleName, "Heading1")
+        let top = try XCTUnwrap(b[1] as? Heading).style
+        XCTAssertEqual(top.spaceBefore?.points, 0)
+        XCTAssertEqual(top.spaceAfter, Typography.headingSpaceAfter)
+        let paragraph = try XCTUnwrap(b[2] as? Paragraph).style
+        XCTAssertEqual(paragraph.spaceBefore?.points, 2)
+        XCTAssertEqual(paragraph.spaceAfter?.points, 4)
+        let four = try XCTUnwrap(b[3] as? Paragraph).style
+        XCTAssertEqual(four.spaceBefore?.points, 10)
+        XCTAssertEqual(four.leftIndent?.points, 18)
+        XCTAssertNil(try XCTUnwrap(b[4] as? Heading).style.spaceBefore)
+
+        let tables = blocks(try read("<table style=\"table-layout:fixed;width:21cm\"><tr><td>a<td>b</table><table style=\"width:8cm\"><tr><td>a</table><table width=\"50%\"><tr><td>a</table>"))
+        let fixed = try XCTUnwrap(tables[0] as? TableBlock)
+        XCTAssertTrue(fixed.fixedColumnWidths)
+        XCTAssertFalse(fixed.autoFit)
+        XCTAssertEqual(fixed.widthPercent, 100)
+        let narrow = try XCTUnwrap(tables[1] as? TableBlock)
+        XCTAssertTrue(narrow.autoFit)
+        XCTAssertEqual(narrow.widthPercent ?? 0, 80 / 159.2 * 100, accuracy: 0.01)
+        XCTAssertEqual((tables[2] as? TableBlock)?.widthPercent, 50)
+    }
+
+    func testWritesXhtml() throws {
+        // ADR-0050: HTML 4 as a program writes it becomes XML an XML parser reads, with the same text and style sheet.
+        let html = """
+            <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+            <HTML><head><meta http-equiv="content-type" content="text/html; charset=UTF-8">
+            <style type="text/css">div > p { color: red } /* a & b */</style><title>A &amp; B</title>
+            <script>alert(1)</script></head>
+            <body><!-- note --><p class=lead>One<br>two &nbsp;<o:p>kept</o:p><p title='say "hi"'>A < B
+            <table><tr><td>x<td colspan=2>y</table><img src="data:image/png;base64,AA" alt=pic></body></HTML>
+            """
+        let xhtml = try HtmlDocumentReader.toXhtml(html)
+        XCTAssertNotNil(try XMLDocument(xmlString: xhtml, options: []), xhtml)
+        XCTAssertTrue(xhtml.hasPrefix("<!DOCTYPE html>") && !xhtml.contains("<script") && !xhtml.contains("note"), xhtml)
+        XCTAssertTrue(xhtml.contains("<meta http-equiv=\"content-type\" content=\"text/html; charset=UTF-8\" />"), xhtml)
+        XCTAssertTrue(xhtml.contains("div > p { color: red } /* a &amp; b */"), xhtml)
+        XCTAssertTrue(xhtml.contains("<p class=\"lead\">") && xhtml.contains("title=\"say &quot;hi&quot;\"") && !xhtml.contains("o:p"), xhtml)
+        XCTAssertTrue(xhtml.contains("<td>x</td><td colspan=\"2\">y</td>"), xhtml)
+        XCTAssertTrue(xhtml.contains("A &lt; B"), xhtml)
+        // "]]>" may not stand in XML text: its > is escaped in a style sheet too, the child combinator stays raw.
+        let cdataEnd = try HtmlDocumentReader.toXhtml("<style>a[title=\"]]>\"]{color:red} div > p{}</style><p>x</p>")
+        XCTAssertTrue(cdataEnd.contains("]]&gt;") && cdataEnd.contains("div > p"), cdataEnd)
+        XCTAssertNoThrow(try XMLDocument(xmlString: cdataEnd, options: []))
+        let fragment = try XMLDocument(xmlString: try HtmlDocumentReader.toXhtml("<p>a<p>b"), options: [])
+        XCTAssertEqual(fragment.rootElement()?.name, "html")
+        let trailing = try XMLDocument(xmlString: try HtmlDocumentReader.toXhtml("<html><body><p>x</p></body></html>tail"), options: [])
+        XCTAssertEqual(trailing.rootElement()?.elements(forName: "body").first?.stringValue, "xtail")
+
+        func texts(_ result: ReadResult) -> String {
+            blocks(result).map { block -> String in
+                if let paragraph = block as? Paragraph { return text(paragraph) }
+                if let table = block as? TableBlock { return table.rows.flatMap(\.cells).map { text($0.blocks[0] as! Paragraph) }.joined(separator: ",") }
+                return String(describing: type(of: block))
+            }.joined(separator: "|")
+        }
+        XCTAssertEqual(texts(try read(html)), texts(try read(xhtml)))
     }
 
     func testReadsPageFields() throws {

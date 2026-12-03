@@ -12,6 +12,7 @@ public enum HtmlDocumentReader {
             let warnings = HtmlWarnings()
             let html = HtmlEncoding.decode(input) { warnings.add($0) }
             let root = try HtmlParser.parse(html)
+            try HtmlStylesheet.apply(root, warn: { warnings.add($0) }, isCancelled: isCancelled)
             return try HtmlConverter(warnings, isCancelled).convert(root)
         }
     }
@@ -378,7 +379,19 @@ final class HtmlConverter {
             try readArea(element, inner, &output, listDepth)
             return
         }
-        let style = HtmlStyles.paragraph(of: element, outerStyle)
+        var style = HtmlStyles.paragraph(of: element, outerStyle)
+        if ["p", "h1", "h2", "h3", "h4", "h5", "h6"].contains(name) {
+            // Only the element's own paragraph takes its top and bottom margin (a div's would go to every paragraph in it).
+            let (top, bottom, _) = HtmlStyles.margins(element, inner.size ?? Self.baseSize)
+            let heading = name.hasPrefix("h")
+            if top != nil || bottom != nil {
+                var spaced = style ?? .default
+                // A heading with one margin keeps the default of the other (the PDF takes both defaults only when neither is set).
+                spaced.spaceBefore = try top.map { try Length(points: $0) } ?? (heading ? Typography.headingSpaceBefore : nil)
+                spaced.spaceAfter = try bottom.map { try Length(points: $0) } ?? (heading ? Typography.headingSpaceAfter : nil)
+                style = spaced
+            }
+        }
         switch name {
         case "h1", "h2", "h3", "h4", "h5", "h6":
             let builder = Builder(nil)
@@ -387,7 +400,8 @@ final class HtmlConverter {
             try trimmedLast(builder)
             if !builder.inlines.isEmpty {
                 try count()
-                output.append(Heading(HeadingLevel(rawValue: Int(name.utf8.last! - 48))!, inlines: builder.inlines))
+                let level = HeadingLevel(rawValue: Int(name.utf8.last! - 48))!
+                output.append(Heading(level, inlines: builder.inlines, style: (style ?? .default).with(styleName: Heading.styleName(for: level))))
             }
             output.append(contentsOf: builder.images)
         case "ul", "ol":
@@ -602,11 +616,13 @@ final class HtmlConverter {
         // As in a browser: no grid without a border attribute, columns sized by their content unless widths are given.
         let border: ParagraphBorder = (HtmlStyles.parseDigits(table.attribute("border")).map { $0 > 0 } ?? false) ? try ParagraphBorder() : .none
         let percents = columnPercents(table, rows, tableRows)
-        let tableWidth = Self.percent(table).flatMap { $0 <= TableBlock.maxWidthPercent ? $0 : nil }
+        // table-layout:fixed as in a browser: the widths of the first row (or col elements), the rest shared equally,
+        // whatever the content; a word wider than its column breaks inside.
+        let fixedLayout = HtmlStyles.declarations(table.attribute("style"))["table-layout"].map { HtmlStyles.trim($0).lowercased() == "fixed" } ?? false
         do {
             output.append(try TableBlock(
-                rows: tableRows, border: border, widthPercent: tableWidth,
-                columnWidthPercents: percents, autoFit: percents == nil))
+                rows: tableRows, border: border, widthPercent: Self.tableWidthPercent(table),
+                fixedColumnWidths: fixedLayout, columnWidthPercents: percents, autoFit: percents == nil && !fixedLayout))
         } catch is RegletError {
             warn("HTML: a table with inconsistent rows is read as text.")
             for cell in tableRows.flatMap({ $0.cells }) { output.append(contentsOf: cell.blocks) }
@@ -643,6 +659,19 @@ final class HtmlConverter {
         }
 
         return declared.map { $0 ?? (100 - known) / Double(missing) }
+    }
+
+    /// The width of a table in percent of the text width: a percent width as it is, an absolute one (cm, mm, in, pt, px)
+    /// against the text width of the default page, at most 100 % (a table wider than the text shrinks to it).
+    // shortcut: an absolute width is measured against the default page (A4, 1 in margins), not the section's; a page set
+    // later with other margins changes the result only for tables narrower than the text.
+    private static func tableWidthPercent(_ table: HtmlNode) -> Double? {
+        if let percent = percent(table) { return percent <= TableBlock.maxWidthPercent ? percent : nil }
+        guard let raw = HtmlStyles.declarations(table.attribute("style"))["width"] ?? table.attribute("width") else { return nil }
+        let value = HtmlStyles.trim(raw)
+        guard !value.hasSuffix("%"), !value.lowercased().hasSuffix("em"), let points = HtmlStyles.parseLength(value, baseSize), points > 0 else { return nil }
+        let textWidth = PageSize.a4.width.points - PageMargins.normal.left.points - PageMargins.normal.right.points
+        return min(100, max(1, points / textWidth * 100))
     }
 
     /// A width in percent from the `style` or the `width` attribute; nil for other units.

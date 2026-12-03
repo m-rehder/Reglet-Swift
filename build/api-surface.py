@@ -25,6 +25,8 @@ MODULES = [
     "RegletDocx",
     "RegletOdt",
     "RegletPdf",
+    "RegletHtml",
+    "RegletHyphenation",
     "RegletXlsx",
     "RegletOds",
     "RegletValidation",

@@ -6,7 +6,12 @@ final class HtmlNode {
     let name: String?
     var text: String
     var attributes: [String: String] = [:]
+    /// The attribute names in the order of the source (for writing XHTML).
+    var attributeOrder: [String] = []
     var children: [HtmlNode] = []
+    weak var parent: HtmlNode?
+    /// The element's place in document order, set while the style sheet is applied (ADR-0049).
+    var index = 0
 
     init(name: String? = nil, text: String = "") {
         self.name = name
@@ -17,13 +22,18 @@ final class HtmlNode {
 
     func attribute(_ key: String) -> String? { attributes[key] }
 
+    func append(_ child: HtmlNode) {
+        child.parent = self
+        children.append(child)
+    }
+
     func textContent() -> String {
         var result = ""
         var stack: [HtmlNode] = [self]
         while let node = stack.popLast() {
             if node.isText {
                 result += node.text
-            } else {
+            } else if node === self || node.name != "style" { // a stylesheet is no text of its parent
                 for child in node.children.reversed() { stack.append(child) }
             }
         }
@@ -60,7 +70,7 @@ enum HtmlParser {
     /// The deepest nesting of the tree; deeper elements are attached to the deepest one.
     static let maxDepth = 256
 
-    private static let void: Set<String> = [
+    static let void: Set<String> = [
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
     ]
     private static let rawText: Set<String> = ["script", "style", "textarea", "title"]
@@ -113,7 +123,7 @@ enum HtmlParser {
 
         func flushText() {
             if text.isEmpty { return }
-            open[open.count - 1].children.append(HtmlNode(text: decodeReferences(String(decoding: text, as: UTF16.self))))
+            open[open.count - 1].append(HtmlNode(text: decodeReferences(String(decoding: text, as: UTF16.self))))
             text.removeAll(keepingCapacity: true)
         }
 
@@ -182,6 +192,7 @@ enum HtmlParser {
             while p < chars.count && (HtmlChars.isLetterOrDigit(chars[p]) || chars[p] == 45 || chars[p] == 58) { p += 1 }
             let tag = str(chars, start, p).lowercased()
             var attributes: [String: String] = [:]
+            var attributeOrder: [String] = []
             var selfClosing = false
             while p < chars.count && chars[p] != 62 {
                 if HtmlChars.isWhiteSpace(chars[p]) {
@@ -221,6 +232,7 @@ enum HtmlParser {
 
                 if !attributeName.isEmpty && attributes[attributeName] == nil {
                     attributes[attributeName] = decodeReferences(value)
+                    attributeOrder.append(attributeName)
                 }
             }
 
@@ -229,12 +241,15 @@ enum HtmlParser {
             implyEndTags(&open, tag)
             let element = HtmlNode(name: tag)
             element.attributes = attributes
-            open[open.count - 1].children.append(element)
+            element.attributeOrder = attributeOrder
+            open[open.count - 1].append(element)
             if rawText.contains(tag) && !selfClosing {
                 let closeTag = indexOf(chars, "</" + tag, from: i, ignoreCase: true)
                 let contentEnd = closeTag < 0 ? chars.count : closeTag
                 if tag == "title" || tag == "textarea" {
-                    element.children.append(HtmlNode(text: decodeReferences(str(chars, i, contentEnd))))
+                    element.append(HtmlNode(text: decodeReferences(str(chars, i, contentEnd))))
+                } else if tag == "style" {
+                    element.append(HtmlNode(text: str(chars, i, contentEnd)))
                 }
 
                 let after = closeTag < 0 ? -1 : indexOf(chars, 62, from: closeTag)

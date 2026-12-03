@@ -953,6 +953,7 @@ extension PdfBlockRenderer {
         var minimum = [Double](repeating: 0, count: columns)
         var maximum = [Double](repeating: 0, count: columns)
         var covered = [Int](repeating: 0, count: columns)
+        var spanned: [(column: Int, span: Int, maximum: Double)] = []
         for row in table.rows {
             var column = 0
             for cell in row.cells {
@@ -965,15 +966,22 @@ extension PdfBlockRenderer {
                 if cell.rowSpan > 1 {
                     for offset in 0..<span { covered[column + offset] = cell.rowSpan - 1 }
                 }
-                // shortcut: cells spanning several columns, images and nested tables do not size the columns; measure them when a table needs it.
+                if span > 1 && !withMaximum {
+                    column += span
+                    continue
+                }
+                // shortcut: images and nested tables do not size the columns; measure them when a table needs it.
+                let padding = 2 * TableLayout.cellPadding(table, cell).horizontal.points
+                let atoms = try extractAtoms(cell.blocks.filter { $0 is Paragraph || $0 is Heading }, cell).filter { $0.comment == nil }
+                let longestWord = atoms.filter { !$0.isTab && !$0.isHardBreak }.flatMap(splitAtSpaces).map(measureAtom).max() ?? 0
+                let longestLine = withMaximum ? wrapAtoms(atoms, .greatestFiniteMagnitude, nil).map(lineWidth).max() ?? 0 : 0
+                // 0.01 pt of slack: a column exactly as wide as its longest word lost it to rounding and split it ("Pos" | ".").
+                let cellMaximum = max(longestWord, longestLine) + padding + 0.01
                 if span == 1 {
-                    let padding = 2 * TableLayout.cellPadding(table, cell).horizontal.points
-                    let atoms = try extractAtoms(cell.blocks.filter { $0 is Paragraph || $0 is Heading }, cell).filter { $0.comment == nil }
-                    let longestWord = atoms.filter { !$0.isTab && !$0.isHardBreak }.flatMap(splitAtSpaces).map(measureAtom).max() ?? 0
-                    let longestLine = withMaximum ? wrapAtoms(atoms, .greatestFiniteMagnitude, nil).map(lineWidth).max() ?? 0 : 0
-                    // 0.01 pt of slack: a column exactly as wide as its longest word lost it to rounding and split it ("Pos" | ".").
                     minimum[column] = max(minimum[column], longestWord + padding + 0.01)
-                    maximum[column] = max(maximum[column], max(longestWord, longestLine) + padding + 0.01)
+                    maximum[column] = max(maximum[column], cellMaximum)
+                } else {
+                    spanned.append((column, span, cellMaximum))
                 }
                 column += span
             }
@@ -982,7 +990,24 @@ extension PdfBlockRenderer {
                 column += 1
             }
         }
+        // What a cell over several columns would like beyond them (its unbroken text) is shared by those columns, after the
+        // single-column cells (narrow spans first, so a wide one sees the columns they widened).
+        // shortcut: its longest word does not widen the minimums, so a word longer than the columns breaks inside (as
+        // before); a long unbroken value would otherwise squeeze every other column to a letter. Share the minimum too
+        // with a cap at the table's width when a table needs it.
+        for cell in spanned.enumerated().sorted(by: { ($0.element.span, $0.offset) < ($1.element.span, $1.offset) }).map(\.element) {
+            Self.widen(&maximum, cell.column, cell.span, cell.maximum)
+        }
         return (minimum, maximum)
+    }
+
+    /// Widens the columns `first` to first + span − 1 to `needed` together, in proportion to their widths (evenly when they have none).
+    static func widen(_ widths: inout [Double], _ first: Int, _ span: Int, _ needed: Double) {
+        let have = widths[first..<(first + span)].reduce(0, +)
+        if needed <= have { return }
+        for column in first..<(first + span) {
+            widths[column] += (needed - have) * (have > 0 ? widths[column] / have : 1.0 / Double(span))
+        }
     }
 
     func extractAtoms(_ blocks: [Block], _ cell: TableCell, _ area: TableStyleArea? = nil) throws -> [TextAtom] {

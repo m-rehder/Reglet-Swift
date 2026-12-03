@@ -66,7 +66,7 @@ let package = Package(
             name: "Samples",
             dependencies: [
                 "Reglet", "RegletCore", "RegletDocx",
-                "RegletOdt", "RegletPdf",
+                "RegletOdt", "RegletPdf", "RegletXlsx", "RegletOds",
             ],
             path: "examples/Samples"),
         // Performance/memory sanity (phase 30, analogue of the .NET phase U).

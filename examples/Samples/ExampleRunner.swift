@@ -3,7 +3,7 @@ import Reglet
 import RegletCore
 
 /// Shared flow of the examples: `--out <directory>`, an optional suite
-/// (`pdfsharp`/`gembox`) and an optional example name; runs the chosen examples
+/// (`pdfsharp`/`gembox`/`reglet`) and an optional example name; runs the chosen examples
 /// and returns the exit code.
 enum ExampleRunner {
     static func run(arguments: [String], examples: [Example], defaultOutputDirectory: String) throws -> Int32 {
@@ -51,11 +51,16 @@ enum ExampleRunner {
 
         for example in chosen {
             print("\(example.suite)/\(example.name):")
+            for path in try example.run?(output) ?? [] {
+                print("  \((path as NSString).lastPathComponent)")
+            }
+
+            guard let document = example.document else { continue }
             for extensionName in example.formats {
                 let path = (output as NSString)
                     .appendingPathComponent("\(example.fullName).\(extensionName)")
                 let result = try DocumentWriter.write(
-                    example.document, toFile: path,
+                    document, toFile: path,
                     optionsFor: example.optionsFor?(extensionName))
                 print("  \((path as NSString).lastPathComponent) (warnings: \(result.warnings.count))")
                 for warning in result.warnings {
