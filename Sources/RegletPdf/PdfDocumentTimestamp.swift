@@ -44,7 +44,7 @@ public enum PdfDocumentTimestamp {
             body.writeRaw("<" + String(repeating: "0", count: reservedSize * 2) + ">")
             contentsEnd = body.position + 1 // after ">"
         }
-        update.writeRawObject(timestampObject, body.bytes)
+        try update.writeRawObject(timestampObject, body.bytes)
 
         // The field that carries the timestamp, and the revisions of the page and the catalog.
         let (pageNumber, page) = try firstPage(file)

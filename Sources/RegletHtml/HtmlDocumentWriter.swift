@@ -158,6 +158,10 @@ private final class HtmlBuilder {
                 try writeImage(image)
             case let area as PositionedArea:
                 try writeArea(area)
+            case let field as FormField:
+                out += "<div>"
+                writeField(field)
+                out += "</div>\n"
             case is ColumnBreak:
                 break
             case is PageBreak:
@@ -338,6 +342,38 @@ private final class HtmlBuilder {
             out += "</div>\n"
         }
         out += "</div>\n"
+    }
+
+    /// A form field as the HTML control the reader reads back (ADR-0051), with its size as CSS.
+    private func writeField(_ field: FormField) {
+        let tag = field.kind == .dropDown ? "select" : field.kind == .text && field.multiline ? "textarea" : "input"
+        out += "<" + tag
+        if tag == "input" {
+            out += " type=\"" + (field.kind == .checkBox ? "checkbox" : field.kind == .radioButton ? "radio" : "text") + "\""
+        }
+        out += " name=\"" + Self.escape(field.name) + "\""
+        if field.kind == .radioButton, let export = field.exportValue {
+            out += " value=\"" + Self.escape(export) + "\""
+        } else if tag == "input", field.kind == .text, let value = field.value {
+            out += " value=\"" + Self.escape(value) + "\""
+        }
+        if field.isChecked && (field.kind == .checkBox || field.kind == .radioButton) { out += " checked" }
+        if let maxLength = field.maxLength { out += " maxlength=\"\(maxLength)\"" }
+        if field.readOnly { out += (tag == "input" && field.kind != .text) || tag == "select" ? " disabled" : " readonly" }
+        if field.required { out += " required" }
+        if let toolTip = field.toolTip { out += " title=\"" + Self.escape(toolTip) + "\"" }
+        out += " style=\"width:" + Self.pt(field.width) + ";height:" + Self.pt(field.height) + (field.fontSize.map { ";font-size:" + Self.pt($0) } ?? "") + "\">"
+        switch tag {
+        case "textarea":
+            out += Self.escape(field.value ?? "") + "</textarea>"
+        case "select":
+            for option in field.options ?? [] {
+                out += "<option" + (option == field.value ? " selected" : "") + ">" + Self.escape(option) + "</option>"
+            }
+            out += "</select>"
+        default:
+            break
+        }
     }
 
     private static func pt(_ length: Length) -> String { number(length.points, decimals: 2) + "pt" }

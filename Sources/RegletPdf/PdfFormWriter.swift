@@ -54,13 +54,52 @@ final class PdfFormWriter {
 
     /// Writes the widget of a field placed at the rectangle (bottom left corner x/y) and returns its
     /// annotation object, or nil when the field is skipped (and reported).
-    func writeWidget(_ field: FormField, _ x: Double, _ y: Double, _ width: Double, _ height: Double, _ pageObject: Int) throws -> Int? {
+    /// A field of a header or footer: its parent field object and its widgets, one per page.
+    private final class BandField {
+        let field: FormField
+        let object: Int
+        var kids: [Int] = []
+
+        init(_ field: FormField, _ object: Int) {
+            self.field = field
+            self.object = object
+        }
+    }
+
+    private var bandFields: [ObjectIdentifier: BandField] = [:]
+    private var bandOrder: [BandField] = []
+    private var bandSeen = Set<ObjectIdentifier>()
+    private var bandNames: [String: BandField] = [:]
+
+    func writeWidget(
+        _ field: FormField, _ x: Double, _ y: Double, _ width: Double, _ height: Double, _ pageObject: Int,
+        structParent: Int? = nil, inBand: Bool = false
+    ) throws -> Int? {
+        // A field of a header or footer is drawn on every page: the same field again is one more widget of it.
+        let again = inBand && !bandSeen.insert(ObjectIdentifier(field)).inserted
+        var band: BandField?
         if field.kind == .radioButton {
             guard let exportValue = field.exportValue, !exportValue.isEmpty else {
                 try handler.report("PDF: the radio button '\(field.name)' has no export value and is skipped.")
                 return nil
             }
             if names.contains(field.name) && groups[field.name] == nil { return try duplicate(field) }
+        } else if inBand {
+            if let existing = bandFields[ObjectIdentifier(field)] {
+                band = existing
+            } else if let named = bandNames[field.name], named.field.kind == field.kind {
+                // A field of the same name and kind in another header (a first page's own) is the same field: one more widget.
+                bandFields[ObjectIdentifier(field)] = named
+                band = named
+            } else {
+                if !names.insert(field.name).inserted { return try duplicate(field) }
+                let created = BandField(field, file.reserveObject())
+                bandFields[ObjectIdentifier(field)] = created
+                bandNames[field.name] = created
+                bandOrder.append(created)
+                fields.append(created.object)
+                band = created
+            }
         } else if !names.insert(field.name).inserted {
             return try duplicate(field)
         }
@@ -78,13 +117,15 @@ final class PdfFormWriter {
                 groupOrder.append(field.name)
                 group = created
             }
-            if group!.values.contains(exportValue) {
+            if group!.values.contains(exportValue) && !again {
                 try handler.report("PDF: the radio button value '\(exportValue)' of '\(field.name)' is used twice; the second button is skipped.")
                 return nil
             }
-            group!.values.append(exportValue)
+            if !again { group!.values.append(exportValue) }
             group!.kids.append(widget)
             if field.isChecked && group!.selected == nil { group!.selected = exportValue }
+        } else if let band {
+            band.kids.append(widget)
         } else {
             fields.append(widget)
         }
@@ -103,11 +144,15 @@ final class PdfFormWriter {
                     rect.writeNumber(x + width); rect.writeNumber(y + height)
                 }
                 dictionary.writeName("P"); dictionary.writeReference(pageObject)
+                if let structParent {
+                    // Its Form element in the structure tree (PDF/UA).
+                    dictionary.writeName("StructParent"); dictionary.writeInteger(Int64(structParent))
+                }
 
                 // Print flag: the widget belongs to the printed output (required for PDF/A).
                 dictionary.writeName("F"); dictionary.writeInteger(4)
-                if let group {
-                    dictionary.writeName("Parent"); dictionary.writeReference(group.object)
+                if let parent = group?.object ?? band?.object {
+                    dictionary.writeName("Parent"); dictionary.writeReference(parent)
                 } else {
                     self.writeFieldEntries(dictionary, field, fontSize, onName)
                 }
@@ -141,8 +186,22 @@ final class PdfFormWriter {
         return widget
     }
 
-    /// Writes the parent fields of the radio groups; call once after the last page.
+    /// Writes the parent fields of the radio groups and of the fields of headers and footers; call once after the last page.
     func complete() {
+        for band in bandOrder {
+            let field = band.field
+            file.writeObject(band.object) { tokens in
+                tokens.writeDictionary { dictionary in
+                    self.writeFieldEntries(dictionary, field, field.fontSize?.points ?? 10, "Yes")
+                    dictionary.writeName("Kids")
+                    dictionary.writeArray { kids in
+                        for kid in band.kids { kids.writeReference(kid) }
+                    }
+                }
+            }
+        }
+        bandFields.removeAll()
+        bandOrder.removeAll()
         for name in groupOrder {
             let group = groups[name]!
             file.writeObject(group.object) { tokens in

@@ -13,6 +13,8 @@ final class PdfStructureTree {
         let page: Int
         var children: [Int] = []
         var content: (page: Int, mcid: Int)?
+        /// The annotation this element stands for (an object reference, OBJR), its page.
+        var reference: (annotation: Int, page: Int)?
 
         init(object: Int, role: String, alt: String?, parent: Int, page: Int) {
             self.object = object
@@ -30,6 +32,8 @@ final class PdfStructureTree {
     private var elementOrder: [Int] = []
     private var stack: [Element] = []
     private var parentTree: [Int: [Int]] = [:]
+    /// The parent tree entries of annotations: their /StructParent key and their element.
+    private var annotationKeys: [Int: Int] = [:]
     private var nextKey = 0
 
     init(_ file: PdfFileWriter) {
@@ -82,6 +86,35 @@ final class PdfStructureTree {
     }
 
     /// Ends the most recently started element.
+    /// Adds an element for an annotation (a form field's widget, ISO 32000-1 14.7.4.3) at the current place of the
+    /// reading order and returns its element and the /StructParent key the annotation takes; `setReference` names the
+    /// annotation once it is written, `remove` takes the element back when it is not.
+    func addAnnotation(_ role: String, _ alt: String?, _ pageObject: Int) -> (element: Int, key: Int) {
+        let parent = stack.last!
+        let element = Element(object: file.reserveObject(), role: role, alt: alt, parent: parent.object, page: pageObject)
+        elements[element.object] = element
+        elementOrder.append(element.object)
+        parent.children.append(element.object)
+        let key = nextKey
+        nextKey += 1
+        annotationKeys[key] = element.object
+        return (element.object, key)
+    }
+
+    /// Names the annotation an element of `addAnnotation` stands for.
+    func setReference(_ element: Int, _ annotation: Int, _ pageObject: Int) {
+        elements[element]?.reference = (annotation, pageObject)
+    }
+
+    /// Takes back an element of `addAnnotation` whose annotation was not written.
+    func remove(_ element: Int, _ key: Int) {
+        if let removed = elements.removeValue(forKey: element) {
+            elements[removed.parent]?.children.removeAll { $0 == element }
+            elementOrder.removeAll { $0 == element }
+        }
+        annotationKeys[key] = nil
+    }
+
     func end() {
         if stack.count > 1 { stack.removeLast() }
     }
@@ -98,10 +131,15 @@ final class PdfStructureTree {
             tokens.writeDictionary { dict in
                 dict.writeName("Nums")
                 dict.writeArray { nums in
-                    for (key, list) in self.parentTree.sorted(by: { $0.key < $1.key }) {
+                    // The keys in ascending order (a number tree): pages map to arrays, annotations to their element.
+                    for key in (Array(self.parentTree.keys) + Array(self.annotationKeys.keys)).sorted() {
                         nums.writeInteger(Int64(key))
+                        if let annotation = self.annotationKeys[key] {
+                            nums.writeReference(annotation)
+                            continue
+                        }
                         nums.writeArray { entry in
-                            for element in list { entry.writeReference(element) }
+                            for element in self.parentTree[key] ?? [] { entry.writeReference(element) }
                         }
                     }
                 }
@@ -131,11 +169,27 @@ final class PdfStructureTree {
                 dict.writeName("Alt"); dict.writeLiteralString(alt)
             }
             dict.writeName("K")
-            if let content = element.content {
+            if let reference = element.reference {
                 dict.writeDictionary { k in
+                    k.writeName("Type"); k.writeName("OBJR")
+                    k.writeName("Obj"); k.writeReference(reference.annotation)
+                    k.writeName("Pg"); k.writeReference(reference.page)
+                }
+            } else if let content = element.content {
+                let marked: (PdfTokenWriter) -> Void = { k in
                     k.writeName("Type"); k.writeName("MCR")
                     k.writeName("Pg"); k.writeReference(content.page)
                     k.writeName("MCID"); k.writeInteger(Int64(content.mcid))
+                }
+                if element.children.isEmpty {
+                    dict.writeDictionary(marked)
+                } else {
+                    // Content and elements in it (a form field in a table cell or text box): both are kids, or the
+                    // elements would be unreachable from the tree.
+                    dict.writeArray { kids in
+                        kids.writeDictionary(marked)
+                        for child in element.children { kids.writeReference(child) }
+                    }
                 }
             } else {
                 dict.writeArray { kids in

@@ -87,23 +87,29 @@ final class PdfTrueTypeFontManager {
         if let pendingLayoutError { throw pendingLayoutError }
 
         for embedded in order {
-            let font = embedded.font
-            let subset = embedded.face.allowsSubsetting
-                ? TrueTypeSubsetter.trySubset(font, embedded.glyphs)
-                : nil
-
-            // ISO 32000-1, 9.6.4: the name of a subset starts with a six-letter tag.
-            let name = subset == nil
-                ? font.postScriptName
-                : Self.subsetTag(embedded.glyphs) + "+" + font.postScriptName
-            try writeFontFile(embedded.fontFileObject, subset ?? embedded.face.rawData)
-            writeDescriptor(embedded.descriptorObject, font, name, embedded.fontFileObject)
-            writeCidFont(
-                embedded.cidFontObject, font, name, embedded.descriptorObject,
-                subset == nil ? nil : embedded.glyphs)
-            writeToUnicode(embedded.toUnicodeObject, Self.toUnicodeMappings(embedded))
-            writeType0(embedded.type0Object, name, embedded.cidFontObject, embedded.toUnicodeObject)
+            try Self.write(file, embedded)
         }
+    }
+
+    /// Writes the objects of one embedded font (its numbers reserved before) to a new file or to an incremental update
+    /// (ADR-0052, values of filled form fields): reduced to the drawn glyphs where the license allows it.
+    static func write(_ file: PdfObjectSink, _ embedded: PdfEmbeddedFont) throws {
+        let font = embedded.font
+        let subset = embedded.face.allowsSubsetting
+            ? TrueTypeSubsetter.trySubset(font, embedded.glyphs)
+            : nil
+
+        // ISO 32000-1, 9.6.4: the name of a subset starts with a six-letter tag.
+        let name = subset == nil
+            ? font.postScriptName
+            : subsetTag(embedded.glyphs) + "+" + font.postScriptName
+        try writeFontFile(file, embedded.fontFileObject, subset ?? embedded.face.rawData)
+        writeDescriptor(file, embedded.descriptorObject, font, name, embedded.fontFileObject)
+        writeCidFont(
+            file, embedded.cidFontObject, font, name, embedded.descriptorObject,
+            subset == nil ? nil : embedded.glyphs)
+        writeToUnicode(file, embedded.toUnicodeObject, toUnicodeMappings(embedded))
+        writeType0(file, embedded.type0Object, name, embedded.cidFontObject, embedded.toUnicodeObject)
     }
 
     /// The recorded glyph texts; glyphs without a recorded text use the font's cmap.
@@ -140,14 +146,14 @@ final class PdfTrueTypeFontManager {
         return result
     }
 
-    private func writeFontFile(_ objectNumber: Int, _ fontData: [UInt8]) throws {
+    private static func writeFontFile(_ file: PdfObjectSink, _ objectNumber: Int, _ fontData: [UInt8]) throws {
         let compressed = try PdfStreamCompressor.compress(fontData)
         file.writeStreamObject(
             objectNumber, compressed, "/Filter /FlateDecode /Length1 \(fontData.count)")
     }
 
-    private func writeDescriptor(
-        _ objectNumber: Int, _ font: TrueTypeFont, _ name: String, _ fontFileObject: Int
+    private static func writeDescriptor(
+        _ file: PdfObjectSink, _ objectNumber: Int, _ font: TrueTypeFont, _ name: String, _ fontFileObject: Int
     ) {
         let scale = 1000.0 / Double(font.unitsPerEm)
 
@@ -173,8 +179,8 @@ final class PdfTrueTypeFontManager {
         }
     }
 
-    private func writeCidFont(
-        _ objectNumber: Int, _ font: TrueTypeFont, _ name: String, _ descriptorObject: Int,
+    private static func writeCidFont(
+        _ file: PdfObjectSink, _ objectNumber: Int, _ font: TrueTypeFont, _ name: String, _ descriptorObject: Int,
         _ usedGlyphs: Set<UInt16>?
     ) {
         file.writeObject(objectNumber) { tokens in
@@ -195,14 +201,14 @@ final class PdfTrueTypeFontManager {
         }
     }
 
-    private func writeToUnicode(
-        _ objectNumber: Int, _ mappings: [(glyphId: UInt16, text: String)]
+    private static func writeToUnicode(
+        _ file: PdfObjectSink, _ objectNumber: Int, _ mappings: [(glyphId: UInt16, text: String)]
     ) {
-        file.writeStreamObject(objectNumber, PdfToUnicodeCmap.build(mappings))
+        file.writeStreamObject(objectNumber, PdfToUnicodeCmap.build(mappings), nil)
     }
 
-    private func writeType0(
-        _ objectNumber: Int, _ name: String, _ cidFontObject: Int, _ toUnicodeObject: Int
+    private static func writeType0(
+        _ file: PdfObjectSink, _ objectNumber: Int, _ name: String, _ cidFontObject: Int, _ toUnicodeObject: Int
     ) {
         file.writeObject(objectNumber) { tokens in
             tokens.writeDictionary { type0 in

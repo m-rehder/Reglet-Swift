@@ -3,8 +3,10 @@ import RegletCore
 
 /// Appends a revision to an existing PDF (ISO 32000-1, 7.5.6): new and replaced objects, a
 /// cross-reference section that lists only them, and a trailer with `/Prev`. The bytes of the earlier
-/// revisions stay untouched, so a signature over them keeps its value. Encrypted files are refused.
-final class PdfIncrementalUpdate {
+/// revisions stay untouched, so a signature over them keeps its value. In an encrypted file the appended strings and
+/// streams are encrypted with its key and method (ADR-0052).
+final class PdfIncrementalUpdate: PdfObjectSink {
+    private let encryptor: PdfDecryptor?
     private let file: PdfFile
     private let existing: [UInt8]
     private var objects: [(number: Int, body: [UInt8])] = []
@@ -16,11 +18,8 @@ final class PdfIncrementalUpdate {
         guard case .reference? = file.trailer["Root"] else {
             throw RegletError.validation("PDF catalog is missing.")
         }
-        guard !file.isEncrypted else {
-            throw RegletError.validation(
-                "An incremental update of an encrypted PDF is not supported; the appended objects would not be encrypted.")
-        }
         self.file = file
+        encryptor = file.isEncrypted ? try file.encryptor() : nil
         self.existing = existing
         if case let .integer(size)? = file.trailer["Size"] { next = Int(size) } else { next = 1 }
         previousOffset = try Self.findStartXref(existing)
@@ -35,19 +34,32 @@ final class PdfIncrementalUpdate {
     func writeObject(_ number: Int, _ body: (PdfTokenWriter) -> Void) {
         let tokens = PdfTokenWriter()
         tokens.writeRaw("\(number) 0 obj\n")
+        tokens.security = encryptor
+        tokens.objectNumber = number
+        tokens.suppressEncryption = encryptor == nil
         body(tokens)
+        tokens.suppressEncryption = true
         tokens.writeRaw("\nendobj\n")
         objects.append((number, tokens.bytes))
     }
 
     /// An object whose body is already serialised.
-    func writeRawObject(_ number: Int, _ body: [UInt8]) {
+    func writeRawObject(_ number: Int, _ body: [UInt8]) throws {
+        if encryptor != nil {
+            throw RegletError.validation("A prepared object cannot be appended to an encrypted PDF; its strings would not be encrypted.")
+        }
         objects.append((number, Array("\(number) 0 obj\n".utf8) + body + Array("\nendobj\n".utf8)))
     }
 
-    func writeStreamObject(_ number: Int, _ data: [UInt8]) {
-        objects.append((number, Array("\(number) 0 obj\n<< /Length \(data.count) >>\nstream\n".utf8)
+    func writeStreamObject(_ number: Int, _ plain: [UInt8], extraDictionary: String? = nil) {
+        let data = encryptor?.encryptStream(plain, objectNumber: number) ?? plain
+        let extra = extraDictionary.map { " " + $0 } ?? ""
+        objects.append((number, Array("\(number) 0 obj\n<< /Length \(data.count)\(extra) >>\nstream\n".utf8)
                             + data + Array("\nendstream\nendobj\n".utf8)))
+    }
+
+    func writeStreamObject(_ objectNumber: Int, _ data: [UInt8], _ extraDictionary: String?) {
+        writeStreamObject(objectNumber, data, extraDictionary: extraDictionary)
     }
 
     /// The offset an object had in the result of `complete()`.
@@ -80,6 +92,7 @@ final class PdfIncrementalUpdate {
             writer.writeName("Size"); writer.writeInteger(Int64(max(next, (sorted.keys.max() ?? 0) + 1)))
             writer.writeName("Root"); PdfValueWriter.write(writer, file.trailer["Root"]!)
             if let info = file.trailer["Info"] { writer.writeName("Info"); PdfValueWriter.write(writer, info) }
+            if let encrypt = file.trailer["Encrypt"] { writer.writeName("Encrypt"); PdfValueWriter.write(writer, encrypt) }
             if let id = file.trailer["ID"] { writer.writeName("ID"); PdfValueWriter.write(writer, id) }
             writer.writeName("Prev"); writer.writeInteger(Int64(previousOffset))
         }

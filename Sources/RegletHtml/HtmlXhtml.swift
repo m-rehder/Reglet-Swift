@@ -10,12 +10,20 @@ extension HtmlDocumentReader {
     public static func toXhtml(_ html: String) throws -> String {
         try HtmlXhtml.write(html)
     }
+
+    /// Writes HTML bytes as XHTML (see `toXhtml(_:)` for a string), read in their character set as the reader reads
+    /// them: a byte order mark, else the `charset` of a meta tag (Windows-1252, ISO-8859-1, UTF-16), else UTF-8. The
+    /// XHTML is text, so its meta tags name UTF-8, the encoding it is saved in.
+    public static func toXhtml(_ html: [UInt8]) throws -> String {
+        try HtmlXhtml.write(HtmlEncoding.decode(html) { _ in }, utf8: true)
+    }
 }
 
 /// Writes the tree of the tolerant parser in XML syntax (ADR-0050).
 enum HtmlXhtml {
-    static func write(_ html: String) throws -> String {
+    static func write(_ html: String, utf8: Bool = false) throws -> String {
         let root = try HtmlParser.parse(html)
+        if utf8 { markUtf8(root) }
         var output = "<!DOCTYPE html>\n"
         // XML has one root: what stands beside the html element (text after </html>, a fragment) goes into the body, as
         // a browser puts it there.
@@ -30,6 +38,21 @@ enum HtmlXhtml {
         for child in stray { target.append(child) }
         write(document, &output, raw: false)
         return output
+    }
+
+    /// The meta tags name UTF-8 (`charset`, or the `charset` in a content type), as the text is saved.
+    private static func markUtf8(_ root: HtmlNode) {
+        var stack = [root]
+        while let node = stack.popLast() {
+            stack.append(contentsOf: node.children)
+            guard node.name == "meta" else { continue }
+            if node.attribute("charset") != nil { node.attributes["charset"] = "utf-8" }
+            if let content = node.attribute("content"), content.range(of: "charset", options: .caseInsensitive) != nil,
+               let regex = try? NSRegularExpression(pattern: "charset\\s*=\\s*[^;\\s\"']+", options: .caseInsensitive) {
+                node.attributes["content"] = regex.stringByReplacingMatches(
+                    in: content, range: NSRange(content.startIndex..., in: content), withTemplate: "charset=utf-8")
+            }
+        }
     }
 
     // Recursion is bounded by the parser's depth limit (256).

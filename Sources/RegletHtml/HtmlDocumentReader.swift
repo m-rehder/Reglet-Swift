@@ -322,7 +322,12 @@ final class HtmlConverter {
                 continue
             }
             if Self.formControls.contains(name) {
-                warn("HTML: form controls are not mapped when reading.")
+                // A field is a block (ADR-0051): the paragraph so far ends before it, as DOCX and ODT place a field.
+                if let field = try readField(child, format) {
+                    try flush(builder, &output)
+                    try count()
+                    output.append(field)
+                }
                 continue
             }
             if name == "br" {
@@ -483,6 +488,89 @@ final class HtmlConverter {
         output.append(try PositionedArea(width: Length(points: width), height: Length(points: height), items: items))
     }
 
+    private var fields = 0
+
+    private static func resized(_ field: FormField, _ width: Length, _ height: Length) throws -> FormField {
+        try FormField(field.kind, name: field.name, width: width, height: height, options: field.options, value: field.value,
+            isChecked: field.isChecked, exportValue: field.exportValue, multiline: field.multiline, maxLength: field.maxLength,
+            readOnly: field.readOnly, required: field.required, fontSize: field.fontSize, toolTip: field.toolTip)
+    }
+
+    /// A form control as a form field (ADR-0051): `input` of type text (and the other text types), checkbox or radio,
+    /// `select` and `textarea`; the name from `name` (else `id`, else a number), the value, the checked state, the
+    /// options, `maxlength`, `readonly` (or `disabled`), `required`, `title` as tool tip, and the size from the CSS
+    /// `width` and `height`. Buttons, hidden and file inputs are reported and left out.
+    private func readField(_ element: HtmlNode, _ parent: HtmlFormat) throws -> FormField? {
+        let name = element.name!
+        let type = name == "input" ? HtmlStyles.trim(element.attribute("type") ?? "text").lowercased() : name
+        let kind: FormFieldKind
+        switch type {
+        case "text", "email", "tel", "url", "number", "date", "search", "password", "textarea": kind = .text
+        case "checkbox": kind = .checkBox
+        case "radio": kind = .radioButton
+        case "select": kind = .dropDown
+        default:
+            warn("HTML: a <\(name)\(name == "input" ? " type=\"\(type)\"" : "")> is not a form field Reglet writes; it is left out.")
+            return nil
+        }
+
+        // A field name has no period (it separates the levels of a PDF field name); empty names get a number.
+        var fieldName = HtmlStyles.trim(element.attribute("name") ?? element.attribute("id") ?? "").replacingOccurrences(of: ".", with: "_")
+        if fieldName.isEmpty {
+            fields += 1
+            fieldName = "Field\(fields)"
+        }
+
+        let style = HtmlStyles.declarations(element.attribute("style"))
+        let format = HtmlStyles.apply(parent, element, Self.baseSize) // the control's own font size
+        let size = format.size ?? Self.baseSize
+        func length(_ property: String) throws -> Length? {
+            guard let raw = style[property], !HtmlStyles.trim(raw).hasSuffix("%"), let points = HtmlStyles.parseLength(raw, size), points > 1, points < 5000 else { return nil }
+            return try Length(points: points)
+        }
+        let entries = element.children.flatMap { $0.name == "optgroup" ? $0.children : [$0] }.filter { $0.name == "option" }
+        let options = kind == .dropDown ? entries.map { HtmlStyles.trim(Self.collapse($0.textContent())) }.filter { !$0.isEmpty } : nil
+        if let options, options.isEmpty {
+            warn("HTML: a <select> without options is left out.")
+            return nil
+        }
+        var value: String?
+        switch kind {
+        case .text:
+            if name == "textarea" {
+                // A text area drops one line break right after its start tag, as HTML does.
+                let text = element.textContent()
+                // "\r\n" is one Character in Swift, so dropping the first drops the whole break.
+                value = text.hasPrefix("\r\n") || text.hasPrefix("\n") ? String(text.dropFirst()) : text
+            } else {
+                value = element.attribute("value")
+            }
+        case .dropDown:
+            value = entries.filter { $0.attribute("selected") != nil }.map { HtmlStyles.trim(Self.collapse($0.textContent())) }.first { !$0.isEmpty }
+        default:
+            value = nil
+        }
+        let maxLength = HtmlStyles.parseDigits(element.attribute("maxlength")).flatMap { $0 > 0 && kind == .text ? $0 : nil }
+        do {
+            let field = try FormField(
+                kind, name: fieldName, width: try length("width"), height: try length("height"), options: options, value: value,
+                isChecked: element.attribute("checked") != nil,
+                exportValue: kind == .radioButton ? element.attribute("value") ?? "on" : nil,
+                multiline: name == "textarea", maxLength: maxLength,
+                readOnly: element.attribute("readonly") != nil || element.attribute("disabled") != nil,
+                required: element.attribute("required") != nil,
+                fontSize: try format.size.map { try Length(points: $0) },
+                toolTip: element.attribute("title").flatMap { $0.isEmpty ? nil : $0 })
+            if type == "password" || type == "date" || type == "number" {
+                warn("HTML: an <input type=\"\(type)\"> is read as a plain text field.")
+            }
+            return field
+        } catch let error as RegletError {
+            warn("HTML: the form field \"\(fieldName)\" is left out: \(error.description)")
+            return nil
+        }
+    }
+
     private func item(_ child: HtmlNode, _ format: HtmlFormat, _ listDepth: Int, _ areaHeight: Double) throws -> DrawingShape? {
         let style = HtmlStyles.declarations(child.attribute("style"))
         func size(_ name: String) -> Double? { HtmlStyles.parseLength(style[name], Self.baseSize).map { max(0, $0) } }
@@ -494,9 +582,13 @@ final class HtmlConverter {
         let fill = HtmlStyles.parseColor(style["background-color"] ?? style["background"])
         var blocks: [Block] = []
         try container(child, HtmlStyles.apply(format, child, Self.baseSize), HtmlStyles.paragraph(of: child, nil), &blocks, listDepth)
-        if blocks.contains(where: { !($0 is Paragraph || $0 is Heading) }) {
-            warn("HTML: a positioned box holds paragraphs and headings only; lists, tables and images in it are not read.")
-            blocks.removeAll { !($0 is Paragraph || $0 is Heading) }
+        if blocks.contains(where: { !($0 is Paragraph || $0 is Heading || $0 is FormField) }) {
+            warn("HTML: a positioned box holds paragraphs, headings and form fields only; lists, tables and images in it are not read.")
+            blocks.removeAll { !($0 is Paragraph || $0 is Heading || $0 is FormField) }
+        }
+        // A box that holds only a field is the field's frame (ADR-0051): the field takes the box's size.
+        if blocks.count == 1, let only = blocks[0] as? FormField, width > 1, height > 1 {
+            blocks[0] = try Self.resized(only, Length(points: width), Length(points: height))
         }
 
         let kind: ShapeKind = !blocks.isEmpty ? .textBox : width == 0 || height == 0 ? .line : .rectangle

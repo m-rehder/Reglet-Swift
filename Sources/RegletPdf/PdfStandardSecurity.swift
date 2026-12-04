@@ -7,7 +7,16 @@ import RegletCrypto
 /// file key, the `/U`/`/UE` and `/O`/`/OE` entries from the hardened SHA-2 hash
 /// (Algorithm 2.B) and the encrypted `/Perms`. The older revisions (RC4, AES-128
 /// with the MD5-based key of Algorithm 2) are only derived for reading.
-final class PdfStandardSecurity {
+/// Encrypts the strings and streams of objects as they are written: of a new file (`PdfStandardSecurity`) or of an
+/// incremental update of an encrypted file with its own key and method (`PdfDecryptor`).
+protocol PdfEncryptor: AnyObject {
+    /// Encrypts a string of the object.
+    func encrypt(_ data: [UInt8], objectNumber: Int) -> [UInt8]
+    /// Encrypts the data of a stream object.
+    func encryptStream(_ data: [UInt8], objectNumber: Int) -> [UInt8]
+}
+
+final class PdfStandardSecurity: PdfEncryptor {
     /// The 32-byte padding string of ISO 32000-1, Algorithm 2, step (a).
     static let padding: [UInt8] = [
         0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
@@ -128,6 +137,9 @@ final class PdfStandardSecurity {
     static func aes256EncryptNoPad(_ key: [UInt8], _ data: [UInt8]) throws -> [UInt8] {
         try AES.encryptCBC(key: key, iv: [UInt8](repeating: 0, count: 16), plaintext: data, padding: .none)
     }
+
+    /// Encrypts a stream (as a string: AESV3 has one method for both).
+    func encryptStream(_ data: [UInt8], objectNumber: Int) -> [UInt8] { encrypt(data, objectNumber: objectNumber) }
 
     /// Encrypts a string or stream: AES-256-CBC with the file key and a random IV (AESV3).
     func encrypt(_ data: [UInt8], objectNumber: Int) -> [UInt8] {
@@ -296,17 +308,23 @@ final class PdfStandardSecurity {
 /// security handler with RC4 (R2/R3), AES-128-CBC (R4/`AESV2`) and AES-256-CBC
 /// (V5/R5/R6/`AESV3`) so that files written by `PdfStandardSecurity` and by other
 /// producers can be read.
-final class PdfDecryptor {
+final class PdfDecryptor: PdfEncryptor {
     private let key: [UInt8]
     private let aes: Bool
     private let aes256: Bool
     private let encryptMetadata: Bool
+    /// Whether the file was opened with the owner password, which grants every right.
+    let owner: Bool
+    /// The permission bits of `/P` (ISO 32000-1, table 22); all set when the file names none.
+    let permissions: Int32
 
-    private init(key: [UInt8], aes: Bool, aes256: Bool, encryptMetadata: Bool) {
+    private init(key: [UInt8], aes: Bool, aes256: Bool, encryptMetadata: Bool, owner: Bool = false, permissions: Int32 = -1) {
         self.key = key
         self.aes = aes
         self.aes256 = aes256
         self.encryptMetadata = encryptMetadata
+        self.owner = owner
+        self.permissions = permissions
     }
 
     /// Derives the file key and verifies the password (user first, then owner).
@@ -352,7 +370,7 @@ final class PdfDecryptor {
         let userKey = PdfStandardSecurity.computeEncryptionKey(
             PdfStandardSecurity.padPassword(password), owner, permissions, id, revision, keyLength, encryptMetadata)
         if verify(userKey, user, id, revision) {
-            return PdfDecryptor(key: userKey, aes: aes, aes256: false, encryptMetadata: encryptMetadata)
+            return PdfDecryptor(key: userKey, aes: aes, aes256: false, encryptMetadata: encryptMetadata, permissions: permissions)
         }
 
         let recovered = PdfStandardSecurity.recoverUserPassword(
@@ -360,7 +378,7 @@ final class PdfDecryptor {
         let ownerKey = PdfStandardSecurity.computeEncryptionKey(
             recovered, owner, permissions, id, revision, keyLength, encryptMetadata)
         if verify(ownerKey, user, id, revision) {
-            return PdfDecryptor(key: ownerKey, aes: aes, aes256: false, encryptMetadata: encryptMetadata)
+            return PdfDecryptor(key: ownerKey, aes: aes, aes256: false, encryptMetadata: encryptMetadata, owner: true, permissions: permissions)
         }
 
         throw RegletError.validation(
@@ -376,6 +394,21 @@ final class PdfDecryptor {
         let objectKey = PdfStandardSecurity.computeObjectKey(key, objectNumber, generation, aes)
         return aes ? try Self.aesCbcDecrypt(objectKey, data) : PdfStandardSecurity.rc4(objectKey, data)
     }
+
+    /// Encrypts a string of a new revision with the file's method (ADR-0052: an incremental update of an encrypted
+    /// form): AES with a random IV (AES-256 with the file key, AES-128 with the object key), else RC4 with the object key.
+    func encrypt(_ data: [UInt8], objectNumber: Int) -> [UInt8] {
+        if !aes && !aes256 {
+            return PdfStandardSecurity.rc4(PdfStandardSecurity.computeObjectKey(key, objectNumber, 0, false), data)
+        }
+        let iv = SecureRandom.bytes(16)
+        let cipherKey = aes256 ? key : PdfStandardSecurity.computeObjectKey(key, objectNumber, 0, true)
+        // A 16- or 32-byte key with PKCS#7 padding cannot fail (as in `PdfStandardSecurity.encrypt`).
+        return iv + (try! AES.encryptCBC(key: cipherKey, iv: iv, plaintext: data, padding: .pkcs7))
+    }
+
+    /// Encrypts the data of a stream of a new revision (this reader uses one method for strings and streams).
+    func encryptStream(_ data: [UInt8], objectNumber: Int) -> [UInt8] { encrypt(data, objectNumber: objectNumber) }
 
     /// Whether a stream of the given dictionary is encrypted (metadata may be exempt).
     func decryptsStream(_ dictionary: PdfDictionary) -> Bool {
@@ -404,6 +437,7 @@ final class PdfDecryptor {
             return nil
         } == false)
         let passwordBytes = PdfStandardSecurity.passwordBytes(password)
+        let permissions = Int32(truncatingIfNeeded: integer(encrypt["P"]) ?? -1)
 
         // User password: validate against /U[0..32], recover the file key from /UE.
         let userValidationSalt = Array(user[32..<40])
@@ -411,7 +445,7 @@ final class PdfDecryptor {
             let intermediate = hashV5(passwordBytes, Array(user[40..<48]), [], revision)
             return PdfDecryptor(
                 key: try aes256DecryptNoPad(intermediate, userEncrypted),
-                aes: false, aes256: true, encryptMetadata: encryptMetadata)
+                aes: false, aes256: true, encryptMetadata: encryptMetadata, permissions: permissions)
         }
 
         // Owner password: the hash input additionally binds the first 48 bytes of /U.
@@ -420,7 +454,7 @@ final class PdfDecryptor {
             let intermediate = hashV5(passwordBytes, Array(owner[40..<48]), userVector, revision)
             return PdfDecryptor(
                 key: try aes256DecryptNoPad(intermediate, ownerEncrypted),
-                aes: false, aes256: true, encryptMetadata: encryptMetadata)
+                aes: false, aes256: true, encryptMetadata: encryptMetadata, owner: true, permissions: permissions)
         }
 
         throw RegletError.validation(

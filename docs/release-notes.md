@@ -1,5 +1,55 @@
 # Release notes
 
+## 1.13.0
+
+The Swift port follows Reglet 1.13.0 (.NET).
+
+### Fill existing PDF forms
+
+Reglet now reads, fills and flattens PDF forms it did not write: tax forms, applications, LibreOffice or Acrobat
+forms (ADR-0052).
+
+```swift
+import RegletPdf
+
+let source = try [UInt8](Data(contentsOf: URL(fileURLWithPath: "application.pdf")))
+for field in try PdfForm.read(source).fields { print("\(field.name) (\(field.kind)) = \(field.value ?? "")") }
+
+var filled: [UInt8] = []
+try PdfForm.fill(source, to: &filled, values: ["Name": "Ada Lovelace", "Country": "UK", "Agree": "true"])
+try Data(filled).write(to: URL(fileURLWithPath: "filled.pdf"))
+```
+
+- **Read:** every field with its full name, kind, value, options, flags and page.
+- **Fill:** text, check boxes, radio buttons, drop-downs and list boxes (several entries too), comb fields. Reglet
+  draws the appearances itself, so every viewer shows the values. The result is an incremental update: the original
+  bytes stay, and so does a signature over them.
+- **Flatten:** draws the fields into the pages and removes them, all or by name. Signature fields stay.
+- **Any script:** values Helvetica cannot show (Greek, Cyrillic, Chinese, Arabic…) are drawn in an embedded font
+  subset of `PdfFormFillOptions.fonts`.
+- **Encrypted forms:** opened with `PdfFormFillOptions.password` (RC4, AES-128, AES-256); the update uses the form's
+  own key, and the form's permissions hold.
+- **Reported, not guessed:** XFA forms, JavaScript calculations, unknown field names and values that are no option.
+
+### Form fields in HTML
+
+- HTML form controls are form fields (ADR-0051): `input` (text, check box, radio), `select` and `textarea` are read
+  as `FormField` and written back, with name, value, options, limits, tool tip and size.
+- A text box may hold form fields; a box of a positioned area that holds only a field places the PDF field exactly
+  there.
+
+### Form fields in PDF and ODT
+
+- PDF/UA: form fields are tagged (a `Form` element in the reading order), also in table cells, text boxes, headers
+  and footers.
+- A field in a header or footer is one field with a widget on every page, instead of a duplicate name from page 2 on.
+- ODT: multi-line text fields carry the property LibreOffice needs to show and export them on several lines.
+
+### HTML
+
+- `HtmlDocumentReader.toXhtml(_:)` takes bytes too: read in the character set their meta tag names (Windows-1252,
+  ISO-8859-1, UTF-16), written as XHTML in UTF-8.
+
 ## 1.12.1
 
 The Swift port follows Reglet 1.12.1 (.NET).

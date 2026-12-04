@@ -61,7 +61,7 @@ public struct ShapePathStep: Sendable {
 }
 
 /// A vector shape or a text box (ADR-0022), inline or anchored like an `ImageBlock`. In version 1
-/// the fill is a solid color, a text box holds paragraphs and headings only.
+/// the fill is a solid color, a text box holds paragraphs, headings and form fields.
 public final class DrawingShape: Block {
     public let kind: ShapeKind
     /// The width of the bounding box.
@@ -131,8 +131,9 @@ public final class DrawingShape: Block {
         if (path != nil) != (kind == .freeform) {
             throw RegletError.invalidArgument("Only a freeform has a path, and a freeform needs it.")
         }
-        if let content, content.contains(where: { !($0 is Paragraph || $0 is Heading) }) {
-            throw RegletError.invalidArgument("A text box holds paragraphs and headings only.")
+        // A form field in a text box places it in a positioned area (ADR-0051).
+        if let content, content.contains(where: { !($0 is Paragraph || $0 is Heading || $0 is FormField) }) {
+            throw RegletError.invalidArgument("A text box holds paragraphs, headings and form fields only.")
         }
         if let path {
             let finite = path.allSatisfy {

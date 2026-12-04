@@ -864,6 +864,13 @@ enum OdtContentWriter {
             writer.element("svg", "desc", OdtNamespaces.svg, cleaned)
         }
         for placed in OdtDiagrams.shapes(diagram) {
+            // A box that holds only a field is the control itself (ADR-0051): LibreOffice drops a control inside a text
+            // box of a group, but takes a draw:control as a member of the group.
+            if placed.shape.kind == .textBox, let content = placed.shape.content, content.count == 1, let field = content[0] as? FormField,
+               let id = state.forms[ObjectIdentifier(field)] {
+                OdtForms.writeGroupMember(writer, id, x: placed.x, y: placed.y, width: placed.shape.width, height: placed.shape.height)
+                continue
+            }
             try writeShapeElement(writer, placed.shape, textStyles, paragraphStyles, images, xmlBehavior, state, placed, figure: diagram.isFigure)
         }
         writer.endElement()

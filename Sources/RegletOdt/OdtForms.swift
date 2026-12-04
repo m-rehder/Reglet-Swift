@@ -88,6 +88,15 @@ enum OdtForms {
         case .text:
             if let max = field.maxLength { writer.attribute("form", "max-length", form, String(max)) }
             if field.multiline {
+                // LibreOffice reads form:textarea as a single-line field unless the control says MultiLine, and then
+                // exports it to PDF without the multi-line flag (checked 2026-12-03).
+                writer.startElement("form", "properties", form)
+                writer.startElement("form", "property", form)
+                writer.attribute("form", "property-name", form, "MultiLine")
+                writer.attribute("office", "value-type", OdtNamespaces.office, "boolean")
+                writer.attribute("office", "boolean-value", OdtNamespaces.office, "true")
+                writer.endElement()
+                writer.endElement()
                 for line in try clean(field.value ?? "").components(separatedBy: "\n") {
                     writer.element("text", "p", text, line.hasSuffix("\r") ? String(line.dropLast()) : line)
                 }
@@ -127,6 +136,17 @@ enum OdtForms {
         writer.endElement()
     }
 
+    /// A control as a member of a group (a positioned area, ADR-0051), placed by its offset in the group.
+    static func writeGroupMember(_ writer: XmlWriter, _ id: String, x: Length, y: Length, width: Length, height: Length) {
+        writer.startElement("draw", "control", draw)
+        writer.attribute("svg", "width", svg, OdtFormat.centimeters(width))
+        writer.attribute("svg", "height", svg, OdtFormat.centimeters(height))
+        writer.attribute("svg", "x", svg, OdtFormat.centimeters(x))
+        writer.attribute("svg", "y", svg, OdtFormat.centimeters(y))
+        writer.attribute("draw", "control", draw, id)
+        writer.endElement()
+    }
+
     /// The controls of `office:forms` by their id (`form:id` or `xml:id`).
     static func readControls(_ content: XmlElement) -> [String: XmlElement] {
         var controls: [String: XmlElement] = [:]
@@ -161,8 +181,10 @@ enum OdtForms {
                 let value = control.attribute(form, "current-value") ?? control.attribute(form, "value")
                 return try FormField(
                     .text, name: name, width: width, height: height, value: (value ?? "").isEmpty ? nil : value,
-                    // LibreOffice saves a multi-line text as form:text with line breaks in the value.
-                    multiline: value?.contains("\n") == true, maxLength: maxLength, readOnly: readOnly, toolTip: toolTip)
+                    // LibreOffice saves a multi-line text as form:text with the MultiLine property (or line breaks in the value).
+                    multiline: value?.contains("\n") == true || control.elements(form, "properties").flatMap { $0.elements(form, "property") }
+                        .contains { $0.attribute(form, "property-name") == "MultiLine" && $0.attribute(OdtNamespaces.office, "boolean-value") == "true" },
+                    maxLength: maxLength, readOnly: readOnly, toolTip: toolTip)
             case "textarea":
                 let value = control.elements(text, "p").map(\.allText).joined(separator: "\n")
                 return try FormField(

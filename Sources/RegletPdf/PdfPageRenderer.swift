@@ -32,7 +32,7 @@ final class PdfPageRenderer {
     var writeAnnotationAppearances = false
     /// Writes the form fields (ADR-0024); nil in a renderer that only measures.
     var forms: PdfFormWriter?
-    private var widgets: [(field: FormField, x: Double, y: Double, width: Double, height: Double)] = []
+    private var widgets: [(field: FormField, x: Double, y: Double, width: Double, height: Double, tag: (element: Int, key: Int)?, inBand: Bool)] = []
 
     private var section: Section!
     private var header: HeaderFooter?
@@ -775,7 +775,12 @@ final class PdfPageRenderer {
     /// Places the widget of a form field (ADR-0024) on the current page; the frame's bottom left
     /// corner is at x/y. Nothing happens while the layout is only measured.
     func addFormWidget(_ field: FormField, _ x: Double, _ y: Double, _ width: Double, _ height: Double) {
-        if !suppressAnnotations { widgets.append((field, x, y, width, height)) }
+        // PDF/UA: a Form element in the reading order where the field stands, its widget referenced once written.
+        // A field of a header or footer is tagged too (PDF/UA wants every visible annotation in the tree), where the page's
+        // reading order stands when the band is drawn.
+        if !suppressAnnotations {
+            widgets.append((field, x, y, width, height, structure.addAnnotation("Form", field.toolTip ?? field.name, pageObject), inBand))
+        }
     }
 
     /// Places the sticky note of a comment in the right margin of the current page, level with its anchor (top is
@@ -1054,8 +1059,12 @@ final class PdfPageRenderer {
 
         // ADR-0024: the widgets of the form fields of this page.
         for widget in widgets {
-            if let formWidget = try forms?.writeWidget(widget.field, widget.x, widget.y, widget.width, widget.height, pageObject) {
+            if let formWidget = try forms?.writeWidget(
+                widget.field, widget.x, widget.y, widget.width, widget.height, pageObject, structParent: widget.tag?.key, inBand: widget.inBand) {
                 annotationObjects.append(formWidget)
+                if let tag = widget.tag { structure.setReference(tag.element, formWidget, pageObject) }
+            } else if let tag = widget.tag {
+                structure.remove(tag.element, tag.key)
             }
         }
         widgets.removeAll()

@@ -249,6 +249,72 @@ final class HtmlChecks: XCTestCase {
         XCTAssertEqual((tables[2] as? TableBlock)?.widthPercent, 50)
     }
 
+    func testReadsAndWritesFormFields() throws {
+        // ADR-0051: form controls are form fields; a field in a paragraph ends it, as DOCX and ODT place a field.
+        let result = try read("""
+            <p>Name: <input name="name" value="Ada" maxlength="20" required title="Your name" style="width:60mm;font-size:9pt"> rest</p>
+            <p><input type="checkbox" name="news" checked> <input type="radio" name="size" value="s"><input type="radio" name="size" value="l" checked></p>
+            <select name="country"><option>DE</option><optgroup label="x"><option selected>CH</option></optgroup></select>
+            <textarea name="note" readonly>Line 1
+            Line 2</textarea>
+            <table><tr><td>City</td><td><input name="a.b"></td></tr></table>
+            <input type="submit" value="Send"><select name="empty"></select><input>
+            """)
+        let b = blocks(result)
+        XCTAssertEqual(text(try XCTUnwrap(b[0] as? Paragraph)).trimmingCharacters(in: .whitespaces), "Name:")
+        XCTAssertEqual(text(try XCTUnwrap(b[2] as? Paragraph)).trimmingCharacters(in: .whitespaces), "rest")
+        let name = try XCTUnwrap(b[1] as? FormField)
+        XCTAssertEqual(name.kind, .text)
+        XCTAssertEqual(name.value, "Ada")
+        XCTAssertEqual(name.maxLength, 20)
+        XCTAssertTrue(name.required)
+        XCTAssertEqual(name.toolTip, "Your name")
+        XCTAssertEqual(name.width.points, 60 * 72 / 25.4, accuracy: 0.01)
+        XCTAssertEqual(name.fontSize?.points, 9)
+        let fields = b.compactMap { $0 as? FormField }
+        XCTAssertTrue(fields.first { $0.name == "news" }?.isChecked == true)
+        let sizes = fields.filter { $0.name == "size" }
+        XCTAssertEqual(sizes.map { $0.exportValue }, ["s", "l"])
+        XCTAssertEqual(sizes.map { $0.isChecked }, [false, true])
+        let country = try XCTUnwrap(fields.first { $0.name == "country" })
+        XCTAssertEqual(country.options, ["DE", "CH"])
+        XCTAssertEqual(country.value, "CH")
+        let note = try XCTUnwrap(fields.first { $0.name == "note" })
+        XCTAssertTrue(note.multiline && note.readOnly && (note.value ?? "").hasPrefix("Line 1"))
+        let breaks = try XCTUnwrap(blocks(try read("<textarea name=\"t\">\n\nkeep</textarea>")).compactMap { $0 as? FormField }.first)
+        XCTAssertEqual(breaks.value, "\nkeep", "a text area drops one line break after its tag")
+        let table = try XCTUnwrap(b.first { $0 is TableBlock } as? TableBlock)
+        XCTAssertEqual((table.rows[0].cells[1].blocks.first { $0 is FormField } as? FormField)?.name, "a_b")
+        XCTAssertTrue(fields.contains { $0.name == "Field1" })
+        XCTAssertTrue(result.warnings.contains { $0.message.contains("type=\"submit\"") })
+        XCTAssertTrue(result.warnings.contains { $0.message.contains("without options") })
+
+        // Written as controls and read back the same; the PDF writes them as AcroForm fields without reports.
+        func describe(_ f: FormField) -> String {
+            "\(f.kind) \(f.name) \(f.value ?? "") \(f.isChecked) \(f.exportValue ?? "") \(f.multiline) \(f.maxLength ?? 0) \(f.readOnly) \(f.required) \(f.toolTip ?? "") \(Int((f.width.points * 100).rounded())) \(f.fontSize?.points ?? 0) \((f.options ?? []).joined(separator: ","))"
+        }
+        var html: [UInt8] = []
+        try DocumentWriter.write(result.document, to: &html, format: .html)
+        let again = blocks(try read(String(decoding: html, as: UTF8.self))).compactMap { $0 as? FormField }
+        XCTAssertEqual(again.map(describe), fields.map(describe))
+        var pdf: [UInt8] = []
+        try DocumentWriter.write(result.document, to: &pdf, format: .pdf)
+        XCTAssertTrue(String(decoding: pdf, as: UTF8.self).contains("/AcroForm"))
+
+        // A box of a positioned area that holds only a field is the field's frame: the field takes its size and place.
+        let area = try read("<div style=\"position:relative;width:100mm;height:20mm\"><p style=\"position:absolute;left:0mm;top:0mm;width:20mm;height:6mm\">City:</p>"
+            + "<div style=\"position:absolute;left:22mm;top:2mm;width:50mm;height:6mm\"><input name=\"city\" value=\"Hamburg\"></div></div>").document
+        let placed = try XCTUnwrap(area.sections[0].blocks[0] as? PositionedArea)
+        let boxed = try XCTUnwrap(placed.items[1].content?.first as? FormField)
+        XCTAssertEqual(boxed.width.points, 50 * 72 / 25.4, accuracy: 0.01)
+        XCTAssertEqual(boxed.height.points, 6 * 72 / 25.4, accuracy: 0.01)
+        var odt: [UInt8] = []
+        try DocumentWriter.write(area, to: &odt, format: .odt)
+        let odtBack = try DocumentReader.read(odt, format: .odt).document.sections[0].blocks
+            .flatMap { ($0 as? PositionedArea).map { $0.items.flatMap { $0.content ?? [] } } ?? [$0] }.compactMap { $0 as? FormField }
+        XCTAssertEqual(odtBack.map { "\($0.name)=\($0.value ?? "")" }, ["city=Hamburg"])
+    }
+
     func testWritesXhtml() throws {
         // ADR-0050: HTML 4 as a program writes it becomes XML an XML parser reads, with the same text and style sheet.
         let html = """
@@ -275,6 +341,9 @@ final class HtmlChecks: XCTestCase {
         let cdataEnd = try HtmlDocumentReader.toXhtml("<style>a[title=\"]]>\"]{color:red} div > p{}</style><p>x</p>")
         XCTAssertTrue(cdataEnd.contains("]]&gt;") && cdataEnd.contains("div > p"), cdataEnd)
         XCTAssertNoThrow(try xml(cdataEnd))
+        // Bytes in their character set: Windows-1252 read as the meta tag says, the XHTML names UTF-8.
+        let latin = try HtmlDocumentReader.toXhtml("<html><head><meta http-equiv=\"content-type\" content=\"text/html; charset=windows-1252\"><meta charset=\"ISO-8859-1\"></head><body><p>Grüße</p></body></html>".unicodeScalars.map { UInt8($0.value) })
+        XCTAssertTrue(latin.contains("Grüße") && latin.contains("content=\"text/html; charset=utf-8\"") && latin.contains("<meta charset=\"utf-8\" />"), latin)
         let fragment = try xml(try HtmlDocumentReader.toXhtml("<p>a<p>b"))
         XCTAssertEqual(fragment.name.localName, "html")
         let trailing = try xml(try HtmlDocumentReader.toXhtml("<html><body><p>x</p></body></html>tail"))

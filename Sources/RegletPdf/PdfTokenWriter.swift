@@ -19,7 +19,7 @@ final class PdfTokenWriter {
     /// Active security handler (phase AD). If set, strings are encrypted with the
     /// current object number unless `suppressEncryption` is set (the `/Encrypt`
     /// dictionary stays unencrypted).
-    var security: PdfStandardSecurity?
+    var security: PdfEncryptor?
     /// Object number used for the per-object key.
     var objectNumber = 0
     /// Suppresses encryption for the current scope (default: no encryption).
@@ -270,7 +270,13 @@ final class PdfResourceManager {
 
 /// Writes a PDF 1.7: header, indirect objects, streams and the classic
 /// cross-reference table. Records all byte offsets of the objects.
-final class PdfFileWriter {
+/// Where PDF objects are written: a new file (`PdfFileWriter`) or an incremental update.
+protocol PdfObjectSink {
+    func writeObject(_ objectNumber: Int, _ body: (PdfTokenWriter) -> Void)
+    func writeStreamObject(_ objectNumber: Int, _ data: [UInt8], _ extraDictionary: String?)
+}
+
+final class PdfFileWriter: PdfObjectSink {
     private static let binaryComment: [UInt8] = [0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]
 
     let tokens = PdfTokenWriter()

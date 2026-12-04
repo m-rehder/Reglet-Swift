@@ -205,6 +205,9 @@ package final class PdfFile {
         return offsets
     }
 
+    /// The security handler of an encrypted file (opened with its password), which also encrypts an update.
+    func encryptor() throws -> PdfDecryptor? { try resolvedDecryptor() }
+
     /// The decryptor, opened lazily on the first object access. A caller that
     /// merely inspects the trailer does not need a password; accessing content
     /// of an encrypted file without one raises a clear error.
@@ -224,6 +227,15 @@ package final class PdfFile {
             guardCount += 1
         }
         return current ?? .null
+    }
+
+    /// The generation of an object stored at an offset (0 for one in an object stream or unknown).
+    func generationOf(_ number: Int) -> Int {
+        guard let offset = offsets[number], offset >= 0, offset < data.count else { return 0 }
+        let lexer = PdfLexer(data, position: offset)
+        let first = lexer.next()
+        let second = lexer.next()
+        return first.kind == .integer && second.kind == .integer ? Int(second.integer) : 0
     }
 
     package func getObject(_ number: Int) throws -> PdfValue {
