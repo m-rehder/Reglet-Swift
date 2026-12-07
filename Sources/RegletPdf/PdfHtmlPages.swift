@@ -88,7 +88,7 @@ enum PdfHtmlWriter {
         let result = try PdfDocumentWriter.write(document, to: &pdf, options: pdfOptions, isCancelled: isCancelled)
         let fonts = try PdfDocumentBuilder.resolveFonts(pdfOptions)
         let handler = UnsupportedFeatureHandler(pdfOptions.unsupportedContent)
-        let text = try PdfDocumentReader.pagesToHtml(pdf, document.metadata, fonts, html, handler, isCancelled)
+        let text = try PdfDocumentReader.pagesToHtml(pdf, document.metadata, fonts, html, handler, pdfOptions.progress, isCancelled)
         output.append(contentsOf: Array(text.utf8))
         var seen = Set<String>()
         let warnings = (result.warnings + handler.collectedWarnings).filter { seen.insert($0.message).inserted }
@@ -99,7 +99,7 @@ enum PdfHtmlWriter {
 extension PdfDocumentReader {
     static func pagesToHtml(
         _ data: [UInt8], _ metadata: DocumentMetadata, _ fonts: FontCollection?, _ settings: PdfHtmlOptions,
-        _ handler: UnsupportedFeatureHandler, _ isCancelled: () -> Bool
+        _ handler: UnsupportedFeatureHandler, _ progress: ((WriteProgress) -> Void)?, _ isCancelled: () -> Bool
     ) throws -> String {
         let file = try PdfFile.load(data, password: nil)
         guard let catalog = try file.dictionary(file.trailer["Root"]),
@@ -115,9 +115,10 @@ extension PdfDocumentReader {
         let hash = SHA256.hash(data).prefix(4).map { String(format: "%02x", $0) }.joined()
         let painter = HtmlPagePainter(file, fonts, prefix: p, token: p + hash, handler)
         var body = ""
-        for page in pages {
+        for (index, page) in pages.enumerated() {
             if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
             try painter.paint(page, &body)
+            progress?(WriteProgress(step: "html page", completed: index + 1, total: pages.count))
         }
 
         var html = ""

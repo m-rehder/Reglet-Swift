@@ -71,10 +71,17 @@ enum PdfDocumentBuilder {
             var pages: [Int]?
             var totalPages: Int?
             var bookmarkPages: [String: Int]?
-            for _ in 0..<3 {
+            var lastCount = 0
+            for pass in 0..<3 {
+                // The first pass only counts, its output is never read. A later pass works with the numbers the final
+                // pass would get, so once they turn out stable its output is the document: it is kept in memory, and
+                // the document is laid out twice instead of three times (a signature needs the final pass of its own).
+                let speculative = pass > 0 && options.signature == nil
+                let file = PdfFileWriter(counting: !speculative)
+                let passHandler = handler.fork()
                 let result = try buildCore(
-                    document, PdfFileWriter(counting: true), options,
-                    UnsupportedFeatureHandler(handler.behavior),
+                    document, file, options,
+                    passHandler,
                     isCancelled,
                     LayoutPass(
                         tocPages: needsToc ? pages : nil,
@@ -82,11 +89,17 @@ enum PdfDocumentBuilder {
                         bookmarkPages: needsPageRefs ? bookmarkPages : nil,
                         collectToc: needsToc,
                         collectBookmarks: needsPageRefs),
-                    final: false)
+                    final: false, expectedPages: lastCount)
 
                 let stable = (!needsToc || (pages != nil && pages! == result.collectedTocPages))
                     && (!needsPageCount || totalPages == result.count)
                     && (!needsPageRefs || (bookmarkPages != nil && sameBookmarkPages(bookmarkPages!, result.collectedBookmarks)))
+                if stable && speculative {
+                    handler.adopt(passHandler)
+                    output.adopt(file)
+                    return result.count
+                }
+                lastCount = result.count
                 if needsToc { pages = result.collectedTocPages }
                 if needsPageCount { totalPages = result.count }
                 if needsPageRefs { bookmarkPages = result.collectedBookmarks }
@@ -97,7 +110,7 @@ enum PdfDocumentBuilder {
                 document, output, options, handler, isCancelled,
                 LayoutPass(
                     tocPages: pages, totalPages: totalPages, bookmarkPages: bookmarkPages),
-                final: true).count
+                final: true, expectedPages: lastCount).count
         }
 
         return try buildCore(document, output, options, handler, isCancelled, .none, final: true).count
@@ -153,7 +166,8 @@ enum PdfDocumentBuilder {
 
     private static func buildCore(
         _ document: PortableDocument, _ file: PdfFileWriter, _ options: PdfWriteOptions,
-        _ handler: UnsupportedFeatureHandler, _ isCancelled: () -> Bool, _ pass: LayoutPass, final: Bool
+        _ handler: UnsupportedFeatureHandler, _ isCancelled: () -> Bool, _ pass: LayoutPass, final: Bool,
+        expectedPages: Int = 0
     ) throws -> PassResult {
         // BJ02: the signature field and the signature dictionary (with the placeholders).
         let signature = try final ? options.signature.map { try PdfSignatureWriter(file, $0) } : nil
@@ -264,6 +278,10 @@ enum PdfDocumentBuilder {
         blocks.numbering = NumberingLookup(document.numbering)
         bandBlocks.numbering = blocks.numbering
         let sourceStyles = document.sourceStyles ?? []
+        if let progress = options.progress {
+            // Total is the page count of the previous layout pass, 0 while it is unknown.
+            renderer.pageStartedHandler = { progress(WriteProgress(step: "page", completed: $0, total: expectedPages)) }
+        }
         renderer.bandRenderer = {
             try bandBlocks.renderBand($0, document.defaults, document.styles, sourceStyles)
         }

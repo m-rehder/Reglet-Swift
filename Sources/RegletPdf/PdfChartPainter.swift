@@ -105,14 +105,19 @@ final class PdfChartPainter {
 
     private func shorten(_ value: String, _ available: Double, _ size: Double) -> String {
         if textWidth(value, size) <= available { return value }
+        // Binary search for the longest prefix that fits: trying every length measured a 5,000-character label
+        // millions of times, on every page that repeats the chart.
         let characters = Array(value)
-        var length = characters.count - 1
-        while length > 0 {
-            let candidate = String(characters[..<length]) + "…"
-            if textWidth(candidate, size) <= available { return candidate }
-            length -= 1
+        var (fits, tooLong) = (0, characters.count)
+        while tooLong - fits > 1 {
+            let length = (fits + tooLong) / 2
+            if textWidth(String(characters[..<length]) + "…", size) <= available {
+                fits = length
+            } else {
+                tooLong = length
+            }
         }
-        return ""
+        return fits == 0 ? "" : String(characters[..<fits]) + "…"
     }
 
     private func paint() {

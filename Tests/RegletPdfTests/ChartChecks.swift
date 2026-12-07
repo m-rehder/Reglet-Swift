@@ -107,6 +107,17 @@ final class ChartChecks: XCTestCase {
         XCTAssertTrue(reported.warnings.contains { $0.message.contains("negative value of a pie") })
     }
 
+    /// Long category labels are cut by halving, not one character at a time (a fuzz case took minutes per chart).
+    func testShortensLongLabelsQuickly() throws {
+        let labels = (0..<10).map { _ in String(repeating: "W", count: 20_000) }
+        let doc = try document([Chart(.column, [ChartSeries("s", Array(repeating: 1, count: 10))], categories: labels)])
+        let start = Date()
+        var output: [UInt8] = []
+        try PdfDocumentWriter.write(doc, to: &output)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        XCTAssertTrue(PdfStreams.decompress(output).contains("W\\205) Tj"), "a shortened label ends in an ellipsis")
+    }
+
     func testWritesDocx() throws {
         let doc = try document([
             Chart(.column, [series("x"), series("y")], categories: categories, title: "Title & <more>", valueAxisTitle: "Value",

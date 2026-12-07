@@ -89,6 +89,9 @@ final class PdfPageRenderer {
 
     /// Draws the blocks of a header or footer from the cursor downward and
     /// returns the height they occupy.
+    /// Called with the number of a page as it starts (for the progress of a write).
+    var pageStartedHandler: ((Int) -> Void)?
+
     var bandRenderer: (([Block]) throws -> Double)?
 
     init(
@@ -966,6 +969,7 @@ final class PdfPageRenderer {
         guard pageObjects.count < maxPages else {
             throw RegletError.validation("PDF: the document needs more than \(maxPages) pages (ResourceLimits.maxPages).")
         }
+        pageStartedHandler?(pageObjects.count + 1)
         content = PdfContentWriter()
         columnIndex = 0
         contentLeft = fullContentLeft

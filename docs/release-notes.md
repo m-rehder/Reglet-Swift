@@ -1,5 +1,23 @@
 # Release notes
 
+## 1.13.1
+
+The Swift port follows Reglet 1.13.1 (.NET).
+
+### Faster PDF and paged HTML
+
+- A document with a table of contents, a page count ("page x of y") or page references was laid out three times and
+  is now laid out twice: the last counting pass becomes the document once its numbers are stable.
+- Text without right-to-left letters skips the bidi algorithm, numbers are formatted without `Decimal`, and the
+  pictures a page draws are found by scanning its bytes instead of a regular expression over the whole page.
+- A 4,000-row table with "page x of y" went from 6.1 s to 2.1 s as PDF.
+- `WriteOptions.progress` also counts pages: the PDF writer reports each page as it starts (`"page"`, the total is the
+  page count of the previous layout pass, 0 while unknown), paged HTML each page it paints (`"html page"`).
+
+### Fixes
+
+- A chart with very long category labels is drawn quickly: the labels were shortened one character at a time.
+
 ## 1.13.0
 
 The Swift port follows Reglet 1.13.0 (.NET).

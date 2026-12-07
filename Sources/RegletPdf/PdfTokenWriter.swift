@@ -227,12 +227,41 @@ final class PdfResourceManager {
     /// its content draws, so that a page taken out on its own does not carry the pictures of the others.
     func writePage(_ tokens: PdfTokenWriter, _ content: [UInt8]) {
         // shortcut: a form drawn on the page still points at the shared dictionary with every image; split it if SVG pages get extracted often.
-        // Latin-1 by hand: Foundation 6.0 on Linux returns nil for String(bytes:encoding: .isoLatin1), so no image was found.
-        let text = String(String.UnicodeScalarView(content.map { Unicode.Scalar($0) }))
-        let pattern = try! NSRegularExpression(pattern: #"/((?:Im|Fm)\d+)\s+Do\b"#)
-        let drawn = Set(pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
-            .map { String(text[Range($0.range(at: 1), in: text)!]) })
-        write(tokens, images.filter { drawn.contains($0.name) })
+        write(tokens, images.isEmpty ? [] : images.filter { Self.drawnXObjects(content).contains($0.name) })
+    }
+
+    /// The names in `/Im1 Do` and `/Fm2 Do` (the pattern `/((?:Im|Fm)\d+)\s+Do\b` read over Latin-1), scanned on the bytes:
+    /// turning every page into a string for a regular expression was a sixth of writing a long document.
+    static func drawnXObjects(_ content: [UInt8]) -> Set<String> {
+        func isSpace(_ byte: UInt8) -> Bool { (0x09...0x0D).contains(byte) || byte == 0x20 || byte == 0x85 || byte == 0xA0 }
+        func isWord(_ byte: UInt8) -> Bool {
+            (0x30...0x39).contains(byte) || (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte) || byte == 0x5F
+                || byte == 0xAA || byte == 0xB5 || byte == 0xBA || (byte >= 0xC0 && byte != 0xD7 && byte != 0xF7)
+        }
+        var names = Set<String>()
+        var index = 0
+        while index + 3 < content.count {
+            guard content[index] == 0x2F,
+                  (content[index + 1] == 0x49 && content[index + 2] == 0x6D) || (content[index + 1] == 0x46 && content[index + 2] == 0x6D)
+            else {
+                index += 1
+                continue
+            }
+            var end = index + 3
+            while end < content.count, (0x30...0x39).contains(content[end]) { end += 1 }
+            var after = end
+            while after < content.count, isSpace(content[after]) { after += 1 }
+            if end > index + 3, after > end, after + 1 < content.count, content[after] == 0x44, content[after + 1] == 0x6F {
+                // \b of ICU passes over a soft hyphen (a format character), and finds no boundary when only those follow.
+                var next = after + 2
+                while next < content.count, content[next] == 0xAD { next += 1 }
+                if next == content.count ? next == after + 2 : !isWord(content[next]) {
+                    names.insert(String(decoding: content[(index + 1)..<end], as: UTF8.self))
+                }
+            }
+            index = end
+        }
+        return names
     }
 
     private func write(_ tokens: PdfTokenWriter, _ xObjects: [Entry]) {
@@ -297,6 +326,11 @@ final class PdfFileWriter: PdfObjectSink {
 
     /// The written bytes.
     var data: [UInt8] { tokens.bytes }
+
+    /// Takes the bytes of another finished file, written in place of this unused one.
+    func adopt(_ other: PdfFileWriter) {
+        tokens.bytes = other.tokens.bytes
+    }
 
     var position: Int { tokens.position - start }
 

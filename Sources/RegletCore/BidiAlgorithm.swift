@@ -22,6 +22,22 @@ package enum BidiAlgorithm {
 
     /// Resolves the embedding levels of a paragraph.
     package static func resolve(_ codePoints: [Int], paragraphLevel: Int) -> BidiResult {
+        // Without right-to-left letters, Arabic digits and explicit embeddings every character of a left-to-right
+        // paragraph resolves to level 0 (W7 turns European digits into L); most text never needs the full algorithm.
+        guard paragraphLevel == 0 else { return resolveFull(codePoints, paragraphLevel: paragraphLevel) }
+        var removed = [Bool](repeating: false, count: codePoints.count)
+        for index in codePoints.indices {
+            let bidiClass = BidiData.bidiClass(codePoints[index])
+            if bidiClass == .r || bidiClass == .al || bidiClass == .an || bidiClass.rawValue >= BidiClass.lre.rawValue {
+                return resolveFull(codePoints, paragraphLevel: paragraphLevel)
+            }
+            removed[index] = bidiClass == .bn
+        }
+        return BidiResult(levels: [UInt8](repeating: 0, count: codePoints.count), removed: removed)
+    }
+
+    /// The full algorithm, without the shortcut for left-to-right text.
+    package static func resolveFull(_ codePoints: [Int], paragraphLevel: Int) -> BidiResult {
         let count = codePoints.count
         var original = [BidiClass](repeating: .l, count: count)
         for index in 0..<count {
