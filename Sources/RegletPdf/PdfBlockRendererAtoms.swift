@@ -34,12 +34,13 @@ struct TextAtom {
     var gap = 0.0
 }
 
-/// An image in a line: drawn on the baseline at its size.
+/// An image in a line, drawn on the baseline at its size: a raster image's handle, or an SVG's drawing.
 struct InlineImageBox {
-    let handle: PdfImageHandle
+    let handle: PdfImageHandle?
     let width, height: Double
     let crop: ImageCrop?
     let altText: String?
+    var vector: SvgDrawing? = nil
 }
 
 extension PdfBlockRenderer {
@@ -141,8 +142,21 @@ extension PdfBlockRenderer {
             }
 
             if let picture = inline as? InlineImage {
+                // An inline SVG (also an EMF or WMF read as one) is drawn as vectors; its raster fallback stands in when it cannot be.
+                if picture.image.mediaType == .svg, let vector = try vectorDrawing(picture.image) {
+                    let size = try ImageLayout.resolve(picture.image)
+                    if size.width.points > 0, size.height.points > 0 {
+                        let fit = min(1, min(page.width / size.width.points, page.height * 0.9 / size.height.points))
+                        let format = plainRunFormat(nil, headingSize, paragraphStyle)
+                        atoms.append(TextAtom(
+                            text: "\u{FFFC}", font: format.font, fontSize: format.size, color: format.color,
+                            image: InlineImageBox(handle: nil, width: size.width.points * fit, height: size.height.points * fit,
+                                                  crop: picture.image.crop, altText: picture.image.altText, vector: vector)))
+                        continue
+                    }
+                }
                 guard let image = picture.image.mediaType == .svg ? picture.image.rasterFallback : picture.image else {
-                    try handler.report("PDF: an inline SVG image without a raster fallback is left out.")
+                    try handler.report("PDF: an inline SVG image that cannot be drawn and has no raster fallback is left out.")
                     continue
                 }
                 // As a block image does, a picture larger than the page is scaled down to fit.
@@ -852,11 +866,10 @@ extension PdfBlockRenderer {
                     let scaledWidth = image.width / (1 - crop.left - crop.right)
                     let scaledHeight = image.height / (1 - crop.top - crop.bottom)
                     page.beginClip(left, baseline, image.width, image.height)
-                    page.drawImage(image.handle.resourceName, scaledWidth, scaledHeight,
-                                   left - crop.left * scaledWidth, baseline - crop.bottom * scaledHeight)
+                    draw(image, scaledWidth, scaledHeight, left - crop.left * scaledWidth, baseline - crop.bottom * scaledHeight)
                     page.endClip()
                 } else {
-                    page.drawImage(image.handle.resourceName, image.width, image.height, left, baseline)
+                    draw(image, image.width, image.height, left, baseline)
                 }
                 if let alt = image.altText, !alt.isEmpty { page.endMarkedContent() }
                 if let target = atom.hyperlink {
@@ -945,6 +958,14 @@ extension PdfBlockRenderer {
             let start = mirrored(underlineStart, underlineEnd - underlineStart)
             page.drawRule(underlineColor, start, start + underlineEnd - underlineStart, underlinePosition, underlineThickness, underlineStyle)
             inUnderline = false
+        }
+
+        func draw(_ image: InlineImageBox, _ width: Double, _ height: Double, _ x: Double, _ y: Double) {
+            if let drawing = image.vector {
+                page.drawVector(drawing, width, height, x, y)
+            } else if let handle = image.handle {
+                page.drawImage(handle.resourceName, width, height, x, y)
+            }
         }
 
         func flushStrike() {

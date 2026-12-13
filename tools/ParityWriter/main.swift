@@ -416,7 +416,7 @@ do {
         ("math", try mathDocument()),
         ("longflow", try longFlowDocument()),
     ] {
-        for extensionName in ["docx", "odt", "pdf"] {
+        for extensionName in ["docx", "odt", "pdf", "rtf"] {
             let path = (directory as NSString).appendingPathComponent("\(name).\(extensionName)")
             _ = try DocumentWriter.write(document, toFile: path)
             print("written: \(path)")

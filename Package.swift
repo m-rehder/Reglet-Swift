@@ -14,6 +14,11 @@ let package = Package(
         .library(name: "RegletDocx", targets: ["RegletDocx"]),
         .library(name: "RegletPdf", targets: ["RegletPdf"]),
         .library(name: "RegletHtml", targets: ["RegletHtml"]),
+        .library(name: "RegletMarkdown", targets: ["RegletMarkdown"]),
+        .library(name: "RegletRtf", targets: ["RegletRtf"]),
+        .library(name: "RegletDoc", targets: ["RegletDoc"]),
+        .library(name: "RegletImaging", targets: ["RegletImaging"]),
+        .library(name: "RegletCss", targets: ["RegletCss"]),
         .library(name: "RegletXlsx", targets: ["RegletXlsx"]),
         .library(name: "RegletOds", targets: ["RegletOds"]),
         .library(name: "RegletValidation", targets: ["RegletValidation"]),
@@ -37,6 +42,16 @@ let package = Package(
             dependencies: ["RegletCore", "RegletXml", "RegletFonts", "RegletCrypto"]
         ),
         .target(name: "RegletHtml", dependencies: ["RegletCore"]),
+        // Markdown and plain text (ADR-0053); reads Markdown through the HTML reader.
+        .target(name: "RegletMarkdown", dependencies: ["RegletCore", "RegletHtml"]),
+        // RTF written (ADR-0053 phase 4).
+        .target(name: "RegletRtf", dependencies: ["RegletCore"]),
+        // Word 97–2003 read through RTF (ADR-0053 phase 9).
+        .target(name: "RegletDoc", dependencies: ["RegletCore", "RegletRtf"]),
+        // PDF pages drawn as PNG (ADR-0053 phase 7a); the facade does not reference it.
+        .target(name: "RegletImaging", dependencies: ["RegletCore", "RegletFonts", "RegletPdf", "RegletCrypto"]),
+        // HTML to PDF with a CSS layout (ADR-0053 phase 10); the facade does not reference it.
+        .target(name: "RegletCss", dependencies: ["RegletCore", "RegletFonts", "RegletHtml", "RegletPdf"]),
         .target(name: "RegletXlsx", dependencies: ["RegletCore", "RegletXml"]),
         // Workbooks as ODS (ADR-0047); the facade does not reference it.
         .target(name: "RegletOds", dependencies: ["RegletCore", "RegletXml"]),
@@ -50,7 +65,7 @@ let package = Package(
             name: "Reglet",
             dependencies: [
                 "RegletCore", "RegletFonts", "RegletOdt",
-                "RegletDocx", "RegletPdf", "RegletHtml", "RegletXml",
+                "RegletDocx", "RegletPdf", "RegletHtml", "RegletMarkdown", "RegletRtf", "RegletDoc", "RegletXml",
             ]
         ),
         // Examples (phase 29): runnable consumers of the package.
@@ -119,7 +134,8 @@ let package = Package(
         .testTarget(
             name: "RegletFacadeTests",
             dependencies: [
-                "Reglet", "RegletCore", "RegletDocx", "RegletOdt", "RegletPdf", "RegletHtml", "RegletXml",
+                "Reglet", "RegletCore", "RegletDocx", "RegletOdt", "RegletPdf", "RegletHtml", "RegletMarkdown", "RegletRtf", "RegletDoc", "RegletXml",
+                "RegletValidation", "RegletCrypto", "RegletImaging", "RegletCss",
             ],
             resources: [.copy("fixtures")]),
     ]

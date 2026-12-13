@@ -1,5 +1,5 @@
 // Reader parity helper. "gen <dir>" writes a document with the model features the writers
-// support (features.docx/.odt); "dump <file>..." writes <file>.net.txt with the model the .NET
+// support (features.docx/.odt/...); "rtf <dir> <file>..." writes files as RTF; "dump <file>..." writes <file>.net.txt with the model the .NET
 // reader builds, normalized like the Swift dumper (ParityWriter dump). Run by
 // build/reader-parity.sh against the reference repository.
 using System.Collections;
@@ -39,6 +39,24 @@ if (args.Length > 0 && args[0] == "convert")
             {
                 Console.WriteLine($"convert error {Path.GetFileName(path)} -> {target}: {exception.Message}");
             }
+        }
+    }
+
+    return;
+}
+
+if (args.Length > 0 && args[0] == "rtf")
+{
+    // rtf <out-dir> <file>...: read each file and write it as RTF (<name>.<ext>.rtf), the corpus of the RTF reader parity.
+    foreach (var path in args.Skip(2))
+    {
+        try
+        {
+            await DocumentWriter.WriteAsync(DocumentReader.Read(path).Document, Path.Combine(args[1], Path.GetFileName(path) + ".rtf"));
+        }
+        catch (Exception exception)
+        {
+            Console.WriteLine($"rtf skipped {Path.GetFileName(path)}: {exception.Message}");
         }
     }
 
@@ -167,7 +185,7 @@ var document = new PortableDocument(new DocumentMetadata
     Styles = [new ParagraphStyle { StyleName = "Zitat", Italic = true, LeftIndent = P(36) }],
     CharacterStyles = [new CharacterStyle("Betont") { Bold = true, Color = red }],
 };
-foreach (var ext in new[] { "docx", "odt", "pdf", "html" })
+foreach (var ext in new[] { "docx", "odt", "pdf", "html", "rtf" })
 {
     var result = await DocumentWriter.WriteAsync(document, Path.Combine(dir, "features." + ext));
     foreach (var w in result.Warnings) Console.WriteLine(ext + ": " + w.Message);

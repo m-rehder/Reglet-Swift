@@ -15,9 +15,9 @@ public enum ToolCatalog {
     public static let tools: [Tool] = [
         Tool(
             name: "create_document",
-            description: "Creates a DOCX, ODT, PDF or HTML file (by the extension of output_path) from Markdown: headings, paragraphs with **bold**, *italic* and `code`, bullet and numbered lists, pipe tables with a header row, and --- for a page break.",
+            description: "Creates a DOCX, ODT, PDF, HTML, Markdown, text or RTF file (by the extension of output_path) from Markdown (CommonMark with GitHub tables, strikethrough and task lists): headings, **bold**, *italic*, ~~struck~~ and `code`, links, bullet, numbered and task lists, block quotes, code blocks, pipe tables, and --- for a page break.",
             inputSchema: schema([
-                "output_path": property("string", "The file to write, ending in .docx, .odt, .pdf or .html."),
+                "output_path": property("string", "The file to write, ending in .docx, .xml, .odt, .pdf, .html, .md, .txt or .rtf."),
                 "markdown": property("string", "The content as Markdown."),
                 "title": property("string", "The document title (metadata)."),
                 "overwrite": property("boolean", "Replace the file if it exists."),
@@ -25,18 +25,18 @@ public enum ToolCatalog {
             annotations: .init(readOnlyHint: false, openWorldHint: false)),
         Tool(
             name: "convert_document",
-            description: "Converts a document between DOCX, ODT, PDF and HTML; the formats come from the file extensions. Reading keeps the content (text, formatting, tables, lists, pictures), not every layout detail.",
+            description: "Converts a document between DOCX, Word XML (.xml), ODT, PDF, HTML, Markdown, RTF and plain text (and reads Word 97–2003 .doc), or writes it as XPS laid out as its PDF (from the document model, also for HTML); the formats come from the file extensions. HTML to PDF is laid out with CSS as a browser prints it (boxes, tables, floats, positioning, @page headers and footers, a tagged PDF); nothing is fetched, pictures come from data: URIs. Other conversions keep the content (text, formatting, tables, lists, pictures), not every layout detail.",
             inputSchema: schema([
-                "input_path": property("string", "The file to read (.docx, .odt, .pdf or .html)."),
-                "output_path": property("string", "The file to write (.docx, .odt, .pdf or .html)."),
+                "input_path": property("string", "The file to read (.docx, .xml, .odt, .pdf, .html, .md, .rtf, .doc or .txt)."),
+                "output_path": property("string", "The file to write (.docx, .xml, .odt, .pdf, .html, .md, .txt, .rtf or .xps)."),
                 "overwrite": overwrite,
             ], required: ["input_path", "output_path"]),
             annotations: .init(readOnlyHint: false, openWorldHint: false)),
         Tool(
             name: "read_document",
-            description: "Reads a DOCX, ODT, PDF or HTML file and returns its content as Markdown-like text: headings, paragraphs, lists and tables.",
+            description: "Reads a DOCX, DOC, ODT, PDF, HTML, Markdown, RTF or text file and returns its content as Markdown-like text: headings, paragraphs, lists and tables.",
             inputSchema: schema([
-                "path": property("string", "The file to read (.docx, .odt, .pdf or .html)."),
+                "path": property("string", "The file to read (.docx, .xml, .odt, .pdf, .html, .md, .rtf, .doc or .txt)."),
                 "max_characters": property("integer", "The most characters to return (default 20000)."),
             ], required: ["path"]),
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
@@ -65,6 +65,7 @@ public enum ToolCatalog {
             inputSchema: schema([
                 "path": property("string", "The workbook to read (.xlsx or .ods)."),
                 "max_rows": property("integer", "The most rows to return per sheet (default 200)."),
+                "max_characters": property("integer", "The most characters to return (default 20000)."),
             ], required: ["path"]),
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
         Tool(
@@ -100,7 +101,7 @@ public enum ToolCatalog {
                     "type": .string("array"), "items": .object(["type": .string("string")]),
                     "description": .string("The PDF files to merge, in order."),
                 ]),
-                "output_path": property("string", "The PDF to write."),
+                "output_path": property("string", "The PDF to write (.pdf)."),
                 "overwrite": overwrite,
             ], required: ["input_paths", "output_path"]),
             annotations: .init(readOnlyHint: false, openWorldHint: false)),
@@ -110,9 +111,20 @@ public enum ToolCatalog {
             inputSchema: schema([
                 "input_path": property("string", "The PDF to read."),
                 "pages": property("string", "The pages, such as \"2\", \"1-3\" or \"1-3,7,5\"."),
-                "output_path": property("string", "The PDF to write."),
+                "output_path": property("string", "The PDF to write (.pdf)."),
                 "overwrite": overwrite,
             ], required: ["input_path", "pages", "output_path"]),
+            annotations: .init(readOnlyHint: false, openWorldHint: false)),
+        Tool(
+            name: "render_page",
+            description: "Draws one page of a PDF, or of a DOCX, DOC, ODT, HTML (laid out with CSS), Markdown, RTF or text file laid out as Reglet writes it as PDF, as a PNG image with Reglet's own renderer: shapes, text (embedded fonts, and installed fonts for fonts a PDF does not embed), images, shadings, patterns, transparency, forms and annotations. JPEG 2000 and JBIG2 images are not drawn yet; the result lists what was left out.",
+            inputSchema: schema([
+                "input_path": property("string", "The file to read (.pdf, .docx, .xml, .odt, .html, .md, .rtf, .doc or .txt)."),
+                "output_path": property("string", "The PNG to write (.png)."),
+                "page": property("integer", "The page, counted from 1."),
+                "resolution": property("number", "Pixels an inch, 1 to 600 (96 shows the page as a screen does at 100 %)."),
+                "overwrite": overwrite,
+            ], required: ["input_path", "output_path"]),
             annotations: .init(readOnlyHint: false, openWorldHint: false)),
     ]
 
@@ -151,7 +163,7 @@ public enum ToolCatalog {
         case "validate_file":
             return try tools.validateFile(path: try string("path"))
         case "read_workbook":
-            return try tools.readWorkbook(path: try string("path"), maxRows: int("max_rows"))
+            return try tools.readWorkbook(path: try string("path"), maxRows: int("max_rows"), maxCharacters: int("max_characters"))
         case "create_workbook":
             guard let list = arguments["sheets"]?.arrayValue else { throw ToolError("The argument 'sheets' (a list) is required.") }
             let sheets = try list.map { item -> DocumentTools.SheetInput in
@@ -167,6 +179,10 @@ public enum ToolCatalog {
             return try tools.mergePdfs(inputPaths: list.compactMap(\.stringValue), outputPath: try string("output_path"), overwrite: bool("overwrite"))
         case "extract_pdf_pages":
             return try tools.extractPdfPages(inputPath: try string("input_path"), pages: try string("pages"), outputPath: try string("output_path"), overwrite: bool("overwrite"))
+        case "render_page":
+            let resolution = arguments["resolution"]?.doubleValue ?? arguments["resolution"]?.intValue.map(Double.init) ?? 96
+            return try tools.renderPage(
+                inputPath: try string("input_path"), outputPath: try string("output_path"), page: int("page") ?? 1, resolution: resolution, overwrite: bool("overwrite"))
         default:
             throw ToolError("Unknown tool '\(name)'.")
         }

@@ -7,6 +7,7 @@ reference (second argument):
 - DOCX/ODT: every XML/`.rels` part must be byte-identical. The DEFLATE byte
   streams inside the ZIP container are not compared (different compressor
   implementations), only the decompressed XML payloads.
+- RTF: the bytes must be identical.
 - PDF: the object graph must be structurally identical after normalising the
   `/Length` entries and expanding the compressed streams (the Swift compressor
   produces different DEFLATE bytes).
@@ -143,6 +144,13 @@ def main():
         summary.append(f"{name}.pdf:  {len(pdf_common)} objects compared")
         problems += docx_problems + odt_problems + pdf_problems
 
+        # RTF (ADR-0053 phase 4) is plain ASCII: the bytes must be identical.
+        with open(f"{swift_dir}/{name}.rtf", "rb") as a, open(f"{ref_dir}/{name}.rtf", "rb") as b:
+            same = a.read() == b.read()
+        summary.append(f"{name}.rtf:  {'identical' if same else 'DIFFERENT'}")
+        if not same:
+            problems.append(f"{name}.rtf: bytes differ between Swift and .NET")
+
     if names:
         html_swift, html_ref = f"{swift_dir}/html.html", f"{ref_dir}/html.html"
         with open(html_swift, "rb") as a, open(html_ref, "rb") as b:
@@ -166,7 +174,7 @@ def main():
         print(f"{len(problems)} parity mismatch(es).", file=sys.stderr)
         return 1
 
-    print("Cross-parity OK: DOCX/ODT byte-identical, PDF structurally identical.")
+    print("Cross-parity OK: DOCX/ODT/RTF byte-identical, PDF structurally identical.")
     return 0
 
 

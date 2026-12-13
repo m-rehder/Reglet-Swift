@@ -64,7 +64,7 @@ enum DocxPackageBuilder {
         let headerFooters = Dictionary(
             headerFooterOrder.map { ($0.key, $0.resource) }, uniquingKeysWith: { first, _ in first })
         let charts = try registerCharts(package, document, options.invalidXmlCharacters, &nextRelationshipIndex)
-        let embeddedObjects = try DocxEmbeddedObjects.register(package, document, &nextRelationshipIndex)
+        let embeddedObjects = try DocxEmbeddedObjects.register(package, document, handler, &nextRelationshipIndex)
 
         let xmlBehavior = options.invalidXmlCharacters
         let evenAndOddHeaders = document.sections.contains {

@@ -12,6 +12,8 @@ final class PdfIncrementalUpdate: PdfObjectSink {
     private var objects: [(number: Int, body: [UInt8])] = []
     private var offsets: [Int: Int] = [:]
     private var next: Int
+    private var bytes = 0
+    private var overflow: String?
     private let previousOffset: Int
 
     init(_ file: PdfFile, _ existing: [UInt8]) throws {
@@ -21,14 +23,38 @@ final class PdfIncrementalUpdate: PdfObjectSink {
         self.file = file
         encryptor = file.isEncrypted ? try file.encryptor() : nil
         self.existing = existing
-        if case let .integer(size)? = file.trailer["Size"] { next = Int(size) } else { next = 1 }
+        // Above every object the file has: /Size may be missing (a rebuilt trailer) or smaller than the cross-reference
+        // table, and a new object with a number in use would replace that object.
+        var size = 1
+        if case let .integer(given)? = file.trailer["Size"] { size = Int(clamping: given) }
+        let first = max(size, file.highestObjectNumber + 1)
+        if first > Int(Int32.max) - 1_000_000 {
+            throw RegletError.validation("The PDF leaves no free object numbers; an incremental update is not possible.")
+        }
+        next = first
         previousOffset = try Self.findStartXref(existing)
     }
 
     /// Reserves a new object number.
     func reserve() -> Int {
+        if next == Int(Int32.max) {
+            overflow = overflow ?? "The update needs more objects than a PDF can have."
+            return next
+        }
         defer { next += 1 }
         return next
+    }
+
+    /// Keeps an object; the update as a whole is bounded like a decoded stream, whatever the file asks for. Past the
+    /// limit nothing more is kept and `complete()` throws (the sink's writes cannot).
+    private func add(_ number: Int, _ body: [UInt8]) {
+        guard overflow == nil else { return }
+        bytes += body.count
+        if bytes > ReaderGuard.maxDecodedBytes {
+            overflow = "The update of the PDF exceeds the size limit."
+            return
+        }
+        objects.append((number, body))
     }
 
     func writeObject(_ number: Int, _ body: (PdfTokenWriter) -> Void) {
@@ -40,7 +66,7 @@ final class PdfIncrementalUpdate: PdfObjectSink {
         body(tokens)
         tokens.suppressEncryption = true
         tokens.writeRaw("\nendobj\n")
-        objects.append((number, tokens.bytes))
+        add(number, tokens.bytes)
     }
 
     /// An object whose body is already serialised.
@@ -48,14 +74,14 @@ final class PdfIncrementalUpdate: PdfObjectSink {
         if encryptor != nil {
             throw RegletError.validation("A prepared object cannot be appended to an encrypted PDF; its strings would not be encrypted.")
         }
-        objects.append((number, Array("\(number) 0 obj\n".utf8) + body + Array("\nendobj\n".utf8)))
+        add(number, Array("\(number) 0 obj\n".utf8) + body + Array("\nendobj\n".utf8))
     }
 
     func writeStreamObject(_ number: Int, _ plain: [UInt8], extraDictionary: String? = nil) {
         let data = encryptor?.encryptStream(plain, objectNumber: number) ?? plain
         let extra = extraDictionary.map { " " + $0 } ?? ""
-        objects.append((number, Array("\(number) 0 obj\n<< /Length \(data.count)\(extra) >>\nstream\n".utf8)
-                            + data + Array("\nendstream\nendobj\n".utf8)))
+        add(number, Array("\(number) 0 obj\n<< /Length \(data.count)\(extra) >>\nstream\n".utf8)
+                + data + Array("\nendstream\nendobj\n".utf8))
     }
 
     func writeStreamObject(_ objectNumber: Int, _ data: [UInt8], _ extraDictionary: String?) {
@@ -71,7 +97,8 @@ final class PdfIncrementalUpdate: PdfObjectSink {
     }
 
     /// The file with the revision appended.
-    func complete() -> [UInt8] {
+    func complete() throws -> [UInt8] {
+        if let overflow { throw RegletError.validation(overflow) }
         var output = existing
         if let last = output.last, last != UInt8(ascii: "\n") { output.append(UInt8(ascii: "\n")) }
 

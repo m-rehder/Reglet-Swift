@@ -378,7 +378,8 @@ final class OdsChecks: XCTestCase {
     func testResistsHostileFiles() throws {
         func timed<T>(_ what: String, _ body: () throws -> T) rethrows -> T {
             let start = Date()
-            defer { XCTAssertLessThan(Date().timeIntervalSince(start), 10, what) }
+            // Generous for a debug build on a slow CI runner (11 s on a Raspberry Pi); unbounded repeats run for minutes.
+            defer { XCTAssertLessThan(Date().timeIntervalSince(start), 60, what) }
             return try body()
         }
         // A formatted column A, as LibreOffice writes it, is not expanded and not refused.

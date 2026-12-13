@@ -21,7 +21,8 @@ enum DocxEmbeddedObjects {
 
     /// Writes the data and preview part of every embedded object of the body and registers them.
     static func register(
-        _ package: OpcPackageWriter, _ document: PortableDocument, _ relationshipIndex: inout Int
+        _ package: OpcPackageWriter, _ document: PortableDocument, _ handler: UnsupportedFeatureHandler,
+        _ relationshipIndex: inout Int
     ) throws -> [ObjectIdentifier: Parts] {
         var result: [ObjectIdentifier: Parts] = [:]
         var number = 0
@@ -38,7 +39,12 @@ enum DocxEmbeddedObjects {
                 DocxConstants.documentPart,
                 OpcRelationship(dataId, isOle ? oleObjectRelationship : packageRelationship, String(dataPart.dropFirst("word/".count))))
 
-            let preview = object.preview
+            var preview = object.preview
+            if preview?.mediaType == .svg {
+                // Word shows no SVG in the VML picture of an object.
+                try handler.report("DOCX: the SVG preview of an embedded object (from an EMF or WMF) is written as a placeholder.")
+                preview = nil
+            }
             let (previewExtension, previewType) = preview?.mediaType == .jpeg
                 ? ("jpeg", DocxConstants.jpegContentType) : ("png", DocxConstants.pngContentType)
             let previewPart = "word/media/object\(number).\(previewExtension)"

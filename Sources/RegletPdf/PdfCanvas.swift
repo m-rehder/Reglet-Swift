@@ -84,6 +84,9 @@ public final class PdfCanvas {
         shared.measureText(text, font, size)
     }
 
+    /// The vertical metrics of a font as the writer will draw it (the CSS layout).
+    package func fontMetrics(_ font: PdfCanvasFont) -> PdfCanvasFontMetrics { shared.metrics(font) }
+
     /// Writes the pages as PDF.
     /// - Throws: `RegletError.invalidArgument` if no page was added; the errors of the PDF writer.
     @discardableResult
@@ -108,6 +111,14 @@ public final class PdfCanvas {
 
 }
 
+/// The vertical metrics of a canvas font in em, and whether its file is embedded.
+package struct PdfCanvasFontMetrics: Sendable {
+    package let ascentEm: Double
+    package let descentEm: Double
+    package let lineHeightEm: Double
+    package let isEmbedded: Bool
+}
+
 /// What a canvas and its pages share (held by both, so no reference cycle).
 private final class PdfCanvasShared {
     private let measureFonts: PdfFontCatalog
@@ -117,6 +128,13 @@ private final class PdfCanvasShared {
 
     func measureText(_ text: String, _ font: PdfCanvasFont, _ size: Double) -> Double {
         measureFonts.getFont(font.family, font.bold, font.italic).measure(text, size)
+    }
+
+    func metrics(_ font: PdfCanvasFont) -> PdfCanvasFontMetrics {
+        let handle = measureFonts.getFont(font.family, font.bold, font.italic)
+        return PdfCanvasFontMetrics(
+            ascentEm: handle.metrics.ascentEm, descentEm: handle.metrics.descentEm,
+            lineHeightEm: handle.metrics.lineHeightEm, isEmbedded: handle.isEmbedded)
     }
 
     /// One image block per distinct content, so the same bytes are embedded once.
@@ -142,6 +160,7 @@ public final class PdfCanvasPage {
 
     private let shared: PdfCanvasShared
     private var operations: [(PdfPageRenderer, PdfImageManager) throws -> Void] = []
+    private var bookmarks: [(name: String, y: Double)] = []
     private var states: [(x: Double, y: Double)] = []
     private var offsetX = 0.0
     private var offsetY = 0.0
@@ -261,10 +280,101 @@ public final class PdfCanvasPage {
         renderer.endStructure()
     }
 
-    /// Draws the recorded operations onto the current PDF page.
-    func render(_ renderer: PdfPageRenderer, _ images: PdfImageManager) throws {
+    /// Draws the recorded operations onto the current PDF page and registers its named destinations.
+    func render(_ renderer: PdfPageRenderer, _ images: PdfImageManager, bookmark: ((String, Double) -> Void)? = nil) throws {
         for operation in operations { try operation(renderer, images) }
+        for (name, y) in bookmarks { bookmark?(name, height - y) }
     }
+
+    // The drawing of the CSS layout (RegletCss): PDF coordinates of the page (origin bottom left), no checks, no offset.
+
+    /// Text on a baseline, with letter spacing; the font comes from the page's own catalog when it is drawn.
+    package func layoutText(_ text: String, font: PdfCanvasFont, size: Double, color: Color, x: Double, baseline: Double, characterSpacing: Double = 0) {
+        operations.append { renderer, _ in
+            let handle = renderer.fontCatalog.getFont(font.family, font.bold, font.italic)
+            renderer.writeLine(handle, text, size, color, x, baseline, characterSpacing)
+        }
+    }
+
+    /// A filled rectangle, its corners rounded by `radius`.
+    package func layoutFill(x: Double, y: Double, width: Double, height: Double, radius: Double = 0, color: Color) {
+        artifact { renderer in renderer.fillRoundedRectangle(x, y, width, height, (radius, radius, radius, radius), color) }
+    }
+
+    /// The outline of a rectangle with rounded corners.
+    package func layoutStrokeRounded(x: Double, y: Double, width: Double, height: Double, radius: Double, lineWidth: Double, color: Color) {
+        artifact { renderer in renderer.strokeRoundedRectangle(x, y, width, height, radius, lineWidth, color) }
+    }
+
+    /// A straight line, solid, dashed or dotted.
+    package func layoutLine(x1: Double, y1: Double, x2: Double, y2: Double, width: Double, color: Color, style: TextUnderlineStyle) {
+        artifact { renderer in renderer.drawLine(x1, y1, x2, y2, color, width, style) }
+    }
+
+    /// An underline, line-through or overline.
+    package func layoutRule(x1: Double, x2: Double, y: Double, thickness: Double, color: Color) {
+        artifact { renderer in renderer.drawRule(color, x1, x2, y, thickness, .single) }
+    }
+
+    /// A picture (PNG, JPEG or SVG) stretched into a rectangle; the warnings of an SVG go to `warn`.
+    /// `tag` is the picture's figure element; without one it is an artifact.
+    package func layoutImage(_ data: [UInt8], type: ImageMediaType, x: Double, y: Double, width: Double, height: Double, tag: PdfTag? = nil, warn: @escaping (String) -> Void) {
+        operations.append { renderer, images in
+            if let tag { renderer.beginTagged(tag, tag.key) } else { renderer.beginArtifact() }
+            defer { if tag != nil { renderer.endTagged() } else { renderer.endArtifact() } }
+            if type == .svg {
+                let (drawing, warnings) = SvgConverter.tryConvert(data, alphaState: renderer.alphaState, registerGradient: renderer.registerSvgGradient,
+                    registerForm: renderer.registerSvgForm,
+                    registerMask: renderer.registerSvgMask,
+                    renderText: renderer.renderSvgText,
+                    registerImage: { data, mediaType in
+                        guard let block = try? ImageBlock(data, mediaType: mediaType), let handle = try? images.getImage(block) else { return nil }
+                        return (handle.resourceName, handle.width, handle.height)
+                    },
+                    registerPattern: renderer.registerSvgPattern,
+                    registerAlphaMask: renderer.registerSvgAlphaMask)
+                for warning in warnings { warn(warning) }
+                if let drawing { renderer.drawVector(drawing, width, height, x, y) }
+                return
+            }
+            let handle = try images.getImage(try ImageBlock(data, mediaType: type))
+            renderer.drawImage(handle.resourceName, width, height, x, y)
+        }
+    }
+
+    /// A link over the text from `x1` to `x2` on a baseline; a target `#name` goes to a named destination.
+    package func layoutLink(_ target: String, x1: Double, x2: Double, baseline: Double, fontSize: Double, tag: PdfTag? = nil) {
+        operations.append { renderer, _ in renderer.addLinkAnnotation(target, x1, x2, baseline, fontSize, tag: tag) }
+    }
+
+    /// A named destination at a height from the top of the page.
+    package func layoutBookmark(_ name: String, y: Double) { bookmarks.append((name, y)) }
+
+    /// Clips what follows to a rectangle until `layoutEndClip`.
+    package func layoutBeginClip(x: Double, y: Double, width: Double, height: Double) {
+        operations.append { renderer, _ in renderer.beginClip(x, y, width, height) }
+    }
+
+    package func layoutEndClip() { operations.append { renderer, _ in renderer.endClip() } }
+
+    /// Moves what follows, links included, until `layoutEndTranslation`.
+    package func layoutBeginTranslation(dx: Double, dy: Double) {
+        operations.append { renderer, _ in renderer.beginTranslation(dx, dy) }
+    }
+
+    package func layoutEndTranslation() { operations.append { renderer, _ in renderer.endTranslation() } }
+
+    /// Starts drawings that are no content of the document (a margin box: a pagination of the page).
+    package func layoutBeginArtifact() { operations.append { renderer, _ in renderer.beginArtifact() } }
+
+    /// Ends what `layoutBeginArtifact` started.
+    package func layoutEndArtifact() { operations.append { renderer, _ in renderer.endArtifact() } }
+
+    /// Starts content of a structure element (the tagged PDF of the CSS layout); `key` places it among the element's kids.
+    package func layoutBeginTagged(_ tag: PdfTag, key: Int64) { operations.append { renderer, _ in renderer.beginTagged(tag, key) } }
+
+    /// Ends what `layoutBeginTagged` started.
+    package func layoutEndTagged() { operations.append { renderer, _ in renderer.endTagged() } }
 
     /// Graphics carry no content, so a tagged reader skips them.
     private func artifact(_ draw: @escaping (PdfPageRenderer) -> Void) {

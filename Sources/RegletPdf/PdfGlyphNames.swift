@@ -2,8 +2,8 @@ import Foundation
 
 /// Adobe glyph names to Unicode for fonts whose `/Encoding` lists `/Differences` (LaTeX and dvips output:
 /// ligatures, Greek letters, dashes, math symbols). A subset of the Adobe Glyph List; unknown names give `nil`.
-enum PdfGlyphNames {
-    static func toUnicode(_ name: String) -> String? {
+package enum PdfGlyphNames {
+    package static func toUnicode(_ name: String) -> String? {
         if let text = names[name] { return text }
         if name.count == 1 { return name }
         if name.hasPrefix("uni"), name.count >= 7,

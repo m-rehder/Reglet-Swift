@@ -1,0 +1,985 @@
+import Foundation
+import XCTest
+@testable import RegletCore
+@testable import RegletCss
+@testable import RegletImaging
+@testable import RegletPdf
+
+/// HTML to PDF with a CSS layout, step 10a (ADR-0053 phase 10, as .NET `CssChecks`): the pages are drawn by the
+/// rasterizer at 72 dpi, so a pixel is a point and the boxes are measured where CSS puts them.
+final class CssChecks: XCTestCase {
+    private static let square = "@page { size: 200pt 200pt; margin: 0 } body { margin: 0 }"
+
+    fileprivate struct Picture {
+        let image: PdfPageImage
+        let samples: [UInt8]
+
+        init(_ image: PdfPageImage) throws {
+            self.image = image
+            samples = try PdfPngDecoder.decode(image.png).samples
+        }
+
+        func isColor(_ x: Int, _ y: Int, _ r: Int, _ g: Int, _ b: Int, _ tolerance: Int = 8) -> Bool {
+            guard x >= 0, y >= 0, x < image.width, y < image.height else { return false }
+            let at = (y * image.width + x) * 3
+            return abs(Int(samples[at]) - r) <= tolerance && abs(Int(samples[at + 1]) - g) <= tolerance && abs(Int(samples[at + 2]) - b) <= tolerance
+        }
+    }
+
+    fileprivate func write(_ html: String, _ options: HtmlPdfOptions = .default) throws -> (pdf: [UInt8], result: WriteResult) {
+        var output: [UInt8] = []
+        let result = try HtmlPdfWriter.write(html, to: &output, options: options)
+        return (output, result)
+    }
+
+    fileprivate func page(_ pdf: [UInt8], _ number: Int = 1) throws -> Picture {
+        try Picture(PdfRasterizer.renderPage(pdf, pageNumber: number, options: PdfRasterOptions(resolution: 72)))
+    }
+
+    fileprivate func texts(_ pdf: [UInt8]) throws -> [String] { try PdfDocumentReader.readPageTexts(pdf) }
+
+    fileprivate func raw(_ pdf: [UInt8]) -> String { String(decoding: pdf, as: UTF8.self) }
+
+    fileprivate func count(_ text: String, _ part: String) -> Int { text.components(separatedBy: part).count - 1 }
+
+    private func firstY(_ picture: Picture, x: Int, from: Int = 0, to: Int = 200, _ r: Int, _ g: Int, _ b: Int) -> Int? {
+        (from..<to).first { picture.isColor(x, $0, r, g, b) }
+    }
+
+    func testWritesText() throws {
+        let (pdf, result) = try write("<!DOCTYPE html><html><head><title>A  test</title></head><body><h1>Heading</h1><p>Hello <b>bold</b> world.</p></body></html>")
+        let pages = try texts(pdf)
+        XCTAssertEqual(pages.count, 1)
+        XCTAssertTrue(pages[0].contains("Heading") && pages[0].contains("Hello bold world."), pages[0])
+        XCTAssertTrue(result.warnings.isEmpty, result.warnings.map(\.message).joined(separator: "; "))
+        XCTAssertTrue(raw(pdf).contains("(A test)"), "title from <title>")
+    }
+
+    func testDrawsTheBoxModel() throws {
+        let box = try page(write("<style>\(Self.square) div { margin: 10pt; padding: 10pt; border: 5pt solid blue; background: red; height: 20pt }</style><div></div>").pdf)
+
+        // Border box from 10 to 190 across and from 10 to 60 down (5 + 10 + 20 + 10 + 5).
+        XCTAssertTrue(box.isColor(5, 5, 255, 255, 255), "margin is white")
+        XCTAssertTrue(box.isColor(12, 30, 0, 0, 255), "left border blue")
+        XCTAssertTrue(box.isColor(100, 12, 0, 0, 255), "top border blue")
+        XCTAssertTrue(box.isColor(100, 57, 0, 0, 255), "bottom border blue")
+        XCTAssertTrue(box.isColor(20, 30, 255, 0, 0), "padding red")
+        XCTAssertTrue(box.isColor(100, 65, 255, 255, 255), "below the box white")
+
+        // Dashed and dotted borders leave gaps; a radius rounds the corner.
+        let dashed = try page(write("<style>\(Self.square) div { margin: 10pt; height: 20pt; border: 4pt dashed black }</style><div></div>").pdf)
+        let row = (14..<184).map { dashed.isColor($0, 12, 0, 0, 0, 60) }
+        XCTAssertTrue(row.contains(true) && row.contains(false), "dashed border has gaps")
+        let rounded = try page(write("<style>\(Self.square) div { margin: 10pt; height: 100pt; background: red; border-radius: 30pt }</style><div></div>").pdf)
+        XCTAssertTrue(rounded.isColor(12, 12, 255, 255, 255) && rounded.isColor(40, 60, 255, 0, 0), "rounded corner")
+    }
+
+    func testCollapsesMargins() throws {
+        // Siblings: 20 and 30 collapse to 30, so the second box starts at 10 + 30 = 40.
+        let siblings = try page(write("<style>\(Self.square) div { height: 10pt; background: red }</style>"
+            + "<div style='margin-bottom: 20pt'></div><div style='margin-top: 30pt'></div>").pdf)
+        XCTAssertTrue(siblings.isColor(100, 5, 255, 0, 0) && siblings.isColor(100, 25, 255, 255, 255), "first box and the gap")
+        let second = try XCTUnwrap(firstY(siblings, x: 100, from: 11, 255, 0, 0))
+        XCTAssertLessThanOrEqual(abs(second - 40), 1, "second box at 40")
+
+        // Parent and first child: the larger margin wins, outside the parent; a border keeps them apart.
+        let nested = try page(write("<style>\(Self.square)</style><div style='margin-top: 20pt; background: blue'><div style='margin-top: 30pt; height: 10pt; background: red'></div></div>").pdf)
+        let top = try XCTUnwrap((0..<200).first { !nested.isColor(100, $0, 255, 255, 255) })
+        XCTAssertTrue(abs(top - 30) <= 1 && nested.isColor(100, top + 2, 255, 0, 0), "parent and child collapse to 30, found \(top)")
+        let bordered = try page(write("<style>\(Self.square)</style><div style='margin-top: 20pt; border-top: 1pt solid blue'><div style='margin-top: 30pt; height: 10pt; background: red'></div></div>").pdf)
+        let red = try XCTUnwrap(firstY(bordered, x: 100, 255, 0, 0))
+        XCTAssertLessThanOrEqual(abs(red - 51), 1, "a border keeps the margins apart")
+
+        // An empty box lets the margins through.
+        let empty = try page(write("<style>\(Self.square) .box { height: 10pt; background: red }</style>"
+            + "<div class='box'></div><div style='margin: 15pt 0'></div><div class='box' style='margin-top: 25pt'></div>").pdf)
+        let after = try XCTUnwrap(firstY(empty, x: 100, from: 11, 255, 0, 0))
+        XCTAssertLessThanOrEqual(abs(after - 35), 1, "empty box collapses through")
+    }
+
+    func testCentresAndSizesBoxes() throws {
+        let box = try page(write("<style>\(Self.square) div { width: 100pt; height: 10pt; margin: 0 auto; background: red }</style><div></div>"
+            + "<p style='margin: 10pt 0 0; width: 50%; box-sizing: border-box; padding: 0 10pt; background: blue; height: 10pt'></p>"
+            + "<p style='margin: 10pt 0 0; max-width: 40pt; height: 10pt; background: green'></p>").pdf)
+        XCTAssertTrue(box.isColor(49, 5, 255, 255, 255) && box.isColor(51, 5, 255, 0, 0) && box.isColor(149, 5, 255, 0, 0) && box.isColor(151, 5, 255, 255, 255), "auto margins centre")
+        XCTAssertTrue(box.isColor(99, 25, 0, 0, 255) && box.isColor(101, 25, 255, 255, 255), "border-box width of 50 %")
+        XCTAssertTrue(box.isColor(39, 45, 0, 128, 0) && box.isColor(41, 45, 255, 255, 255), "max-width")
+    }
+
+    func testBreaksPages() throws {
+        let body = (1...80).map { "<p>Paragraph \($0)</p>" }.joined()
+        let pages = try texts(write(body).pdf)
+        XCTAssertGreaterThan(pages.count, 1)
+        XCTAssertTrue(pages.joined().contains("Paragraph 80") && pages.reduce(0) { $0 + count($1, "Paragraph ") } == 80, "every paragraph once")
+
+        let forced = try texts(write("<p>One</p><p style='page-break-before: always'>Two</p><h2 style='break-after: page'>Three</h2><p>Four</p>").pdf)
+        XCTAssertTrue(forced.count == 3 && forced[0].contains("One") && forced[1].contains("Two") && forced[1].contains("Three") && forced[2].contains("Four"),
+                      forced.joined(separator: " | "))
+
+        // A break after the last box leaves no empty page.
+        XCTAssertEqual(try texts(write("<p style='page-break-after: always'>Only</p>").pdf).count, 1)
+
+        // The background of a box that breaks is drawn on both pages, its top border only on the first.
+        let sliced = try write("<style>\(Self.square)</style><div style='height: 300pt; background: red; border-top: 4pt solid blue'></div>").pdf
+        XCTAssertTrue(try page(sliced, 1).isColor(100, 2, 0, 0, 255) && page(sliced, 1).isColor(100, 150, 255, 0, 0), "first slice")
+        XCTAssertTrue(try page(sliced, 2).isColor(100, 2, 255, 0, 0) && page(sliced, 2).isColor(100, 110, 255, 255, 255), "second slice without top border")
+    }
+
+    func testKeepsOrphansAndWidows() throws {
+        // A page of 10 lines of 18 pt: a spacer leaves room for one line, so a paragraph of three lines moves whole (orphans 2).
+        let lines = (1...3).map { "Line \($0)" }.joined(separator: "<br>")
+        let html = "<style>@page { size: 300pt 180pt; margin: 0 } body { margin: 0; line-height: 18pt; font-size: 12pt } p { margin: 0 }</style>"
+            + "<div style='height: 162pt'></div><p>" + lines + "</p>"
+        let moved = try texts(write(html).pdf)
+        XCTAssertTrue(moved.count == 2 && !moved[0].contains("Line"), "orphans: the paragraph moves whole")
+
+        // Room for two lines of four: widows 2 leaves two for the next page; orphans and widows of 1 fill the page.
+        let four = (1...4).map { "Line \($0)" }.joined(separator: "<br>")
+        let shorter = html.replacingOccurrences(of: "height: 162pt", with: "height: 126pt").replacingOccurrences(of: lines, with: four)
+        let widows = try texts(write(shorter).pdf)
+        XCTAssertTrue(widows.count == 2 && count(widows[0], "Line") == 2 && count(widows[1], "Line") == 2, widows.joined(separator: " | "))
+        let single = try texts(write(shorter.replacingOccurrences(of: "p { margin: 0 }", with: "p { margin: 0; orphans: 1; widows: 1 }")).pdf)
+        XCTAssertEqual(count(single[0], "Line"), 3, single.joined(separator: " | "))
+    }
+
+    func testAvoidsBreaksInside() throws {
+        let html = "<style>\(Self.square)</style><div style='height: 150pt'></div><div style='break-inside: avoid; height: 100pt; background: red'></div>"
+        let pdf = try write(html).pdf
+        XCTAssertTrue(try page(pdf, 1).isColor(100, 170, 255, 255, 255) && page(pdf, 2).isColor(100, 50, 255, 0, 0), "the box moves to the next page whole")
+        let splits = try write(html.replacingOccurrences(of: "break-inside: avoid; ", with: "")).pdf
+        XCTAssertTrue(try page(splits, 1).isColor(100, 170, 255, 0, 0), "without avoid it breaks")
+    }
+
+    func testDrawsListMarkers() throws {
+        let text = try texts(write("<ol start='3'><li>Three</li><li>Four</li><li value='10'>Ten</li></ol><ol type='a'><li>A</li><li>B</li></ol>"
+            + "<ol style='list-style-type: upper-roman'><li>I</li><li>II</li></ol><ul><li>Bullet</li></ul>").pdf)[0]
+        for marker in ["3.", "4.", "10.", "a.", "b.", "I.", "II."] { XCTAssertTrue(text.contains(marker), "marker \(marker) in \(text)") }
+
+        // The bullet is a filled circle left of the text.
+        let bullet = try page(write("<style>\(Self.square) ul { margin: 0; padding-left: 40pt; font-size: 20pt }</style><ul><li>X</li></ul>").pdf)
+        XCTAssertTrue((0..<40).contains { x in (0..<40).contains { bullet.isColor(x, $0, 0, 0, 0, 40) } }, "bullet drawn in front of the item")
+    }
+
+    func testAlignsAndWrapsText() throws {
+        let word = "<span style='background: black; color: black'>MMMM</span>"
+        let centre = try page(write("<style>\(Self.square) p { margin: 0; text-align: center; font-size: 20pt }</style><p>\(word)</p>").pdf)
+        let black = (0..<200).filter { centre.isColor($0, 10, 0, 0, 0, 30) }
+        XCTAssertTrue(!black.isEmpty && abs(Double(black[0] + black[black.count - 1]) / 2 - 100) < 3, "centred")
+        let right = try page(write("<style>\(Self.square) p { margin: 0; text-align: right; font-size: 20pt }</style><p>\(word)</p>").pdf)
+        XCTAssertGreaterThanOrEqual((0..<200).filter { right.isColor($0, 10, 0, 0, 0, 30) }.max() ?? 0, 197, "right aligned")
+
+        // A long text wraps into several lines inside the width; pre keeps its lines.
+        let wrapped = try texts(write("<p style='width: 100pt'>" + Array(repeating: "word", count: 40).joined(separator: " ") + "</p><pre>a  b\nc</pre>").pdf)[0]
+        XCTAssertGreaterThan(wrapped.split(separator: "\n").filter { $0.contains("word") }.count, 5, "wrapped into lines")
+        XCTAssertTrue(wrapped.contains("a  b") || wrapped.contains("a b"), "pre text")
+
+        // The words carry a black background (the rasterizer may lack the standard fonts' outlines).
+        let justified = try page(write("<style>\(Self.square) p { margin: 0; text-align: justify; font-size: 10pt }</style><p>"
+            + Array(repeating: "<span style='background: black'>aa</span>", count: 60).joined(separator: " ") + "</p>").pdf)
+        XCTAssertGreaterThanOrEqual((0..<200).filter { justified.isColor($0, 6, 0, 0, 0, 30) }.max() ?? -1, 195, "justified line reaches the right edge")
+    }
+
+    func testDrawsInlineBackgroundsAndLinks() throws {
+        let pdf = try write("<style>\(Self.square) p { margin: 0; font-size: 20pt }</style><p>xx <mark>marked</mark> <a href='https://example.com/'>link</a> <a href='#end'>in</a></p><p id='end'>End</p>").pdf
+        let picture = try page(pdf)
+        XCTAssertTrue((0..<200).contains { picture.isColor($0, 10, 255, 255, 0) }, "mark has a yellow background")
+        XCTAssertTrue(raw(pdf).contains("https://example.com/"), "link annotation")
+        XCTAssertTrue(raw(pdf).contains("/Dest (end)") && raw(pdf).contains("/Names"), "internal link to a named destination")
+        XCTAssertFalse(try raw(write("<a href='javascript:alert(1)'>x</a>").pdf).contains("javascript"), "unsafe link left out")
+    }
+
+    private func redPng() throws -> String {
+        var pixels = [UInt8](repeating: 0, count: 4 * 4 * 4)
+        for i in 0..<16 {
+            pixels[i * 4] = 255
+            pixels[i * 4 + 3] = 255
+        }
+        return Data(try PngEncoder.encode(width: 4, height: 4, rgba: pixels, alpha: false)).base64EncodedString()
+    }
+
+    func testDrawsImages() throws {
+        let png = try redPng()
+        let (pdf, result) = try write("<style>\(Self.square)</style><img src='data:image/png;base64,\(png)' style='width: 50pt'><img style='display: block; margin: 0 auto; width: 20pt' src='data:image/png;base64,\(png)'>")
+        let picture = try page(pdf)
+        XCTAssertTrue(picture.isColor(25, 25, 255, 0, 0) && picture.isColor(55, 25, 255, 255, 255), "inline image of 50 pt")
+        let below = try XCTUnwrap(firstY(picture, x: 100, from: 50, 255, 0, 0))
+        XCTAssertTrue(picture.isColor(91, below + 5, 255, 0, 0) && picture.isColor(88, below + 5, 255, 255, 255), "block image centred")
+        XCTAssertTrue(result.warnings.isEmpty, "no warnings")
+        let (missing, missingResult) = try write("<img src='https://example.com/a.png' alt='Alt text'>")
+        XCTAssertTrue(try texts(missing)[0].contains("Alt text") && missingResult.warnings.contains { $0.message.contains("data: URI") }, "remote image: alt text and a warning")
+    }
+
+    func testReadsPageRules() throws {
+        let a5 = try page(write("<style>@page { size: A5 landscape; margin: 1cm }</style><p>x</p>").pdf)
+        XCTAssertTrue(abs(a5.image.width - 595) <= 1 && abs(a5.image.height - 420) <= 1, "A5 landscape, got \(a5.image.width)x\(a5.image.height)")
+        XCTAssertEqual(try page(write("<p>x</p>", HtmlPdfOptions(pageSize: .letter)).pdf).image.width, 612, "options give the paper")
+        XCTAssertLessThanOrEqual(abs(try page(write("<style>@page { size: 100mm 50mm }</style><p>x</p>").pdf).image.width - 283), 1, "two lengths")
+    }
+
+    func testReportsWhatItLeavesOut() throws {
+        let result = try write("<span style='display: flex'>a</span><div style='float: left'>f</div><span style='position: relative'>p</span><input>").result
+        let messages = result.warnings.map(\.message).joined(separator: "; ")
+        XCTAssertTrue(messages.contains("'flex'") && !messages.contains("float") && messages.contains("relatively positioned inline") && messages.contains("<input>"), messages)
+        XCTAssertEqual(result.warnings.count, Set(result.warnings).count, "each warning once")
+    }
+
+    func testResistsHostileInput() throws {
+        let deep = String(repeating: "<div style='margin: 1px; padding: 1px; border: 1px solid'>", count: 400) + "x"
+        XCTAssertTrue(try texts(write(deep).pdf).joined().contains("x"), "deep nesting")
+        for hostile in [
+            "<p style='font-size: 1e308px; margin: -1e308px; width: 1e308px; line-height: 1e308'>x</p>",
+            "<p style='width: -50px; padding: -3px; border-width: -2px; font: ; margin: auto auto auto auto auto'>x</p>",
+            "<style>@page { size: 0 0; margin: 900cm } @page :first { margin: 0 } @page { @top-center { content: 'x' } }</style><p>x</p>",
+            "<div style='height: 1e9px'></div><p>after</p>",
+        ] {
+            do { _ = try write(hostile) } catch RegletError.validation { /* Too many pages is a valid answer to a hostile size. */ }
+        }
+
+        var random = CssRandom(53)
+        let pieces = ["<p>", "</p>", "<div style='", "'>", "</div>", "<ul><li>", "<br>", "margin:", "-1e9px", "auto;", "border:3px dashed red;",
+                      "page-break-before:always;", "break-inside:avoid;", "height:900pt;", "<img src='data:image/png;base64,AAAA'>", "text", " ", "&amp;", "<b>", "</b>", "@page{size:a3}"]
+        let start = Date()
+        for _ in 0..<300 {
+            var html = ""
+            for _ in 0..<random.next(1, 60) { html += pieces[random.next(0, pieces.count)] }
+            do { _ = try write(html) } catch RegletError.validation {}
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 120, "fuzzing stays fast")
+
+        // Many pages of breaks: bounded and fast.
+        XCTAssertEqual(try texts(write(String(repeating: "<p style='break-before: page'>x</p>", count: 2000)).pdf).count, 2000)
+    }
+
+    /// The findings of the audit of step 10a, each with the input that showed it.
+    func testKeepsAuditCases() throws {
+        // An empty element with an id after a forced break: its destination is on the new page.
+        XCTAssertEqual(try texts(write("<p>a</p><div id='x' style='break-before: page'></div>").pdf).count, 2)
+
+        // A JPEG header claiming 65535 × 65535 pixels is left out with a warning.
+        let jpeg: [UInt8] = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9]
+        let huge = try write("<img src='data:image/jpeg;base64,\(Data(jpeg).base64EncodedString())'>").result
+        XCTAssertTrue(huge.warnings.contains { $0.message.contains("pixel limit") }, "huge image reported")
+
+        // Nested percentages stay finite.
+        let nested = String(repeating: "<div style='width: 100000%'>", count: 110) + "<div style='width: 50%; margin: 0 auto; background: red'>hello</div>"
+        let rawPdf = String(decoding: try write(nested).pdf, as: Unicode.ASCII.self)
+        XCTAssertFalse(rawPdf.contains(" nan") || rawPdf.contains(" inf") || rawPdf.contains("-inf"), "no NaN or Infinity in the PDF")
+
+        // Many distinct warnings and many spans on one line stay linear.
+        let start = Date()
+        _ = try write((0..<40_000).map { "<i style='display:x\($0)'>a</i>" }.joined())
+        _ = try write("<p style='white-space: nowrap'>" + (0..<40_000).map { "<span id='a\($0)'>a</span> " }.joined() + "</p>")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "linear warnings and spans")
+
+        // The first line is narrower by the text indent: the indent stays empty.
+        let indent = try page(write("<style>\(Self.square) p { margin: 0; text-indent: 50pt; font-size: 10pt }</style><p>"
+            + Array(repeating: "<span style='background: black'>aa</span>", count: 40).joined(separator: " ") + "</p>").pdf)
+        XCTAssertTrue((0..<49).allSatisfy { !indent.isColor($0, 6, 0, 0, 0, 30) }, "the indent stays empty")
+
+        // A link inside sup is raised with it.
+        let sup = try page(write("<style>\(Self.square) p { margin: 0; font-size: 30pt; line-height: 60pt }</style><p>x<sup><a href='#n' style='background: black; color: black'>1</a></sup><span style='background: blue'>y</span></p>").pdf)
+        let linkTop = try XCTUnwrap((0..<60).first { y in (0..<200).contains { sup.isColor($0, y, 0, 0, 0, 30) } })
+        let blueTop = try XCTUnwrap((0..<60).first { y in (0..<200).contains { sup.isColor($0, y, 0, 0, 255, 30) } })
+        XCTAssertLessThan(linkTop + 3, blueTop, "the link in sup stands higher")
+
+        // The font shorthand with a numeric weight.
+        XCTAssertTrue(try raw(write("<p style='font: 700 14px/1.4 Arial'>Bold</p>").pdf).contains("Helvetica-Bold"), "font: 700 is bold")
+
+        // One auto margin never pushes a box off the paper.
+        XCTAssertTrue(try page(write("<style>\(Self.square)</style><div style='width: 400pt; margin-left: auto; height: 10pt; background: red'></div>").pdf).isColor(2, 5, 255, 0, 0))
+
+        // A later sibling's background does not cover earlier text: all backgrounds come first.
+        let order = try page(write("<style>\(Self.square) p { margin: 0; font-size: 20pt }</style><p><span style='background: black'>Hello</span></p><div style='margin-top: -20pt; height: 20pt; background: yellow'></div>").pdf)
+        XCTAssertTrue((0..<100).contains { order.isColor($0, 10, 0, 0, 0, 30) }, "the inline background stays visible over the later block")
+
+        // Each list item's marker is drawn, also when an item starts with another list.
+        let markers = try texts(write("<ol><li><ol><li>x</li></ol></li></ol>").pdf)[0]
+        XCTAssertEqual(count(markers, "1."), 2, markers)
+
+        // A transparent border keeps its room.
+        let transparent = try page(write("<style>\(Self.square)</style><div style='border: 20pt solid transparent; height: 10pt; background: red'></div>").pdf)
+        XCTAssertTrue(transparent.isColor(10, 30, 255, 0, 0) && transparent.isColor(30, 30, 255, 0, 0), "background under a transparent border")
+        let shifted = try page(write("<style>\(Self.square)</style><div style='border: 20pt solid transparent'><div style='height: 10pt; background: blue'></div></div>").pdf)
+        XCTAssertTrue(shifted.isColor(30, 25, 0, 0, 255) && shifted.isColor(10, 25, 255, 255, 255), "content inside the transparent border")
+
+        // A picture taller than the page area fits it.
+        let tall = try write("<style>\(Self.square)</style><img style='display: block; height: 2000px' src='data:image/png;base64,\(redPng())'>").pdf
+        XCTAssertTrue(try texts(tall).count == 1 && page(tall).isColor(5, 195, 255, 0, 0), "a tall picture is scaled to the page")
+
+        // Word spacing: the text of the runs after widened spaces is there.
+        let spaced = try texts(write("<p style='word-spacing: 20px'>a b c</p>").pdf)[0]
+        XCTAssertTrue(spaced.contains("a") && spaced.contains("c"), "word spacing text")
+    }
+}
+
+extension CssChecks {
+    private func ink(_ picture: Picture, _ r: Int, _ g: Int, _ b: Int, x: Range<Int>, y: Int) -> [Int] {
+        x.filter { picture.isColor($0, y, r, g, b) }
+    }
+
+    /// Step 10b: tables in the separated and the collapsing model, widths, spans, alignment and captions.
+    func testLaysOutTables() throws {
+        let cell = "padding: 0; height: 20pt"
+        let square = "@page { size: 200pt 200pt; margin: 0 } body { margin: 0 }"
+
+        // Separated: the spacing stands around every cell; widths as given.
+        let separated = try page(write("<style>\(square)</style><table style='border-spacing: 10pt'><tr>"
+            + "<td style='\(cell); width: 50pt; background: red'></td><td style='\(cell); width: 30pt; background: blue'></td></tr></table>").pdf)
+        XCTAssertTrue(separated.isColor(5, 20, 255, 255, 255) && separated.isColor(12, 20, 255, 0, 0) && separated.isColor(58, 20, 255, 0, 0), "first cell from 10 to 60")
+        XCTAssertTrue(separated.isColor(65, 20, 255, 255, 255) && separated.isColor(72, 20, 0, 0, 255), "second cell from 70")
+        XCTAssertTrue(separated.isColor(98, 20, 0, 0, 255) && separated.isColor(103, 20, 255, 255, 255), "second cell to 100")
+        XCTAssertTrue(separated.isColor(30, 8, 255, 255, 255) && separated.isColor(30, 12, 255, 0, 0) && separated.isColor(30, 32, 255, 255, 255), "cells from 10 to 30 down")
+
+        // Collapsing: the wider border wins the shared edge, centred on the grid line (1 + 50 + 1 + 3 = 55).
+        let collapsed = try page(write("<style>\(square)</style><table style='border-collapse: collapse'><tr>"
+            + "<td style='\(cell); width: 50pt; border: 2pt solid red'></td><td style='\(cell); width: 50pt; border: 2pt solid red; border-left: 6pt solid black'></td></tr></table>").pdf)
+        XCTAssertTrue(collapsed.isColor(53, 10, 0, 0, 0) && collapsed.isColor(57, 10, 0, 0, 0) && !collapsed.isColor(50, 10, 0, 0, 0, 30), "the wider border wins")
+        XCTAssertTrue(collapsed.isColor(0, 10, 255, 0, 0) && collapsed.isColor(30, 0, 255, 0, 0), "outer borders red")
+
+        // A hidden border hides the edge it meets.
+        let hidden = try page(write("<style>\(square)</style><table style='border-collapse: collapse'><tr>"
+            + "<td style='\(cell); width: 50pt; border: 4pt solid black; border-right-style: hidden'></td><td style='\(cell); width: 50pt; border: 4pt solid black'></td></tr></table>").pdf)
+        XCTAssertTrue(!hidden.isColor(52, 12, 0, 0, 0, 30) && hidden.isColor(30, 1, 0, 0, 0, 30), "hidden wins the shared edge")
+
+        // Automatic widths: a long text takes the room a short one does not need; a percentage is kept.
+        let words = Array(repeating: "word", count: 30).joined(separator: " ")
+        let auto = try page(write("<style>\(square) table { width: 100%; border-spacing: 0 } td { padding: 0 }</style><table><tr>"
+            + "<td style='background: red'>a</td><td>\(words)</td></tr></table>").pdf)
+        let red = ink(auto, 255, 0, 0, x: 0..<200, y: 5).count
+        XCTAssertTrue(red > 0 && red < 40, "the short column stays narrow: \(red)")
+        let percent = try page(write("<style>\(square) table { width: 200pt; border-spacing: 0 } td { padding: 0; height: 10pt }</style><table><tr>"
+            + "<td style='width: 25%; background: red'></td><td>\(words)</td></tr></table>").pdf)
+        XCTAssertTrue(percent.isColor(48, 5, 255, 0, 0) && !percent.isColor(53, 5, 255, 0, 0), "25 % of 200 pt")
+
+        // Fixed layout: the first row decides, the other columns share what is left.
+        let fixedLayout = try page(write("<style>\(square) table { table-layout: fixed; width: 200pt; border-spacing: 0 } td { padding: 0; height: 10pt }</style><table><tr>"
+            + "<td style='width: 50pt; background: red'></td><td style='background: blue'></td><td style='background: lime'></td></tr>"
+            + "<tr><td></td><td>" + String(repeating: "W", count: 200) + "</td><td></td></tr></table>").pdf)
+        XCTAssertTrue(fixedLayout.isColor(48, 5, 255, 0, 0) && fixedLayout.isColor(52, 5, 0, 0, 255) && fixedLayout.isColor(130, 5, 0, 255, 0), "fixed: 50, 75, 75")
+
+        // Spans: a cell over two rows covers both, one over two columns both columns; cells without a row share one.
+        let spans = try page(write("<style>\(square) table { border-spacing: 0 } td { padding: 0; height: 20pt; width: 40pt }</style><table>"
+            + "<tr><td rowspan='2' style='background: red'></td><td></td><td></td></tr><tr><td colspan='2' style='background: blue'></td></tr></table>").pdf)
+        XCTAssertTrue(spans.isColor(20, 35, 255, 0, 0) && spans.isColor(50, 35, 0, 0, 255), "rowspan")
+        XCTAssertTrue(spans.isColor(110, 35, 0, 0, 255) && spans.isColor(50, 10, 255, 255, 255), "colspan")
+        let anonymous = try page(write("<style>\(square)</style><table style='border-spacing: 0'><td style='padding: 0; width: 20pt; height: 10pt; background: red'></td>"
+            + "<td style='padding: 0; width: 20pt; height: 10pt; background: blue'></td></table>").pdf)
+        XCTAssertTrue(anonymous.isColor(5, 5, 255, 0, 0) && anonymous.isColor(25, 5, 0, 0, 255), "cells without a row share an anonymous one")
+
+        // Vertical alignment: middle by default, bottom on request.
+        let aligned = try page(write("<style>\(square) table { border-spacing: 0 } td { padding: 0; width: 45pt } span { background: black; color: black; font-size: 10pt }</style><table><tr>"
+            + "<td style='height: 90pt'></td><td><span>m</span></td><td style='vertical-align: bottom'><span>b</span></td><td style='vertical-align: top'><span>t</span></td></tr></table>").pdf)
+        func inkTop(_ left: Int) -> Int {
+            (left..<(left + 30)).compactMap { x in (0..<100).first { aligned.isColor(x + 2, $0, 0, 0, 0, 30) } }.min() ?? -1
+        }
+        let (middle, bottom, top) = (inkTop(45), inkTop(90), inkTop(135))
+        XCTAssertTrue(top >= 0 && top < 5 && middle > 35 && middle < 50 && bottom > 75, "top \(top), middle \(middle), bottom \(bottom)")
+
+        // A cell spanning two rows stands in the middle of both.
+        let spanned = try page(write("<style>\(square) table { border-spacing: 0 } td { padding: 0; width: 40pt } span { background: black; color: black; font-size: 10pt }</style><table>"
+            + "<tr><td rowspan='2'><span>m</span></td><td style='height: 40pt'></td></tr><tr><td style='height: 40pt'></td></tr></table>").pdf)
+        let spannedTop = (0..<80).first { y in (0..<40).contains { spanned.isColor($0, y, 0, 0, 0, 30) } } ?? -1
+        XCTAssertTrue(spannedTop > 30 && spannedTop < 40, "rowspan cell in the middle: \(spannedTop)")
+
+        // Captions above and below; empty cells hidden on request; the border attribute draws grey borders.
+        let captions = try texts(write("<table><caption>Above</caption><tr><td>Cell</td></tr></table><table style='caption-side: bottom'><caption>Below</caption><tr><td>Second</td></tr></table>").pdf)[0]
+        let above = try XCTUnwrap(captions.range(of: "Above")).lowerBound, cellText = try XCTUnwrap(captions.range(of: "Cell")).lowerBound
+        let second = try XCTUnwrap(captions.range(of: "Second")).lowerBound, below = try XCTUnwrap(captions.range(of: "Below")).lowerBound
+        XCTAssertTrue(above < cellText && second < below, captions)
+        let empty = try page(write("<style>\(square) td { width: 40pt; height: 20pt; background: red }</style><table style='empty-cells: hide'><tr><td></td><td>x</td></tr></table>").pdf)
+        XCTAssertTrue(!empty.isColor(20, 12, 255, 0, 0) && !ink(empty, 255, 0, 0, x: 40..<100, y: 12).isEmpty, "empty cell not drawn")
+        let attributes = try page(write("<style>\(square)</style><table border='1' cellpadding='10' cellspacing='0'><tr><td>x</td></tr></table>").pdf)
+        XCTAssertTrue((0..<20).contains { attributes.isColor($0, 15, 128, 128, 128, 40) }, "border attribute draws grey")
+
+        // Rows, groups and columns paint under the cells; a nested table is measured with its content.
+        let layers = try page(write("<style>\(square) table { border-spacing: 0 } td { padding: 0; width: 40pt; height: 20pt }</style><table><col style='background: lime'><col>"
+            + "<tr style='background: blue'><td></td><td></td></tr><tr><td></td><td style='background: red'></td></tr></table>").pdf)
+        XCTAssertTrue(layers.isColor(20, 10, 0, 0, 255) && layers.isColor(20, 30, 0, 255, 0), "row over column")
+        XCTAssertTrue(layers.isColor(60, 30, 255, 0, 0) && layers.isColor(60, 10, 0, 0, 255), "cell and row")
+        let nested = try texts(write("<table><tr><td><table><tr><td>inner one</td><td>inner two</td></tr></table></td><td>outer</td></tr></table>").pdf)[0]
+        XCTAssertTrue(nested.contains("inner one inner two outer"), "nested table on one line: \(nested)")
+    }
+
+    /// Step 10b over pages: rows move whole, the header repeats, the first row takes the header with it.
+    func testBreaksTablesOverPages() throws {
+        let rows = (1...60).map { "<tr><td>Row \($0)</td><td>\($0 % 7 == 0 ? "two<br>lines" : "one")</td></tr>" }.joined()
+        let html = "<style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0; font-size: 10pt }</style>"
+            + "<table><thead><tr><th>Head</th><th>Note</th></tr></thead><tbody>" + rows + "</tbody></table>"
+        let pages = try texts(write(html).pdf)
+        XCTAssertGreaterThan(pages.count, 3)
+        XCTAssertTrue(pages.allSatisfy { $0.contains("Head") }, "the header on every page")
+        let seen = pages.joined(separator: "\n")
+        for i in 1...60 {
+            let matches = try NSRegularExpression(pattern: "Row \(i)(?![0-9])").numberOfMatches(in: seen, range: NSRange(seen.startIndex..., in: seen))
+            XCTAssertEqual(matches, 1, "row \(i) once")
+        }
+        XCTAssertTrue(pages.allSatisfy { count($0, "two") == count($0, "lines") }, "a row of two lines stays on one page")
+
+        // A row that fits moves whole.
+        let moved = try write("<style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0 }</style><div style='height: 170pt'></div>"
+            + "<table style='border-spacing: 0'><tr><td style='height: 50pt; background: red; padding: 0; width: 50pt'></td></tr></table>").pdf
+        XCTAssertTrue(try page(moved, 1).isColor(20, 185, 255, 255, 255) && page(moved, 2).isColor(20, 20, 255, 0, 0), "the row moves to the next page")
+
+        // A header with room for itself only goes along with the first row.
+        let lonely = try texts(write("<style>@page { size: 200pt 200pt; margin: 0 } body { margin: 0; font-size: 10pt }</style><div style='height: 175pt'></div>"
+            + "<table><thead><tr><th>Head</th></tr></thead><tbody><tr><td>First</td></tr></tbody></table>").pdf)
+        XCTAssertTrue(lonely.count == 2 && !lonely[0].contains("Head") && lonely[1].contains("Head"), lonely.joined(separator: " | "))
+
+        // A row taller than a page breaks inside its cells.
+        let tall = try texts(write("<style>@page { size: 200pt 200pt; margin: 0 }</style><table><tr><td>" + (1...40).map { "Line \($0)" }.joined(separator: "<br>") + "</td></tr></table>").pdf)
+        XCTAssertTrue(tall.count >= 2 && count(tall.joined(), "Line ") == 40, "a tall row breaks")
+    }
+
+    func testResistsHostileTables() throws {
+        for hostile in [
+            "<table>" + String(repeating: "<tr><td colspan='5000' rowspan='0'>x</td><td rowspan='99999'>y</td></tr>", count: 50) + "</table>",
+            String(repeating: "<table><tr><td>", count: 60) + "deep",
+            "<table style='width: -5px; border-spacing: -3px 1e9px; table-layout: fixed'><col span='0'><col span='99999' style='width: 1e9px'><tr><td style='width: 300%'>a</td></tr></table>",
+            "<table><caption><table><caption>x</caption></table></caption><tfoot><tr><td>f</td></tr></tfoot><thead><tr><td>h</td></tr></thead></table>",
+            "<tr><td>outside</td></tr><td>cell</td><caption>c</caption>",
+            "<table border='999999999' cellpadding='-4' cellspacing='abc'><tr><td nowrap valign='middle' align='right'>x</td></tr></table>",
+        ] {
+            do { _ = try write(hostile) } catch RegletError.validation { /* A table too large is a valid answer. */ }
+        }
+
+        var random = CssRandom(77)
+        let pieces = ["<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>", "<th>", "<thead>", "</thead>", "<tbody>", "<tfoot>", "<caption>",
+                      "<td rowspan='3'>", "<td colspan='4'>", "<col span='2'>", "<colgroup>", "text", " ", "<p>", "</p>", "<div style='height: 300pt'>", "</div>",
+                      "<table style='border-collapse: collapse; border: 3px double red'>", "<td style='vertical-align: middle; height: 50pt'>"]
+        var start = Date()
+        for _ in 0..<300 {
+            var html = ""
+            for _ in 0..<random.next(1, 80) { html += pieces[random.next(0, pieces.count)] }
+            do { _ = try write(html) } catch RegletError.validation {}
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 120, "table fuzzing stays fast")
+
+        // Nested tables whose cells are aligned in the middle: each level is not laid out again for every level around it.
+        start = Date()
+        _ = try write(String(repeating: "<table><tr><td>x<br>y</td><td>", count: 40) + "deep")
+        _ = try write(String(repeating: "<table><tr><td>" + (0..<20).map(String.init).joined(separator: "<br>") + "</td><td>", count: 40) + "deep")
+        _ = try write("<style>@page { size: 200pt 200pt; margin: 0 }</style>" + String(repeating: "<table><tr><td><div style='height: 150pt'></div></td></tr><tr><td>", count: 30) + "deep")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "nested tables stay fast")
+
+        // A large table stays fast.
+        start = Date()
+        let big = "<table>" + (0..<3000).map { "<tr><td>\($0)</td><td>Name \($0)</td><td>\($0 * 3)</td></tr>" }.joined() + "</table>"
+        XCTAssertGreaterThan(try texts(write(big).pdf).count, 10)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "3000 rows")
+    }
+}
+
+extension CssChecks {
+    /// The findings of the audit of step 10b, each with the input that showed it.
+    func testLaysOutFloats() throws {
+        let square = Self.square
+        let black = "background: black; color: black"
+
+        // A left float: the text stands to its right, then under it once it ends.
+        let left = try page(write("<style>\(square) p { margin: 0; font-size: 10pt; line-height: 10pt } span { \(black) }</style>"
+            + "<p><span style='float: left; display: block; width: 50pt; height: 30pt; \(black)'></span><span>x</span><br><span>x</span><br><span>x</span><br><span>x</span></p>").pdf)
+        XCTAssertTrue(left.isColor(25, 15, 0, 0, 0) && !left.isColor(25, 35, 0, 0, 0, 30), "the float stands at the top left")
+        XCTAssertTrue((50..<62).contains { left.isColor($0, 5, 0, 0, 0, 60) }, "the first line beside the float")
+        XCTAssertTrue((0..<10).contains { left.isColor($0, 35, 0, 0, 0, 60) }, "the fourth line under the float")
+
+        // A right float stands at the right edge; clear moves a block below it.
+        let right = try page(write("<style>\(square)</style><div style='float: right; width: 40pt; height: 40pt; \(black)'></div><div style='clear: right; height: 10pt; \(black)'></div>").pdf)
+        XCTAssertTrue(right.isColor(180, 20, 0, 0, 0) && !right.isColor(150, 20, 0, 0, 0), "a right float")
+        XCTAssertTrue(right.isColor(10, 45, 0, 0, 0) && !right.isColor(10, 20, 0, 0, 0), "clear moves below it")
+
+        // A box with its own context stands beside the float; a context holds its floats.
+        let beside = try page(write("<style>\(square)</style><div style='float: left; width: 50pt; height: 50pt; background: red'></div><div style='overflow: hidden; height: 20pt; \(black)'></div>").pdf)
+        XCTAssertTrue(beside.isColor(100, 10, 0, 0, 0) && beside.isColor(25, 10, 255, 0, 0), "a box with overflow hidden stands beside the float")
+        let holds = try page(write("<style>\(square)</style><div style='display: flow-root; \(black)'><div style='float: left; width: 30pt; height: 60pt; background: red'></div></div>").pdf)
+        XCTAssertTrue(holds.isColor(100, 50, 0, 0, 0), "flow-root holds its float")
+        let spills = try page(write("<style>\(square)</style><div style='\(black)'><div style='float: left; width: 30pt; height: 60pt; background: red'></div></div>").pdf)
+        XCTAssertFalse(spills.isColor(100, 50, 0, 0, 0), "a plain block does not hold its float")
+
+        // Floats stack beside each other and paint above the backgrounds of the flow.
+        let two = try page(write("<style>\(square)</style><div style='float: left; width: 30pt; height: 30pt; background: red'></div><div style='float: left; width: 30pt; height: 30pt; background: blue'></div><div style='height: 50pt; background: lime'></div>").pdf)
+        XCTAssertTrue(two.isColor(15, 15, 255, 0, 0) && two.isColor(45, 15, 0, 0, 255) && two.isColor(100, 15, 0, 255, 0), "floats side by side, above the flow")
+
+        // An inline-block stands on the line; a shrink-to-fit inline-block is as wide as its content.
+        let inline = try page(write("<style>\(square) p { margin: 0; font-size: 10pt }</style><p>ab<span style='display: inline-block; width: 30pt; height: 20pt; \(black)'></span>cd</p>").pdf)
+        let inlineLeft = (0..<200).first { inline.isColor($0, 15, 0, 0, 0) } ?? -1
+        XCTAssertTrue(inlineLeft > 5 && inlineLeft < 20 && inline.isColor(inlineLeft + 28, 15, 0, 0, 0) && !inline.isColor(inlineLeft + 33, 15, 0, 0, 0), "an inline-block on the line: \(inlineLeft)")
+        let words = try texts(write("<p>one <span style='display: inline-block'>two</span> three</p>").pdf)
+        XCTAssertTrue(words[0].contains("one") && words[0].contains("two") && words[0].contains("three"), "inline-block text on the line")
+
+        // An inline table stands on the line between the words.
+        let inlineTable = try texts(write("<div>before <table style='display: inline-table'><tr><td>cell</td></tr></table> after</div>").pdf)[0]
+        XCTAssertTrue(inlineTable.contains("before") && !inlineTable.contains("before\ncell"), "inline table: \(inlineTable)")
+        let tableLine = try page(write("<style>\(square) p { margin: 0 }</style><p><span style='\(black)'>xx</span><span style='display: inline-table; border-spacing: 0'><span style='display: table-cell; width: 20pt; height: 20pt; \(black)'></span></span></p>").pdf)
+        let tableX = (0..<200).first { tableLine.isColor($0, 3, 0, 0, 0) } ?? -1
+        XCTAssertTrue(tableX > 5 && tableX < 30, "inline table beside the text: \(tableX)")
+
+        // align on img and table floats; br clear moves below the floats.
+        let aligned = try page(write("<style>\(square)</style><table align='right' style='border-spacing: 0'><tr><td style='padding: 0; width: 40pt; height: 40pt; \(black)'></td></tr></table><p style='margin: 0'>x<br clear='all'><span style='display: inline-block; width: 10pt; height: 10pt; \(black)'></span></p>").pdf)
+        XCTAssertTrue(aligned.isColor(180, 20, 0, 0, 0) && aligned.isColor(5, 45, 0, 0, 0) && !aligned.isColor(5, 30, 0, 0, 0, 60), "table align right floats; br clear")
+
+        // A float between paragraphs stands at the top of the next one; the margins between them do not add up.
+        let between = try page(write("<style>\(square) p { margin: 20pt 0; height: 10pt; \(black) }</style><p></p><div style='float: right; width: 20pt; height: 20pt; background: red'></div><p></p>").pdf)
+        XCTAssertTrue(between.isColor(10, 55, 0, 0, 0) && !between.isColor(10, 65, 0, 0, 0) && between.isColor(190, 55, 255, 0, 0) && !between.isColor(190, 45, 255, 0, 0), "a float between paragraphs")
+
+        // A line breaks after a hyphen between letters.
+        let hyphen = try texts(write("<style>@page { size: 75pt 200pt; margin: 0 } body { margin: 0; font-size: 10pt }</style><p>aaaa bbbbbbb-ccccccc</p>").pdf)[0]
+        XCTAssertTrue(hyphen.contains("bbbbbbb-\nccccccc") || hyphen.contains("bbbbbbb-\r\nccccccc"), "break after a hyphen: \(hyphen)")
+
+        // A float that does not fit on the page moves to the next one.
+        let paged = try write("<style>\(square)</style><div style='height: 150pt'></div><div style='float: left; width: 50pt; height: 100pt; \(black)'></div>").pdf
+        XCTAssertTrue(try texts(paged).count == 2 && page(paged, 2).isColor(25, 50, 0, 0, 0), "a float moves to the next page")
+    }
+
+    func testKeepsFloatAuditCases() throws {
+        let square = Self.square
+        let black = "background: black; color: black"
+
+        // An outside marker waits for the item's first line, not for a line inside a float before it.
+        let marker = try page(write("<style>\(square) ul { margin: 0; padding-left: 20pt; font-size: 10pt; line-height: 10pt }</style><ul><li><div style='float: left; padding-top: 60pt; width: 60pt'>Float</div>Text</li></ul>").pdf)
+        func bullet(_ top: Int) -> Bool { (0..<20).contains { x in (top..<top + 10).contains { marker.isColor(x, $0, 0, 0, 0, 60) } } }
+        XCTAssertTrue(bullet(0) && !bullet(60), "the marker beside the text, not in the float")
+
+        // An inside marker does not go into the measurement of an inline-block.
+        let inside = try page(write("<style>\(square) ul { margin: 0; padding: 0; font-size: 10pt; line-height: 10pt }</style><ul style='list-style-position: inside'><li><span style='display: inline-block'>abc def</span> text</li></ul><div style='height: 5pt; \(black)'></div>").pdf)
+        XCTAssertTrue(inside.isColor(100, 12, 0, 0, 0) && !inside.isColor(100, 22, 0, 0, 0), "an inside marker and an inline-block: one line")
+
+        // Anchors alone beside a float take no room.
+        let anchors = try page(write("<style>\(square) p { margin: 0; font-size: 10pt; line-height: 10pt }</style><div style='float: left; width: 50pt; height: 100pt'></div><p><a name='x'></a></p><p style='\(black)'>after</p>").pdf)
+        XCTAssertTrue(anchors.isColor(100, 3, 0, 0, 0), "anchors alone beside a float")
+
+        // A table restarted on the next page takes the room there, no longer beside the float.
+        let rows = String(repeating: "<tr><td style='padding: 0; height: 20pt; width: 150pt; \(black)'></td></tr>", count: 6)
+        let restarted = try write("<style>\(square)</style><div style='height: 140pt'></div><div style='float: left; width: 100pt; height: 50pt'></div><table style='break-inside: avoid; border-spacing: 0'>\(rows)</table>").pdf
+        XCTAssertTrue(try page(restarted, 2).isColor(10, 10, 0, 0, 0), "a restarted table takes the room of its new page")
+    }
+
+    func testPositionsBoxes() throws {
+        let square = Self.square
+        let black = "background: black; color: black"
+
+        // An absolute box stands against its relatively positioned containing block and takes no room in the flow.
+        let absolute = try page(write("<style>\(square)</style><div style='position: relative; height: 100pt; margin: 20pt'><div style='position: absolute; right: 10pt; bottom: 10pt; width: 30pt; height: 30pt; \(black)'></div></div><div style='height: 10pt; background: red'></div>").pdf)
+        XCTAssertTrue(absolute.isColor(155, 105, 0, 0, 0) && !absolute.isColor(125, 105, 0, 0, 0) && !absolute.isColor(155, 75, 0, 0, 0), "absolute against its containing block")
+        XCTAssertTrue(absolute.isColor(100, 145, 255, 0, 0), "an absolute box takes no room")
+
+        // Without a positioned ancestor it stands against the first page; left and right give its width.
+        let onPage = try page(write("<style>\(square)</style><div style='height: 50pt'></div><div style='position: absolute; top: 100pt; left: 20pt; right: 20pt; height: 10pt; \(black)'></div>").pdf)
+        XCTAssertTrue(onPage.isColor(25, 105, 0, 0, 0) && onPage.isColor(175, 105, 0, 0, 0) && !onPage.isColor(15, 105, 0, 0, 0) && !onPage.isColor(185, 105, 0, 0, 0), "against the page, width from left and right")
+
+        // Without insets it stays at its static position; shrink-to-fit without a width.
+        let stat = try page(write("<style>\(square) p { margin: 0; height: 40pt }</style><p></p><div style='position: absolute; \(black)'>xx</div><p style='background: red; height: 10pt'></p>").pdf)
+        XCTAssertTrue(stat.isColor(2, 45, 0, 0, 0, 40) && !stat.isColor(100, 45, 0, 0, 0, 40), "static position, shrink-to-fit")
+
+        // A relatively positioned box moves after the layout; the flow does not.
+        let relative = try page(write("<style>\(square) div { height: 20pt }</style><div style='position: relative; left: 50pt; top: 30pt; width: 20pt; \(black)'></div><div style='background: red; width: 20pt'></div>").pdf)
+        XCTAssertTrue(relative.isColor(60, 40, 0, 0, 0) && !relative.isColor(10, 10, 0, 0, 0) && relative.isColor(10, 30, 255, 0, 0), "relative offset")
+
+        // z-index: higher in front, negative behind the flow; tree order for equal ones.
+        let stacked = try page(write("<style>\(square) i { position: absolute; top: 0; width: 50pt; height: 50pt }</style><div style='height: 100pt; background: lime'></div>"
+            + "<i style='left: 0; background: red; z-index: 2'></i><i style='left: 25pt; background: blue; z-index: 1'></i><i style='left: 100pt; background: black; z-index: -1'></i>").pdf)
+        XCTAssertTrue(stacked.isColor(40, 10, 255, 0, 0) && stacked.isColor(60, 10, 0, 0, 255) && stacked.isColor(120, 10, 0, 255, 0), "z-index order")
+
+        // overflow hidden clips to the padding box; an absolute box inside a relative clipping box is clipped too.
+        let clipped = try page(write("<style>\(square)</style><div style='overflow: hidden; height: 20pt'><div style='height: 60pt; \(black)'></div></div>"
+            + "<div style='position: relative; overflow: hidden; height: 20pt; margin-top: 30pt'><div style='position: absolute; top: 0; width: 20pt; height: 80pt; \(black)'></div></div>").pdf)
+        XCTAssertTrue(clipped.isColor(100, 10, 0, 0, 0) && !clipped.isColor(100, 30, 0, 0, 0) && clipped.isColor(10, 60, 0, 0, 0) && !clipped.isColor(10, 80, 0, 0, 0), "overflow hidden clips")
+
+        // A fixed box stands on every page.
+        let fixedPdf = try write("<style>\(square)</style><div style='position: fixed; top: 0; right: 0; width: 20pt; height: 20pt; \(black)'></div><div style='height: 500pt'></div>").pdf
+        XCTAssertTrue(try texts(fixedPdf).count == 3 && (1...3).allSatisfy { (try? page(fixedPdf, $0).isColor(190, 10, 0, 0, 0)) == true }, "fixed on every page")
+
+        // A link in a relatively positioned box moves with it.
+        let linked = raw(try write("<style>\(square) p { margin: 0 }</style><p style='position: relative; left: 100pt'><a href='https://example.com/'>x</a></p>").pdf)
+        let x1 = linked.range(of: #"/Rect\s*\[\s*([\d.]+)"#, options: .regularExpression).map { String(linked[$0]) } ?? ""
+        let value = Double(x1.split(whereSeparator: { $0 == "[" || $0 == " " }).last ?? "") ?? 0
+        XCTAssertTrue(value >= 99, "a link moves with its box: \(x1)")
+    }
+
+    func testKeepsPositioningAuditCases() throws {
+        let square = Self.square
+        let black = "background: black; color: black"
+
+        // A fixed box inside a fixed box: both on every page.
+        let nested = try write("<style>\(square)</style><div style='position: fixed; top: 0; left: 0; width: 20pt; height: 20pt; \(black)'><div style='position: fixed; top: 0; right: 0; width: 20pt; height: 20pt; \(black)'></div></div><div style='height: 300pt'></div>").pdf
+        for n in 1...2 {
+            let picture = try page(nested, n)
+            XCTAssertTrue(picture.isColor(10, 10, 0, 0, 0) && picture.isColor(190, 10, 0, 0, 0), "a fixed box inside a fixed box, page \(n)")
+        }
+
+        // Percentage heights against the containing block.
+        let percent = try page(write("<style>\(square)</style><div style='position: relative; height: 100pt'><div style='position: absolute; top: 0; left: 0; width: 50%; height: 50%; \(black)'></div></div>").pdf)
+        XCTAssertTrue(percent.isColor(50, 45, 0, 0, 0) && !percent.isColor(50, 55, 0, 0, 0) && !percent.isColor(110, 20, 0, 0, 0), "percentage height of an absolute box")
+
+        // Auto margins centre an absolute box with left, width and right (and top, height and bottom).
+        let centred = try page(write("<style>\(square)</style><div style='position: absolute; left: 0; right: 0; top: 0; bottom: 0; width: 40pt; height: 40pt; margin: auto; \(black)'></div>").pdf)
+        XCTAssertTrue(centred.isColor(100, 100, 0, 0, 0) && !centred.isColor(10, 10, 0, 0, 0) && !centred.isColor(100, 70, 0, 0, 0), "auto margins centre an absolute box")
+
+        // A sticky box keeps its place.
+        let sticky = try page(write("<style>\(square) p { margin: 0; height: 20pt }</style><p style='position: sticky; top: 100pt; \(black)'></p>").pdf)
+        XCTAssertTrue(sticky.isColor(10, 10, 0, 0, 0) && !sticky.isColor(10, 110, 0, 0, 0), "sticky keeps its place")
+
+        // An absolute box in a repeated table header stands where the header was first laid out.
+        let rows = (0..<30).map { "<tr><td>Row \($0)</td></tr>" }.joined()
+        let header = try write("<style>\(square)</style><table><thead><tr><th>H<span style='position: absolute; left: 150pt; width: 10pt; height: 10pt; \(black)'></span></th></tr></thead><tbody>\(rows)</tbody></table>").pdf
+        let first = try page(header, 1)
+        XCTAssertTrue((0..<30).contains { first.isColor(155, $0, 0, 0, 0) }, "an absolute box of a repeated header on the first page")
+    }
+
+    func testResistsHostilePositioning() throws {
+        // Deeply nested positioned and clipping boxes: offsets and clips are applied once per drawing.
+        var start = Date()
+        let nested = String(repeating: "<div style='position: relative; left: 1px; overflow: hidden'><div style='position: absolute; top: 1px'>a</div>", count: 200) + "x"
+        XCTAssertTrue(try texts(write(nested).pdf).joined().contains("x") && Date().timeIntervalSince(start) < 10, "nested positioned boxes: \(Date().timeIntervalSince(start))")
+
+        // Many fixed boxes on many pages: the copies are bounded.
+        start = Date()
+        _ = try write(String(repeating: "<div style='position: fixed; top: 0'>f</div>", count: 2000) + "<div style='height: 200000px'></div>")
+        XCTAssertTrue(Date().timeIntervalSince(start) < 30, "fixed boxes on many pages: \(Date().timeIntervalSince(start))")
+    }
+
+    func testResistsHostileFloats() throws {
+        // Nested inline-blocks and floats are measured once per box: linear in the depth.
+        var start = Date()
+        let nested = String(repeating: "<div style='display: inline-block; padding: 1px'>", count: 60) + "x"
+            + String(repeating: "<div style='float: left; padding: 1px'>", count: 60) + "y"
+        let text = try texts(write(nested).pdf).joined()
+        XCTAssertTrue(text.contains("x") && text.contains("y") && Date().timeIntervalSince(start) < 10, "nested inline-blocks and floats: \(Date().timeIntervalSince(start))")
+
+        // Many floats: at most 1,000 float (reported), the others stand in the flow; time stays linear.
+        start = Date()
+        let many = try write("<style>i { float: left; width: 10px; height: 10px; background: red }</style>" + String(repeating: "<i></i>", count: 30000))
+        XCTAssertTrue(many.result.warnings.contains { $0.message.contains("1,000 floats") } && Date().timeIntervalSince(start) < 10, "30000 floats: \(Date().timeIntervalSince(start))")
+
+        // Many blocks after a float: each checks its context's lowest float bottom, not every float.
+        start = Date()
+        let blocks = String(repeating: "<i></i>", count: 1000) + String(repeating: "<p style='clear: left'>x</p>", count: 5000)
+        XCTAssertTrue(try texts(write("<style>i { float: left; width: 1px; height: 1px }</style>" + blocks).pdf).count > 1 && Date().timeIntervalSince(start) < 15, "blocks after floats: \(Date().timeIntervalSince(start))")
+    }
+
+    func testKeepsTableAuditCases() throws {
+        let square = "@page { size: 200pt 200pt; margin: 0 } body { margin: 0; font-size: 10pt }"
+
+        // Many tables with many columns and rows take no memory per slot unless their borders collapse; those share one budget.
+        let start = Date()
+        _ = try write(String(repeating: "<table><col span='1000'>" + String(repeating: "<tr></tr>", count: 4000) + "</table>", count: 30))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "wide empty tables")
+        XCTAssertThrowsError(try write(String(repeating: "<table style='border-collapse: collapse'><col span='1000'>" + String(repeating: "<tr></tr>", count: 1000) + "</table>", count: 5)))
+
+        // A list item's marker drawn by a cell that is aligned again stays.
+        let marker = try texts(write("<ol><li><table border=1><tr><td>A</td><td>B<br>C<br>D</td></tr></table></li><li>second</li></ol>").pdf)[0]
+        XCTAssertTrue(marker.contains("1.") && marker.contains("2."), marker)
+
+        // break-inside: avoid on a table moves it whole.
+        let rows = (0..<6).map { "<tr><td>R\($0)</td></tr>" }.joined()
+        let avoided = try texts(write("<style>\(square)</style><div style='height: 120pt'></div><table style='page-break-inside: avoid'>\(rows)</table>").pdf)
+        XCTAssertTrue(avoided.count == 2 && !avoided[0].contains("R") && count(avoided[1], "R") == 6, avoided.joined(separator: " | "))
+
+        // When the first row moves, the table's top border and background go along.
+        let moved = try write("<style>\(square)</style><div style='height: 175pt'></div><table border=1 style='background: yellow'><thead><tr><th>Head</th></tr></thead><tbody><tr><td>Body</td></tr></tbody></table>").pdf
+        let first = try page(moved, 1)
+        XCTAssertTrue((176..<200).allSatisfy { first.isColor(20, $0, 255, 255, 255) }, "nothing of the table left on the first page")
+        let second = try page(moved, 2)
+        XCTAssertTrue(second.isColor(20, 3, 255, 255, 0, 40) || second.isColor(20, 1, 128, 128, 128, 60), "the table starts at the top of the second page")
+
+        // Rows joined by a rowspan move as one block, and the header still repeats.
+        let groups = (0..<10).map { "<tr><td rowspan=3>G\($0)</td><td>a\($0)</td></tr><tr><td>b\($0)</td></tr><tr><td>c\($0)</td></tr>" }.joined()
+        let grouped = try texts(write("<style>\(square)</style><table border=1><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody>\(groups)</tbody></table>").pdf)
+        XCTAssertTrue(grouped.count > 1 && grouped.allSatisfy { $0.contains("H1") }, grouped.joined(separator: " | "))
+        for i in 0..<10 { XCTAssertEqual(grouped.filter { $0.contains("G\(i)") && $0.contains("c\(i)") }.count, 1, "group \(i) on one page") }
+
+        // A form between table and rows keeps the rows.
+        let form = try texts(write("<table border=1><form><tr><td>A1</td><td>B1</td></tr><tr><td>A2</td><td>B2</td></tr></form></table>").pdf)[0]
+        XCTAssertTrue(form.contains("A1 B1"), form)
+
+        // A header taller than a quarter of the page does not repeat.
+        let header = (0..<8).map { "<tr><th>H\($0)</th></tr>" }.joined()
+        let body = (0..<60).map { "<tr><td>B\($0)</td></tr>" }.joined()
+        let tallHeader = try texts(write("<style>\(square)</style><table><thead>\(header)</thead><tbody>\(body)</tbody></table>").pdf)
+        XCTAssertTrue(tallHeader.count > 1 && !tallHeader[tallHeader.count - 1].contains("H0"), "a tall header stands once")
+
+        // No page holds a header alone: a row that does not fit after the repeated header breaks there.
+        let lines = (1...15).map { "L\($0)" }.joined(separator: "<br>")
+        let lone = try texts(write("<style>\(square)</style><table><thead><tr><th>Head</th></tr></thead><tbody><tr><td>First</td></tr><tr><td>\(lines)</td></tr></tbody></table>").pdf)
+        XCTAssertTrue(lone.allSatisfy { !$0.contains("Head") || $0.contains("L") || $0.contains("First") }, lone.joined(separator: " | "))
+
+        // break-before on a row starts a page.
+        let forced = try texts(write("<table><tr><td>One</td></tr><tr style='break-before: page'><td>Two</td></tr></table>").pdf)
+        XCTAssertTrue(forced.count == 2 && forced[1].contains("Two"), "a row breaks before")
+    }
+    private static let margined = "@page { size: 200pt 200pt; margin: 40pt } body { margin: 0 }"
+
+    private func dark(_ page: Picture, _ xs: ClosedRange<Int>, _ ys: ClosedRange<Int>) -> Bool {
+        ys.contains { y in xs.contains { x in page.isColor(x, y, 0, 0, 0, 100) } }
+    }
+
+    func testDrawsMarginBoxes() throws {
+        let margined = Self.margined
+        // A middle box alone takes the whole width between the corners; the corners keep theirs.
+        let middle = try page(write("<style>\(margined) @page { @top-center { content: ''; background: black } @top-left-corner { content: ''; background: red } }</style><p>x</p>").pdf)
+        XCTAssertTrue(middle.isColor(45, 20, 0, 0, 0) && middle.isColor(155, 20, 0, 0, 0) && middle.isColor(20, 20, 255, 0, 0) && middle.isColor(180, 20, 255, 255, 255), "top-center fills the row, a corner its square")
+
+        // Without a middle box the two others share the row by their content; with one, the middle box is centred.
+        let shared = try page(write("<style>\(margined) @page { @bottom-left { content: 'aaaaaaaaaaaaaa'; background: red; font-size: 8pt } @bottom-right { content: 'b'; background: blue; font-size: 8pt } }</style><p>x</p>").pdf)
+        XCTAssertTrue(shared.isColor(130, 180, 255, 0, 0) && shared.isColor(155, 180, 0, 0, 255), "shared by content")
+        let centred = try page(write("<style>\(margined) @page { @top-left { content: 'aaaaaaaaaaaa'; font-size: 8pt } @top-center { content: 'c'; background: blue; font-size: 8pt } }</style><p>x</p>").pdf)
+        XCTAssertTrue(centred.isColor(100, 20, 0, 0, 255) && !centred.isColor(60, 20, 0, 0, 255) && !centred.isColor(140, 20, 0, 0, 255), "the middle box is centred")
+
+        // Side boxes stand in the left and right margins; vertical-align places the content in the box's height.
+        let side = try page(write("<style>\(margined) @page { @left-middle { content: ''; background: lime } @top-right { content: 'X'; vertical-align: top; font-size: 12pt } @bottom-right { content: 'X'; vertical-align: bottom; font-size: 12pt } }</style><p>x</p>").pdf)
+        XCTAssertTrue(side.isColor(20, 100, 0, 255, 0) && !side.isColor(20, 30, 0, 255, 0), "left-middle in the left margin")
+        XCTAssertTrue(dark(side, 140...160, 0...12) && !dark(side, 140...160, 25...39) && dark(side, 140...160, 188...199) && !dark(side, 140...160, 160...175), "vertical-align top and bottom")
+
+        // counter(page) and counter(pages) with list styles; :first and :left/:right select pages; the cascade by specificity.
+        let counted = try texts(write("<style>\(margined) @page { @top-center { content: 'Page ' counter(page) ' of ' counter(pages) } @bottom-center { content: counter(page, upper-roman) '\\2014' counter(page, lower-alpha) } }"
+            + " @page :first { @top-center { content: none } } @page :left { @top-left { content: 'L' } } @page :right { @top-right { content: 'R' } }</style>"
+            + "<p>a</p><p style='break-before: page'>b</p><p style='break-before: page'>c</p>").pdf)
+        XCTAssertTrue(counted.count == 3 && !counted[0].contains("Page") && counted[1].contains("Page 2 of 3")
+            && counted[2].contains("III\u{2014}c") && counted[0].contains("R") && counted[1].contains("L") && !counted[1].contains("R"), counted.joined(separator: " | "))
+
+        // Declarations of the page context reach its margin boxes.
+        let context = try page(write("<style>\(margined) @page { color: red; @top-center { content: 'XXXX'; font-size: 20pt } }</style><p>x</p>").pdf)
+        XCTAssertTrue((70..<130).contains { context.isColor($0, 20, 255, 0, 0, 60) }, "the page context's colour")
+    }
+
+    func testNamesPages() throws {
+        let margined = Self.margined
+        // A box with another page name starts a page, and so does the box after it; the name selects the margin boxes.
+        let named = try texts(write("<style>\(margined) @page { @top-center { content: 'plain' } } @page wide { @top-center { content: 'named' } } .w { page: wide }</style>"
+            + "<p>one</p><div class='w'><p>two</p><p>three</p></div><p>four</p>").pdf)
+        XCTAssertTrue(named.count == 3 && named[0].contains("plain") && named[1].contains("named") && named[1].contains("three")
+            && named[2].contains("plain") && named[2].contains("four"), named.joined(separator: " | "))
+
+        // A named first box names the first page without an empty page before it; nested auto boxes keep the name; in a cell it does nothing.
+        let first = try texts(write("<style>\(margined) @page cover { @top-center { content: 'cover' } }</style><div style='page: cover'><p>a</p><div><p>b</p></div></div><table><tr><td><p style='page: cover'>c</p></td></tr></table>").pdf)
+        XCTAssertTrue(first.count == 2 && first[0].contains("cover") && first[0].contains("b") && !first[1].contains("cover"), first.joined(separator: " | "))
+
+        // A named box that avoids breaks inside and moves to the next page keeps its name there.
+        let moved = try texts(write("<style>\(margined) @page n { @top-center { content: 'named' } }</style><div style='height: 100pt'></div><div style='break-inside: avoid'><p style='page: n; height: 60pt'>x</p></div>").pdf)
+        XCTAssertTrue(moved.count == 2 && moved[1].contains("named") && !moved[0].contains("named"), moved.joined(separator: " | "))
+
+        // A selector with size or margins is reported, not applied.
+        let (sized, result) = try write("<style>\(margined) @page :first { size: A4; margin: 0 }</style><p>x</p>")
+        XCTAssertTrue(try page(sized).image.width == 200 && result.warnings.contains { $0.message.contains("with a selector") }, "selector size reported")
+    }
+
+    func testResistsHostileMarginBoxes() throws {
+        let margined = Self.margined
+        // Broken rules, unknown selectors and functions, bad escapes and unclosed blocks are reported or ignored.
+        for css in [
+            "@page { @top-center { content: 'a",
+            "@page :nth(2) { @top-center { content: 'x' } } @page ::first {} @page a b {} @page :left:right { @top-left { content: 'never' } }",
+            "@page { @top-center { content: counter(chapter) string(title) attr(x) counters(a, '.') '\\110000\\D800\\0' } @foo { content: 'x' } }",
+            "@page { @top-center { content: counter(page, unknown-style) counter(page, none) counter(page, lower-roman) } @page { } }",
+            "@page { background: red; @bottom-center { content: ''; margin: -500pt; padding: 1e9pt; border: 1e9pt solid red } }",
+            "@page { @left-top { content: 'x'; font-size: 1e9pt } @right-bottom { content: 'y'; line-height: 1e9 } }",
+        ] {
+            let pdf = try write("<style>\(margined) \(css)</style><p>x</p>").pdf
+            let all = try texts(pdf)
+            XCTAssertTrue(all.count >= 1 && !all[0].contains("never"), css)
+        }
+
+        // Many pages with a different counter on each, and many rules: bounded time.
+        let start = Date()
+        let rules = (0..<2000).map { "@page p\($0) { @top-left { content: '\($0)' } } " }.joined()
+        let many = try write("<style>\(margined) \(rules) @page { @top-center { content: counter(page) ' / ' counter(pages) } @bottom-center { content: 'static' } } p { break-after: page; margin: 0 }</style>"
+            + (0..<1000).map { "<p style='page: p\($0 % 3000)'>\($0)</p>" }.joined()).pdf
+        let all = try texts(many)
+        XCTAssertTrue(all.count == 1000 && all[999].contains("1000 / 1000") && all[5].contains("5"), "many pages")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "many pages")
+    }
+    func testKeepsMarginBoxAuditCases() throws {
+        let margined = Self.margined
+        // Border, padding and width of the page context belong to the page box, not to its margin boxes.
+        let context = try page(write("<style>\(margined) @page { border: 3pt solid red; padding: 20pt; width: 50pt; @top-center { content: 'X'; font-size: 10pt } }</style><p>x</p>").pdf)
+        XCTAssertTrue(!(0..<200).contains { context.isColor($0, 1, 255, 0, 0, 60) } && dark(context, 95...105, 10...30), "page-context border, padding and width stay off the margin boxes")
+
+        // A named first child inside a padded wrapper names the first page; no blank page before it.
+        let cover = try texts(write("<style>\(margined) body { padding: 20px; border-top: 2px solid } @page cover { @top-center { content: 'cover' } } .c { page: cover }</style><section class='c'><p>Cover</p></section><p>body</p>"
+            + "<table style='margin-top: 30pt'><caption style='page: cap'>Cap</caption><tr><td>t</td></tr></table>").pdf)
+        XCTAssertTrue(cover.count == 3 && cover[0].contains("cover") && cover[0].contains("Cover") && cover[2].contains("Cap") && cover[2].contains("t"), cover.joined(separator: " | "))
+
+        // An at-rule without a block ends at its semicolon; the margin box after it stays.
+        let recovered = try texts(write("<style>\(margined) @page { @top-left; @bottom-center { content: 'B' } @top-center { content: 'T' } }</style><p>x</p>").pdf)
+        XCTAssertTrue(recovered[0].contains("B") && recovered[0].contains("T"), recovered[0])
+
+        // !important wins over a more specific rule; a backslash at the end of the input is dropped.
+        let important = try write("<style>\(margined) @page { @top-center { content: 'A' !important } } @page :first { @top-center { content: 'B' } @bottom-center { content: 'q\\ } }</style><p>x</p>")
+        let all = try texts(important.pdf)
+        XCTAssertTrue(all[0].contains("A") && !all[0].contains("B") && all[0].contains("q") && !all[0].contains("\\") && !important.result.warnings.contains { $0.message.contains("important") }, all[0])
+    }
+    /// The structure tree as text: each element's role with its kids in brackets, marked content as its text in quotes,
+    /// an annotation as OBJR; and the number of text operators drawn outside both marked content and artifacts.
+    private func structure(_ pdf: [UInt8]) throws -> (tree: String, untagged: Int) {
+        let file = try PdfFile.load(pdf)
+        let catalog = try file.dictionary(file.trailer["Root"])!
+        var pageObjects: [Int] = []
+        var pending: [PdfValue] = [catalog["Pages"]!]
+        while let node = pending.popLast() {
+            let dictionary = try file.dictionary(node)!
+            if try file.name(dictionary["Type"]) == "Pages" {
+                pending += try file.array(dictionary["Kids"])!.reversed()
+            } else if case let .reference(number) = node {
+                pageObjects.append(number)
+            }
+        }
+
+        var texts: [String: String] = [:]
+        var untagged = 0
+        let pattern = try NSRegularExpression(pattern: #"/\w+\s*<<\s*/MCID\s+(\d+)\s*>>\s*BDC|/\w+\s+BMC|\bEMC\b|\((?:\\.|[^\\)])*\)\s*Tj|\[[^\]]*\]\s*TJ|<[0-9A-Fa-f\s]*>\s*Tj|(?<=\s)(?:f\*?|S|B\*?|b\*?|Do)(?=\s)"#)
+        let literal = try NSRegularExpression(pattern: #"\((?:\\.|[^\\)])*\)"#)
+        for page in pageObjects {
+            let dictionary = try file.dictionary(file.getObject(page))!
+            let contents = try file.resolve(dictionary["Contents"])
+            var streams: [PdfValue] = []
+            if case let .array(items) = contents { streams = items } else { streams = [contents] }
+            let content = try streams.map { String(try file.decodeStream(try file.getStream($0)!).map { Character(Unicode.Scalar($0)) }) }.joined()
+            let ns = content as NSString
+            var stack: [Int?] = []
+            for match in pattern.matches(in: content, range: NSRange(location: 0, length: ns.length)) {
+                let value = ns.substring(with: match.range)
+                if value.hasSuffix("BDC") {
+                    stack.append(Int(ns.substring(with: match.range(at: 1))))
+                } else if value.hasSuffix("BMC") {
+                    stack.append(nil)
+                } else if value == "EMC" {
+                    _ = stack.popLast()
+                } else if stack.isEmpty {
+                    untagged += 1
+                } else if !value.hasSuffix("Tj") && !value.hasSuffix("TJ") {
+                    // A painting inside marked content or an artifact.
+                } else if stack.allSatisfy({ $0 != nil }), let mcid = stack.last! {
+                    let vs = value as NSString
+                    let text = literal.matches(in: value, range: NSRange(location: 0, length: vs.length)).map { item -> String in
+                        let raw = vs.substring(with: item.range)
+                        return String(raw.dropFirst().dropLast()).replacingOccurrences(of: "\\(", with: "(").replacingOccurrences(of: "\\)", with: ")")
+                    }.joined()
+                    texts["\(page):\(mcid)", default: ""] += text
+                }
+            }
+        }
+
+        var tree = ""
+        func element(_ value: PdfValue, _ page: Int) throws {
+            let node = try file.dictionary(value)!
+            var page = page
+            if case let .reference(pg)? = node["Pg"] { page = pg }
+            tree += try file.name(node["S"]) ?? "?"
+            if let attributes = try file.dictionary(node["A"]), let scope = try file.name(attributes["Scope"]) { tree += "(\(scope))" }
+            if case let .string(alt)? = node["Alt"] { tree += "{" + String(decoding: alt, as: UTF8.self) + "}" }
+            let k = try file.resolve(node["K"])
+            var kids: [PdfValue] = []
+            if case let .array(items) = k { kids = items } else if case .null = k {} else { kids = [node["K"]!] }
+            tree += "["
+            for kid in kids {
+                let resolved = try file.resolve(kid)
+                if case let .integer(mcid) = resolved {
+                    tree += "'" + (texts["\(page):\(mcid)"] ?? "") + "'"
+                } else if case let .dictionary(dictionary) = resolved, let type = try file.name(dictionary["Type"]), type == "MCR" || type == "OBJR" {
+                    if type == "OBJR" {
+                        tree += "OBJR"
+                    } else {
+                        var mcrPage = page
+                        if case let .reference(mp)? = dictionary["Pg"] { mcrPage = mp }
+                        let mcid = try file.integer(dictionary["MCID"]) ?? -1
+                        tree += "'" + (texts["\(mcrPage):\(mcid)"] ?? "") + "'@\((pageObjects.firstIndex(of: mcrPage) ?? -1) + 1)"
+                    }
+                } else {
+                    try element(kid, page)
+                }
+                tree += " "
+            }
+            tree += "]"
+        }
+        // Every link annotation is part of the structure.
+        for page in pageObjects {
+            for annotation in try file.array(try file.dictionary(file.getObject(page))!["Annots"]) ?? [] {
+                if try file.dictionary(annotation)!["StructParent"] == nil { untagged += 1 }
+            }
+        }
+        let root = try file.dictionary(catalog["StructTreeRoot"])!
+        try element(try file.array(root["K"])![0], 0)
+        return (tree.replacingOccurrences(of: " ]", with: "]"), untagged)
+    }
+
+    private func occurrences(_ text: String, _ pattern: String) throws -> Int {
+        try NSRegularExpression(pattern: pattern).numberOfMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+    }
+
+    func testTagsThePdf() throws {
+        let margined = Self.margined
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+        // Headings, paragraphs, a link with its annotation, lists with labels and bodies, tables, figures; decorations are artifacts.
+        let (tree, untagged) = try structure(write("<style>\(margined) @page { @bottom-center { content: counter(page) } }</style><h1>Title</h1><p>Intro <a href='https://example.com/'>link</a> end.</p>"
+            + "<ol><li>One</li></ol><table><thead><tr><th>H</th></tr></thead><tr><td>c</td></tr></table><img alt='dot' src='\(png)'><p><img alt='' src='\(png)'>x</p>").pdf)
+        XCTAssertEqual(tree, "Document[H1['Title'] P['Intro ' Link['link' OBJR] ' end.'] L[LI[Lbl['1. '] LBody['One']]] Table[THead[TR[TH(Column)['H']]] TBody[TR[TD['c']]]] P[Figure{dot}['']] P['x']]")
+        XCTAssertEqual(untagged, 0)
+
+        // The kids follow the document, not the painting: an absolute box painted last, a float painted before the text.
+        let (order, _) = try structure(write("<style>\(margined)</style><p>first</p><div style='position: absolute; top: 0; z-index: 5'>abs</div><p>second <span style='float: right'>float</span> text</p>").pdf)
+        XCTAssertEqual(order, "Document[P['first'] P['abs'] P['second text' P['float']]]")
+
+        // A paragraph over two pages: one element, its second part marked on the second page.
+        let (split, _) = try structure(write("<style>\(margined) p { orphans: 1; widows: 1; margin: 0; line-height: 50pt; width: 10pt }</style><p>one two three four</p>").pdf)
+        let paragraphs = try occurrences(split, #"\bP\["#)
+        XCTAssertTrue(split.contains("'@2") && paragraphs == 1, split)
+
+        // A header repeated on every page and a fixed box are tagged once; margin boxes are artifacts.
+        let rows = (0..<30).map { "<tr><td>r\($0)</td></tr>" }.joined()
+        let (repeated, repeatedUntagged) = try structure(write("<style>\(margined) @page { @top-center { content: 'head' } }</style><div style='position: fixed; top: 0'>fixed</div><table><thead><tr><th>H</th></tr></thead>\(rows)</table>").pdf)
+        XCTAssertTrue(try texts(write("<style>\(margined)</style><table><thead><tr><th>H</th></tr></thead>\(rows)</table>").pdf).count > 2)
+        let (heads, fixed) = (try occurrences(repeated, "'H'"), try occurrences(repeated, "'fixed'"))
+        XCTAssertTrue(heads == 1 && fixed == 1 && !repeated.contains("head'") && repeatedUntagged == 0, repeated)
+    }
+
+    func testResistsHostileTagging() throws {
+        // Deep nesting and many links: the tree is made without recursion over the depth, in bounded time.
+        let start = Date()
+        let deep = try structure(write(String(repeating: "<div>", count: 240) + "x" + String(repeating: "</div>", count: 240)).pdf)
+        XCTAssertTrue(deep.tree.contains("'x'") && deep.untagged == 0, "deep nesting")
+        let links = try structure(write((0..<3000).map { "<a href='https://example.com/\($0)'>l\($0)</a> " }.joined()).pdf)
+        let references = try occurrences(links.tree, "OBJR")
+        XCTAssertTrue(references == 3000 && links.untagged == 0, "many links")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "tagging")
+    }
+    func testKeepsTaggingAuditCases() throws {
+        let margined = Self.margined
+        // Underlines, line-throughs and inline backgrounds are artifacts, not untagged paintings.
+        let decorated = try structure(write("<style>\(margined)</style><p><u>u</u> <s>s</s> <span style='background: #0f0'>b</span> <a href='https://example.com/'>l</a></p>").pdf)
+        XCTAssertEqual(decorated.untagged, 0, decorated.tree)
+
+        // A link in a repeated header, a fixed box and a margin box: every annotation has its structure parent.
+        let rows = (0..<30).map { "<tr><td>r\($0)</td></tr>" }.joined()
+        let repeated = try structure(write("<style>\(margined) @page { @top-center { content: 'x' } }</style><div style='position: fixed; top: 0'><a href='https://example.com/f'>f</a></div>"
+            + "<table><thead><tr><th><a href='https://example.com/h'>h</a></th></tr></thead>\(rows)</table>").pdf)
+        let heads = try occurrences(repeated.tree, "'h'")
+        XCTAssertTrue(repeated.untagged == 0 && heads == 1, repeated.tree)
+
+        // A link split by a block has an element in each paragraph, in reading order; a link inside another stands inside it.
+        XCTAssertEqual(try structure(write("<style>\(margined)</style><div>pre <a href='https://u/'>in <div>blk</div> post</a> after</div>").pdf).tree,
+                       "Document[Div[P['pre ' Link['in' OBJR]] P['blk'] P[Link['post' OBJR] ' after']]]")
+        XCTAssertEqual(try structure(write("<style>\(margined)</style><p>o <a href='https://a/'>outer <a href='https://b/'>inner</a> tail</a></p>").pdf).tree,
+                       "Document[P['o ' Link['outer ' Link['inner' OBJR] ' tail' OBJR]]]")
+
+        // Row groups in the order the table lays them out, whatever their order in the source; header cells with a scope.
+        XCTAssertEqual(try structure(write("<style>\(margined)</style><table><tbody><tr><th>b</th></tr></tbody><tfoot><tr><td>f</td></tr></tfoot><thead><tr><th>h</th></tr></thead></table>").pdf).tree,
+                       "Document[Table[THead[TR[TH(Column)['h']]] TBody[TR[TH(Row)['b']]] TFoot[TR[TD['f']]]]]")
+
+        // The language of <html lang> is the document's.
+        let file = try PdfFile.load(write("<html lang='de-DE'><body><p>x</p></body></html>").pdf)
+        guard case let .string(lang)? = try file.dictionary(file.trailer["Root"])!["Lang"] else { return XCTFail("language") }
+        XCTAssertTrue(String(lang.map { Character(Unicode.Scalar($0)) }).contains("de-DE"), "language")
+    }
+}
+
+/// A small deterministic generator, so the fuzzing inputs are the same on every run.
+private struct CssRandom {
+    private var state: UInt64
+
+    init(_ seed: UInt64) { state = seed }
+
+    mutating func next(_ low: Int, _ high: Int) -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return low + Int((state >> 33) % UInt64(high - low))
+    }
+}

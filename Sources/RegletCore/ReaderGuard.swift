@@ -20,6 +20,7 @@ package enum ReaderGuard {
     /// The media budget of one read; see `maxMediaBytesPerDocument`.
     package final class MediaBudget: @unchecked Sendable {
         private var used = 0
+        private var pixels = 0
 
         package init() {}
 
@@ -33,7 +34,20 @@ package enum ReaderGuard {
             }
             return try ReaderGuard.readBoundedBytes(reader, entry, limit: limit)
         }
+
+        /// Charges the pixels a BMP, GIF or TIFF picture (also one inside a metafile) decodes to: a header of a few
+        /// bytes can claim the largest image, so a document of many would cost each one's time and memory.
+        /// - Throws: `RegletError.image` when the pictures of the document exceed `maxConvertedPixelsPerDocument`.
+        package func chargePixels(_ count: Int) throws {
+            pixels += count
+            if pixels > ReaderGuard.maxConvertedPixelsPerDocument {
+                throw RegletError.image("The converted images of the document exceed the limit of \(ReaderGuard.maxConvertedPixelsPerDocument) pixels.")
+            }
+        }
     }
+
+    /// Pixels the BMP, GIF and TIFF pictures of one document may decode to in total: ten pictures at the limit of one.
+    package static let maxConvertedPixelsPerDocument = 1_000_000_000
 
     /// The data points all charts of one read may hold (the limit of `ResourceLimits.maxTableCells`).
     package static let maxChartPointsPerDocument = 1_000_000

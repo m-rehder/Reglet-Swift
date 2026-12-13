@@ -16,14 +16,14 @@ protocol PdfFontMetrics {
 /// used; outside it the family-specific default applies. The ascender follows
 /// the fonts substituted by Office; the line height keeps the usual
 /// factor 1.2, because default fonts have no font file with layout metrics.
-final class PdfStandardFontMetrics: PdfFontMetrics {
+package final class PdfStandardFontMetrics: PdfFontMetrics {
     private let widths: [Int]
     private let fallback: Double
     let ascentEm: Double
     /// Descender in em of the same hhea tables (Arial 0.212, Times New Roman 0.216, Courier New 0.300).
     let descentEm: Double
 
-    func width(_ codePoint: Int) -> Double {
+    package func width(_ codePoint: Int) -> Double {
         (32...126).contains(codePoint) ? Double(widths[codePoint - 32]) : fallback
     }
 
@@ -31,7 +31,7 @@ final class PdfStandardFontMetrics: PdfFontMetrics {
     /// height keeps the usual factor 1.2.
     var lineHeightEm: Double { Typography.lineHeightFactor }
 
-    init(_ baseFont: String) {
+    package init(_ baseFont: String) {
         if baseFont.hasPrefix("Courier") {
             widths = Self.courierWidths
             fallback = 600

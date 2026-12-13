@@ -461,7 +461,8 @@ public enum PdfDocumentReader {
         }
     }
 
-    static func readContents(_ file: PdfFile, _ page: PdfDictionary) throws -> [UInt8] {
+    // The rasterizer (RegletImaging) reads pages with it too.
+    package static func readContents(_ file: PdfFile, _ page: PdfDictionary) throws -> [UInt8] {
         let contents = page["Contents"]
         var output: [UInt8] = []
 

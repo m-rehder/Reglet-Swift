@@ -18,6 +18,12 @@ public enum DocxDocumentWriter {
             throw RegletError.write("The write operation was cancelled.")
         }
 
+        // Flat OPC holds the parts as XML that a reader serializes again: neither encryption nor a signature over the
+        // part bytes survives that.
+        if options.flatOpc, options.encryption != nil || options.signature != nil {
+            throw RegletError.validation("A Flat OPC file cannot be encrypted or signed; write a DOCX package for that.")
+        }
+
         let handler = UnsupportedFeatureHandler(options.unsupportedContent)
         let progress = options.progress
         let timed = try WriterOutput.timed(collectMetrics: options.collectMetrics) { () throws -> [UInt8] in
@@ -67,6 +73,7 @@ public enum DocxDocumentWriter {
 
         // OF-E01: the signed package goes into the encrypted container.
         if let encryption = options.encryption { package = try DocxAgileEncryption.encrypt(package, encryption) }
+        if options.flatOpc { package = try DocxFlatOpc.fromPackage(package) }
 
         let result = WriterOutput.result(
             warnings: handler.collectedWarnings, pages: nil, bytes: package.count,

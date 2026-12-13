@@ -20,7 +20,7 @@ public enum FontEmbeddingPermission: CaseIterable, Sendable {
 /// OpenType fonts (OTTO) and collections (TTC) are rejected. The instance is
 /// immutable and can be used in parallel.
 public final class FontFace: @unchecked Sendable {
-    private let data: [UInt8]
+    package let data: [UInt8]
     package let font: TrueTypeFont
 
     private init(data: [UInt8], font: TrueTypeFont) {

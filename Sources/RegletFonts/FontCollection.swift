@@ -85,6 +85,45 @@ public struct FontCollection: @unchecked Sendable {
         return try choose(faces)
     }
 
+    /// Loads the installed TrueType fonts from the standard font directories of the platform (with their
+    /// subdirectories). Files that are not TrueType outlines or are corrupted are skipped; directories that cannot be
+    /// read are ignored. When several fonts claim the same family and style, the one whose weight is closest to 400 (700
+    /// for bold) wins, then the one with a plain style name (Regular, Bold, Italic, …), then the first in file order.
+    public static func fromSystem() -> FontCollection {
+        (try? fromDirectories(systemFontDirectories())) ?? .empty
+    }
+
+    /// Ordinal order (UTF-16 code units), as .NET sorts the files, so that both ports choose the same fonts.
+    private static func ordinal(_ left: String, _ right: String) -> Bool { left.utf16.lexicographicallyPrecedes(right.utf16) }
+
+    static func fromDirectories(_ directories: [String]) throws -> FontCollection {
+        var faces: [FontFace] = []
+        var seen = Set<String>()
+        for directory in directories.filter({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }).sorted(by: ordinal)
+        where seen.insert(directory.lowercased()).inserted {
+            guard let enumerator = FileManager.default.enumerator(atPath: directory) else { continue }
+            var files: [String] = []
+            for case let relative as String in enumerator where relative.hasSuffix(".ttf") || relative.hasSuffix(".ttc") {
+                files.append(directory + "/" + relative)
+            }
+            for file in files.sorted(by: ordinal) {
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)),
+                      let members = try? TrueTypeFont.collectionMembers([UInt8](data)) else { continue }
+                faces.append(contentsOf: members.compactMap { try? FontFace.load($0) })
+            }
+        }
+        return try choose(faces)
+    }
+
+    private static func systemFontDirectories() -> [String] {
+        let home = NSHomeDirectory()
+        #if os(Linux)
+        return ["/usr/share/fonts", "/usr/local/share/fonts", home + "/.fonts", home + "/.local/share/fonts"]
+        #else
+        return ["/System/Library/Fonts", "/Library/Fonts", home + "/Library/Fonts"]
+        #endif
+    }
+
     private static let plainStyles: Set<String> = [
         "REGULAR", "NORMAL", "PLAIN", "ROMAN", "BOOK", "BOLD", "ITALIC", "OBLIQUE", "BOLD ITALIC", "BOLD OBLIQUE",
     ]

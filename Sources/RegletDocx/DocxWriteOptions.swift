@@ -33,6 +33,9 @@ public struct DocxWriteOptions {
     public var signature: DocxSignatureOptions?
     /// Optional encryption (OF-E01): the package becomes an agile-encrypted compound file (AES-256, SHA-512).
     public var encryption: DocxEncryptionOptions?
+    /// Writes the package as one XML file (Flat OPC, Word's "Word XML Document", `.xml`; ADR-0053) instead of a ZIP
+    /// package. Cannot be combined with `encryption` or `signature`.
+    public var flatOpc: Bool
 
     public init(
         options: WriteOptions = WriteOptions(),
@@ -43,7 +46,8 @@ public struct DocxWriteOptions {
         editableRanges: [String] = [],
         embeddedFonts: FontCollection? = nil,
         signature: DocxSignatureOptions? = nil,
-        encryption: DocxEncryptionOptions? = nil
+        encryption: DocxEncryptionOptions? = nil,
+        flatOpc: Bool = false
     ) {
         self.options = options
         self.template = template
@@ -54,6 +58,7 @@ public struct DocxWriteOptions {
         self.embeddedFonts = embeddedFonts
         self.signature = signature
         self.encryption = encryption
+        self.flatOpc = flatOpc
     }
 
     /// Whether the options need the settings part patched, so a read document cannot be adopted unchanged.

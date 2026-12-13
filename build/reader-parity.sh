@@ -4,13 +4,14 @@
 # The corpus: a feature document written by .NET (tools/parity/ReaderParity.cs), the .NET
 # examples and, when LibreOffice is installed, LibreOffice conversions of both (foreign XML).
 #
-# Usage:  build/reader-parity.sh docx|odt|pdf|html|pdfs [reference-repo]
+# Usage:  build/reader-parity.sh docx|odt|pdf|html|pdfs|rtf [reference-repo]
 #   html  = HTML files (written by .NET, hand-written, LibreOffice's HTML export)
+#   rtf   = RTF files (the feature document and the examples written as RTF by .NET, LibreOffice's RTF export)
 #   pdfs  = the PDFs read with PdfReadOptions.RecoverStructure (ADR-0033)
 #   REGLET_SOFFICE  path to soffice (default: the macOS app bundle, skipped when missing)
 set -euo pipefail
 
-extension="${1:?usage: build/reader-parity.sh docx|odt|pdf|html|pdfs [reference-repo]}"
+extension="${1:?usage: build/reader-parity.sh docx|odt|pdf|html|pdfs|rtf [reference-repo]}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 reference="$(cd "${2:-${REGLET_REFERENCE:-$root/../Reglet}}" && pwd -P)"
 soffice="${REGLET_SOFFICE:-/Applications/LibreOffice.app/Contents/MacOS/soffice}"
@@ -27,6 +28,11 @@ dotnet build "$work/tool" -c Release -v q -nologo > /dev/null
 tool="$work/tool/bin/Release/net10.0/ReaderParity"
 "$tool" gen "$corpus/gen" > /dev/null
 dotnet run --project "$reference/examples/Gallery" -c Release -v q -- --out "$corpus/examples" > /dev/null
+if [ "$extension" = "rtf" ]; then
+  # The gallery writes no RTF: .NET reads its DOCX, ODT and HTML examples and writes them as RTF.
+  mkdir -p "$corpus/examples-rtf"
+  "$tool" rtf "$corpus/examples-rtf" "$corpus"/examples/*.docx "$corpus"/examples/*.odt "$corpus"/examples/*.html
+fi
 
 if [ -x "$soffice" ]; then
   # LibreOffice writes its own XML for the same content: convert the other format to this one.
@@ -35,6 +41,7 @@ if [ -x "$soffice" ]; then
     odt) other=docx; filter=odt ;;
     pdf|pdfs) other=odt; filter=pdf ;;
     html) other=docx; filter=html ;;
+    rtf) other=docx; filter=rtf ;;
   esac
   mkdir -p "$corpus/libreoffice"
   "$soffice" --headless --convert-to "$filter" --outdir "$corpus/libreoffice" \

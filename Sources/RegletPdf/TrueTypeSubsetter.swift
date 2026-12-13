@@ -13,11 +13,11 @@ import RegletFonts
 /// therefore returns `nil` if the structure is unexpected, if there is no saving
 /// or if the check of the result fails; in these cases the complete file is
 /// embedded.
-enum TrueTypeSubsetter {
+package enum TrueTypeSubsetter {
     private static let retainedTables = ["name", "OS/2", "cvt ", "fpgm", "prep", "gasp"]
 
     /// Builds the reduced font file, or `nil` if the complete font must be embedded.
-    static func trySubset(_ font: TrueTypeFont, _ usedGlyphs: Set<UInt16>) -> [UInt8]? {
+    package static func trySubset(_ font: TrueTypeFont, _ usedGlyphs: Set<UInt16>) -> [UInt8]? {
         for tag in ["glyf", "loca", "head", "hhea", "hmtx", "maxp"] {
             if font.table(tag) == nil { return nil }
         }

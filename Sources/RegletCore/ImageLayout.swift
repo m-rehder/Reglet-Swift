@@ -67,7 +67,8 @@ package enum ImageLayout {
         }
     }
 
-    private static func svgSize(_ data: [UInt8]) -> (Double, Double)? {
+    /// The intrinsic size of an SVG in points (as .NET `SvgMetadata.Read`); nil when the bytes are none or have none.
+    package static func svgSize(_ data: [UInt8]) -> (Double, Double)? {
         guard let root = try? XmlPullParser.parse(data), root.name.localName == "svg" else { return nil }
         func length(_ value: String?) -> Double? {
             guard let value else { return nil }

@@ -26,7 +26,8 @@ struct PdfTextSegment: Equatable {
 /// Maps glyph/byte codes of a PDF font to Unicode and supplies the glyph
 /// widths: a ToUnicode CMap wins (for simple and Type0 fonts), otherwise simple
 /// fonts are decoded as WinAnsi. Type0 fonts use 2-byte codes (Identity-H).
-final class PdfFontDecoder {
+// `package`: the rasterizer (RegletImaging) shares the width tables.
+package final class PdfFontDecoder {
     private let toUnicode: PdfToUnicodeMap?
     private let differences: [Int: String]?
     private let texTable: [Int: String]?
@@ -127,7 +128,7 @@ final class PdfFontDecoder {
         return map.isEmpty ? nil : map
     }
 
-    private static func simpleWidths(
+    package static func simpleWidths(
         _ file: PdfFile, _ font: PdfDictionary
     ) throws -> (Int) -> Double? {
         let first = Int(min(max(try file.integer(font["FirstChar"]) ?? 0, 0), 255))
@@ -148,7 +149,7 @@ final class PdfFontDecoder {
         }
     }
 
-    private static func cidWidths(
+    package static func cidWidths(
         _ file: PdfFile, _ font: PdfDictionary
     ) throws -> (Int) -> Double? {
         let descendant: PdfDictionary?
@@ -167,7 +168,7 @@ final class PdfFontDecoder {
                 if index + 1 < w.count, let list = try file.array(w[index + 1]) {
                     var offset = 0
                     while offset < list.count, firstCid + Int64(offset) <= 0xFFFF {
-                        if let value = try file.number(list[offset]) {
+                        if firstCid + Int64(offset) >= 0, let value = try file.number(list[offset]) {
                             map[Int(firstCid) + offset] = value
                         }
                         offset += 1
@@ -176,7 +177,8 @@ final class PdfFontDecoder {
                 } else if index + 2 < w.count,
                           let lastCid = try file.integer(w[index + 1]),
                           let value = try file.number(w[index + 2]) {
-                    var cid = firstCid
+                    // From 0: a negative first CID from a file would fill millions of entries no code reaches.
+                    var cid = max(firstCid, 0)
                     while cid <= min(lastCid, 0xFFFF) {
                         map[Int(cid)] = value
                         cid += 1
@@ -192,11 +194,14 @@ final class PdfFontDecoder {
 }
 
 /// Reads the relevant mappings of a ToUnicode CMap (bfchar and bfrange).
-final class PdfToUnicodeMap {
+package final class PdfToUnicodeMap {
     private static let maxCode = 0xFFFF
     private var map: [Int: String] = [:]
+    // The characters bfrange entries may still write: a long target times 65,536 codes, range after range, would take
+    // gigabytes; a real map writes a few characters a code.
+    private var rangeCharacters = 1 << 22
 
-    static func parse(_ cmap: String) throws -> PdfToUnicodeMap {
+    package static func parse(_ cmap: String) throws -> PdfToUnicodeMap {
         let result = PdfToUnicodeMap()
         let parser = PdfObjectParser(PdfLexer(Array(cmap.utf8)))
 
@@ -220,7 +225,7 @@ final class PdfToUnicodeMap {
         return result
     }
 
-    func get(_ code: Int) -> String? { map[code] }
+    package func get(_ code: Int) -> String? { map[code] }
 
     private func readBfChar(_ parser: PdfObjectParser) throws {
         while parser.peek(0).kind == .string {
@@ -272,6 +277,8 @@ final class PdfToUnicodeMap {
                     let lastUnit = units[units.count - 1]
                     var code = start
                     while code <= end, Int(lastUnit) + (code - start) <= Int(UInt16.max) {
+                        rangeCharacters -= units.count
+                        if rangeCharacters < 0 { break }
                         var all = prefix
                         all.append(UInt16(Int(lastUnit) + (code - start)))
                         map[code] = String(decoding: all, as: UTF16.self)
@@ -326,7 +333,7 @@ final class PdfToUnicodeMap {
 /// state (`q`/`Q`/`cm`) and form XObjects (`Do`). Glyph advances come from the
 /// font widths so that pieces carry their real extent. Inline images
 /// (`BI` … `ID` … `EI`) are skipped as raw data.
-enum PdfTextExtractor {
+package enum PdfTextExtractor {
     /// Maximum nesting of form XObjects (guards against cycles and hostile depth).
     private static let maxFormDepth = 16
 
@@ -415,7 +422,7 @@ enum PdfTextExtractor {
 
     /// Skips an inline image: the dictionary up to `ID` and the raw data up to
     /// `EI`. The binary data must not reach the lexer.
-    static func skipInlineImage(_ content: [UInt8], _ parser: PdfObjectParser) {
+    package static func skipInlineImage(_ content: [UInt8], _ parser: PdfObjectParser) {
         let position = parser.pos
         let id = findOperator(content, (UInt8(ascii: "I"), UInt8(ascii: "D")), position)
         guard id >= 0 else {

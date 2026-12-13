@@ -29,7 +29,7 @@ public enum MailMerge {
         switch format {
         case .docx: fileExtension = "docx"
         case .odt: fileExtension = "odt"
-        case .pdf, .html:
+        case .pdf, .html, .markdown, .text, .flatOpc, .rtf, .doc:
             throw RegletError.unsupported(
                 "Mail merge is only supported for DOCX and ODT templates.")
         }

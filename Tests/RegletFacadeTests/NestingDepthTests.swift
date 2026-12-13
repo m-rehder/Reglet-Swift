@@ -33,7 +33,7 @@ final class NestingDepthTests: XCTestCase {
             try document(Paragraph(TextRun(text: "x")), header: HeaderFooter(try nestedTables(300))),
             try document(mixed),
         ]
-        for format in [DocumentFormat.docx, .odt, .pdf] {
+        for format in [DocumentFormat.docx, .odt, .pdf, .rtf] {
             for doc in rejected {
                 var output: [UInt8] = []
                 XCTAssertThrowsError(try DocumentWriter.write(doc, to: &output, format: format)) { error in

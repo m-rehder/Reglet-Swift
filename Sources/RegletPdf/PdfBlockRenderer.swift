@@ -68,6 +68,11 @@ final class PdfBlockRenderer {
         let contour: ImageContour?
     }
     var floatZones: [FloatZone] = []
+    /// SVGs converted once (the resources they register are the document's); nil (reported) when one cannot be. The
+    /// image is kept with its drawing, so that its identifier is not reused by another image.
+    var vectorDrawings: [ObjectIdentifier: (image: ImageBlock, drawing: SvgDrawing?)] = [:]
+    /// One picture an object, so that its drawing is converted once however often the object is laid out.
+    var previews: [ObjectIdentifier: ImageBlock] = [:]
     /// The space after of the last rendered paragraph (not part of a band's height).
     var trailingSpace = 0.0
     /// Space after the paragraph just drawn; the next paragraph takes the larger of it and its own space before.
@@ -169,9 +174,12 @@ final class PdfBlockRenderer {
             try handler.report("PDF: an embedded object without a preview is not drawn.")
             return nil
         }
-        return try ImageBlock(
+        if let image = previews[ObjectIdentifier(embedded)] { return image }
+        let image = try ImageBlock(
             preview.data, mediaType: preview.mediaType, altText: embedded.progId.isEmpty ? nil : embedded.progId,
             width: embedded.width, height: embedded.height)
+        previews[ObjectIdentifier(embedded)] = image
+        return image
     }
 
     /// DOCX and ODT carry a floating object in a paragraph of its own, which Word and LibreOffice lay
@@ -208,7 +216,9 @@ final class PdfBlockRenderer {
             try renderImage(image)
             if image.takesAnchorLine { try renderAnchorParagraph(image.wrap, indent, listLevel, next) }
         case let canvas as CanvasBlock:
-            try (canvas.drawing as? PdfCanvasPage)?.render(page, images)
+            try (canvas.drawing as? PdfCanvasPage)?.render(page, images) { [outline, page] name, y in
+                outline.addBookmark(name, page.currentPageObject, y)
+            }
         case let embedded as EmbeddedObject:
             if let previewImage = try previewImage(embedded) { try renderImage(previewImage) }
         case let toc as TableOfContents:
@@ -512,9 +522,17 @@ final class PdfBlockRenderer {
         return drawing
     }
 
+    /// An SVG converted once per image (block and inline pictures); nil (reported) when it cannot be.
+    func vectorDrawing(_ image: ImageBlock) throws -> SvgDrawing? {
+        if let cached = vectorDrawings[ObjectIdentifier(image)] { return cached.drawing }
+        let drawing = try convertSvg(image)
+        vectorDrawings[ObjectIdentifier(image)] = (image, drawing)
+        return drawing
+    }
+
     private func renderVectorImage(_ image: ImageBlock) throws {
         let size = try ImageLayout.resolve(image)
-        guard let drawing = try convertSvg(image) else { return }
+        guard let drawing = try vectorDrawing(image) else { return }
         guard size.width.points > 0, size.height.points > 0 else { return }
         if image.wrap != .none {
             let page = self.page
@@ -1098,7 +1116,7 @@ final class PdfBlockRenderer {
 
             var marker: ListMarker? = ListMarker(
                 text: spec.kind == .number
-                    ? Self.formatListNumber(number, spec.format) + "." : bullet(level),
+                    ? ListNumbers.format(number, spec.format) + "." : bullet(level),
                 x: markerX, color: spec.numberColor, bold: spec.numberBold)
 
             for (index, block) in item.blocks.enumerated() {
@@ -1141,43 +1159,6 @@ final class PdfBlockRenderer {
         default: symbol = "\u{25AA}"
         }
         return page.fontCatalog.getFont(nil, false, false).canEncode(symbol) ? symbol : "\u{2022}"
-    }
-
-    static func formatListNumber(_ number: Int, _ format: ListNumberFormat) -> String {
-        switch format {
-        case .lowerRoman: return toRoman(number).lowercased()
-        case .upperRoman: return toRoman(number)
-        case .lowerLetter: return toLetters(number).lowercased()
-        case .upperLetter: return toLetters(number)
-        default: return String(number)
-        }
-    }
-
-    static func toRoman(_ number: Int) -> String {
-        if number < 1 || number > 3999 { return String(number) }
-        let numerals: [(Int, String)] = [
-            (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
-            (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
-            (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
-        ]
-        var value = number
-        var builder = ""
-        for (amount, text) in numerals {
-            while value >= amount { builder += text; value -= amount }
-        }
-        return builder
-    }
-
-    static func toLetters(_ number: Int) -> String {
-        if number < 1 { return String(number) }
-        var value = number
-        var builder = ""
-        while value > 0 {
-            value -= 1
-            builder.insert(Character(UnicodeScalar(UInt8(65 + value % 26))), at: builder.startIndex)
-            value /= 26
-        }
-        return builder
     }
 }
 

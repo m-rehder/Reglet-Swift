@@ -60,6 +60,6 @@ enum PdfLongTermValidation {
                 }
             }
         }
-        return update.complete()
+        return try update.complete()
     }
 }

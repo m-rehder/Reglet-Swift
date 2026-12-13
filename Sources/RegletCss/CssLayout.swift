@@ -1,0 +1,1951 @@
+import RegletCore
+import RegletPdf
+
+/// A drawing on one page, in PDF coordinates of that page; `stack` and `clip` are the stacking context and clip it
+/// belongs to (0: the root, none).
+struct CssOperation {
+    var page: Int
+    var draw: (PdfCanvasPage) -> Void
+    var stack = 0
+    var clip = 0
+}
+
+/// The drawings of one box's background and borders, filled once its height is known (held by reference, as the
+/// layout takes runs of slots out again when it lays a box out anew).
+final class CssSlot {
+    var operations: [CssOperation] = []
+    /// 0 for blocks in the flow, 1 for floats and inline-blocks and what is inside them (painted above the flow's).
+    let layer: Int
+    let stack: Int
+    let clip: Int
+
+    init(_ layer: Int, stack: Int = 0, clip: Int = 0) {
+        self.layer = layer
+        self.stack = stack
+        self.clip = clip
+    }
+}
+
+/// The block layout of step 10a (CSS 2.1 §8, §9.4.1, §10.3.3, §10.6.3, §13.3), as .NET `CssLayout`: boxes stacked in
+/// one flow whose y runs through the pages, each page holding `pageHeight` of it. Margins collapse (siblings, parent and
+/// first or last child, empty boxes); a margin that reaches over a page break is cut there; forced breaks,
+/// `break-inside: avoid`, orphans and widows move content to the next page. Backgrounds and borders are drawn on every
+/// page a box covers, its top border on the first and its bottom border on the last.
+final class CssLayout {
+    private static let epsilon = 1e-6
+
+    /// A box whose top border edge is placed once the margins above it are resolved.
+    private final class Frame {
+        var top: Double?
+    }
+
+    private let fonts: CssFonts
+    private let inline: CssInlineLayout
+    private let pageHeight: Double
+    private let top: Double
+    private let paperHeight: Double
+    private let warn: (String) -> Void
+    private let isCancelled: () -> Bool
+    // CSS 2.1 Appendix E without positioned boxes: the page background, then the backgrounds and borders of all blocks
+    // in tree order (each group filled once its box's height is known), then the content (text, images, markers).
+    private var canvas: [CssOperation] = []
+    private var backgrounds: [CssSlot] = []
+    private var content: [CssOperation] = []
+    private(set) var bookmarks: [(page: Int, name: String, y: Double)] = []
+    private var waiting: [Frame] = []
+    private var y = 0.0
+    private var positive = 0.0
+    private var negative = 0.0
+    private var breakPending = false
+    private var markers: [(marker: CssMarker, x: Double)] = []
+    private var insideMarker: CssMarker?
+    private var lastPage = 0
+    private let sizing: CssTableSizing
+    // Inside a table cell: forced page breaks do not apply (CSS 2.1 §13.3.1 allows breaks between rows only).
+    private var cellDepth = 0
+    private var floats = FloatList()
+    private var stacks = [StackContext(parent: -1, z: 0, order: 0)]
+    private var clips = [ClipArea(parent: -1, stack: 0)]
+    private var containers: [Container] = []
+    private let fixedBoxes = Container()
+    private var stack = 0
+    private var clip = 0
+    // Inside a repeated table header: its absolute boxes are not noted again.
+    private var repeating = 0
+    private var pageLeft = 0.0
+    private var pageWidth = 0.0
+    // The padding box of the block or table laid out last, for the absolute boxes it holds.
+    private var paddingBox = (left: 0.0, top: 0.0, width: 0.0, bottom: 0.0)
+    // 0 for blocks in the flow, 1 while a float or inline-block is laid out (their backgrounds paint above the flow's).
+    private var layer = 0
+    // Inside a measurement: floats are placed by their measured size and inline-blocks are not drawn.
+    private var measuring = 0
+    private var measured: [MeasureKey: (height: Double, first: Double?, last: Double?)] = [:]
+    // The baselines of the first and last line drawn, for the baseline of an inline-block (CSS 2.1 §10.8.1).
+    private var firstBaseline: Double?
+    private var lastBaseline: Double?
+
+    /// What a layout pass changes, to go back to and lay out again (a box or row moved to the next page).
+    private struct Snapshot {
+        let backgrounds: Int
+        let content: Int
+        let bookmarks: Int
+        let page: Int
+        let markers: [(marker: CssMarker, x: Double)]
+        let inside: CssMarker?
+        let floats: Int
+        let container: Container?
+        let pending: Int
+        let fixed: Int
+        let pageNames: Int
+        let lastName: (page: Int, name: String?)
+        let flowName: String?
+    }
+
+    private func save() -> Snapshot {
+        Snapshot(
+            backgrounds: backgrounds.count, content: content.count, bookmarks: bookmarks.count, page: lastPage, markers: markers,
+            inside: insideMarker, floats: floats.boxes.count, container: containers.last, pending: containers.last?.pending.count ?? 0,
+            fixed: fixedBoxes.pending.count, pageNames: pageNames.count, lastName: pageNames.last ?? (0, nil), flowName: flowName)
+    }
+
+    private func restore(_ snapshot: Snapshot) {
+        backgrounds.removeSubrange(snapshot.backgrounds...)
+        content.removeSubrange(snapshot.content...)
+        bookmarks.removeSubrange(snapshot.bookmarks...)
+        lastPage = snapshot.page
+        markers = snapshot.markers
+        insideMarker = snapshot.inside
+        positive = 0
+        negative = 0
+        floats.truncate(snapshot.floats)
+        snapshot.container?.truncate(snapshot.pending)
+        fixedBoxes.truncate(snapshot.fixed)
+        // Names are only added, or the last one replaced on the same page.
+        pageNames.removeSubrange(snapshot.pageNames...)
+        if snapshot.pageNames > 0 { pageNames[pageNames.count - 1] = snapshot.lastName }
+        flowName = snapshot.flowName
+    }
+
+    /// - Parameters:
+    ///   - pageHeight: The height of the page area (the paper less its top and bottom margins).
+    ///   - top: The top margin of the page.
+    ///   - paperHeight: The height of the paper.
+    init(_ fonts: CssFonts, pageHeight: Double, top: Double, paperHeight: Double, warn: @escaping (String) -> Void, isCancelled: @escaping () -> Bool) {
+        self.fonts = fonts
+        inline = CssInlineLayout(fonts, pageHeight)
+        sizing = CssTableSizing(inline)
+        self.pageHeight = pageHeight
+        self.top = top
+        self.paperHeight = paperHeight
+        self.warn = warn
+        self.isCancelled = isCancelled
+    }
+
+    /// The drawings in painting order.
+    var operations: [CssOperation] { canvas + painted() }
+
+    var pageCount: Int { lastPage + 1 }
+
+    /// Where the flow ended: the height of what was laid out.
+    var height: Double { y }
+
+    /// The min-content and max-content widths of a box with its margins, borders and padding (a margin box's, step 10e).
+    func intrinsic(_ box: CssBlock) throws -> (min: Double, max: Double) {
+        inline.inlineBlockSize = { [unowned self] box, lineWidth in try self.inlineBlockSize(box, lineWidth) }
+        inline.outerIntrinsic = { [unowned self] box in try self.outerIntrinsic(box) }
+        return try outerIntrinsic(box)
+    }
+
+    /// The name of the page each named run of pages starts on (CSS Paged Media §7.1), in page order.
+    private var pageNames: [(page: Int, name: String?)] = []
+    // The page name of the box being laid out (its own or its ancestor's), and that of the pages being filled.
+    private var pageName: String?
+    private var flowName: String?
+
+    /// The name of each page (lower case), nil for an unnamed one.
+    func namesOfPages() -> [String?] {
+        var names = [String?](repeating: nil, count: pageCount)
+        var next = 0
+        var name: String?
+        for page in 0..<names.count {
+            while next < pageNames.count && pageNames[next].page <= page {
+                name = pageNames[next].name
+                next += 1
+            }
+            names[page] = name
+        }
+        return names
+    }
+
+    /// The page name a box starts with (css-page-3 §7.1): its own, else that of its first child in the flow (a top caption
+    /// of a table), so a wrapper with padding around a named first child does not stay behind on the page before.
+    private static func startName(_ box: CssBlock) -> String? {
+        var current: CssBlock? = box
+        while let block = current {
+            if let name = block.style.page { return name }
+            if let table = block.table {
+                current = table.captions.first { !$0.style.captionBottom }
+            } else {
+                current = block.inlines == nil ? block.children.first { !$0.style.outOfFlow && $0.style.float == "none" } : nil
+            }
+        }
+        return nil
+    }
+
+    /// A box in the flow whose page name differs from that of the pages being filled starts a page of that name: `name`
+    /// is the name the box starts with, `own` that of the box itself, which the boxes in it take unless they have their own.
+    private func namePage(_ name: String?, _ own: String?) {
+        pageName = own
+        if name == flowName { return }
+        forcedBreak()
+        flowName = name
+        let page = self.page(y)
+        if let last = pageNames.last, last.page >= page {
+            pageNames[pageNames.count - 1] = (page, name)
+        } else {
+            pageNames.append((page, name))
+        }
+    }
+
+    /// Lays out the root box in a page area of width `width` starting at `left`.
+    func layout(_ root: CssBlock, left: Double, width: Double) throws {
+        inline.inlineBlockSize = { [unowned self] box, lineWidth in try self.inlineBlockSize(box, lineWidth) }
+        inline.outerIntrinsic = { [unowned self] box in try self.outerIntrinsic(box) }
+        pageLeft = left
+        pageWidth = width
+        let initial = pushContainer()
+        try block(root, left, width)
+        _ = try resolve()
+
+        // The page holds the floats that reach below the content.
+        y = max(y, floatBottom("both"))
+        try use(endPage(y))
+
+        // Boxes positioned against the first page, then those fixed on every page.
+        try popContainer(initial, (left, 0, width, pageHeight))
+        try layoutFixed()
+    }
+
+    private func page(_ y: Double) -> Int { max(0, Int(((y + Self.epsilon) / pageHeight).rounded(.down))) }
+
+    /// The page an end position belongs to: one that falls on a page break ends the page before it.
+    private func endPage(_ y: Double) -> Int { max(0, Int(((y - Self.epsilon) / pageHeight).rounded(.up)) - 1) }
+
+    private func atPageStart(_ y: Double) -> Bool { y - Double(page(y)) * pageHeight < Self.epsilon }
+
+    private func nextPageStart(_ y: Double) -> Double { Double(page(y) + 1) * pageHeight }
+
+    /// The height on the paper (from its top) of a flow position on its page.
+    private func paperY(_ y: Double, _ page: Int) -> Double { top + (y - Double(page) * pageHeight) }
+
+    /// The PDF y (from the bottom of the paper) of a flow position on its page.
+    private func pdfY(_ y: Double, _ page: Int) -> Double { paperHeight - paperY(y, page) }
+
+    private func use(_ page: Int) throws {
+        guard page > lastPage else { return }
+        if page >= ResourceLimits.default.maxPages { throw RegletError.validation("The HTML document lays out to too many pages.") }
+        lastPage = page
+    }
+
+    private func newSlot() -> CssSlot {
+        let slot = CssSlot(layer, stack: stack, clip: clip)
+        backgrounds.append(slot)
+        return slot
+    }
+
+    private func draw(_ page: Int, _ draw: @escaping (PdfCanvasPage) -> Void) throws {
+        try use(page)
+        var draw = draw
+        if repeating > 0 {
+            // A repeated table header is a pagination artifact: its content is tagged once, where it first stands.
+            let repeated = draw
+            draw = { page in
+                page.layoutBeginArtifact()
+                repeated(page)
+                page.layoutEndArtifact()
+            }
+        }
+        content.append(CssOperation(page: page, draw: draw, stack: stack, clip: clip))
+    }
+
+    /// Draws content: marked as its element's, or as an artifact without one.
+    private static func tagged(_ page: PdfCanvasPage, _ tag: PdfTag?, _ key: Int64, _ draw: () -> Void) {
+        if let tag { page.layoutBeginTagged(tag, key: key) } else { page.layoutBeginArtifact() }
+        draw()
+        if tag != nil { page.layoutEndTagged() } else { page.layoutEndArtifact() }
+    }
+
+    private func margin(_ margin: Double) {
+        if margin >= 0 { positive = max(positive, margin) } else { negative = min(negative, margin) }
+    }
+
+    /// Places the collapsed margins: the boxes waiting for their top get it. A margin that reaches over a page break
+    /// ends there, so the content after it starts at the top of the next page.
+    private func resolve() throws -> [Frame] {
+        let before = y
+        var after = before + positive + negative
+        let pageStart = Double(page(before)) * pageHeight
+        if after < pageStart {
+            after = pageStart
+        } else if page(after) > page(before) && !atPageStart(after) {
+            after = nextPageStart(before)
+        }
+        y = after
+        positive = 0
+        negative = 0
+        let placed = waiting
+        for frame in waiting { frame.top = y }
+        waiting.removeAll()
+        return placed
+    }
+
+    /// Starts a new page, dropping the margins before the break.
+    private func forcedBreak() {
+        breakPending = false
+        if y <= Self.epsilon { return }
+        if !atPageStart(y) { y = nextPageStart(y) }
+        positive = 0
+        negative = 0
+    }
+
+    private func flowBlock(_ box: CssBlock, _ containingLeft: Double, _ containingWidth: Double) throws {
+        if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
+        let style = box.style
+        if cellDepth == 0 && (breakPending || style.breakBefore == .page) { forcedBreak() }
+        var (containingLeft, containingWidth) = (containingLeft, containingWidth)
+        if style.clear != "none" && floatBottom(style.clear) > y + Self.epsilon {
+            // Clearance: the box starts below the floats (shortcut: its top margin is taken into the clearance).
+            _ = try resolve()
+            y = max(y, floatBottom(style.clear))
+        }
+        var room: (left: Double, width: Double)?
+        if (box.table != nil || box.image != nil || style.ownContext) && floatBottom("both") > y + max(0, positive) + Self.epsilon {
+            // A table, picture or box with its own context does not overlap floats: it stands beside them or below.
+            _ = try resolve()
+            room = (containingLeft, containingWidth)
+            (containingLeft, containingWidth) = beside(try needed(box, containingWidth), containingLeft, containingWidth)
+        }
+        if box.table != nil {
+            try table(box, containingLeft, containingWidth, room: room)
+            return
+        }
+
+        // Horizontal: CSS 2.1 §10.3.3, and §10.3.4 for a replaced element.
+        let borderLeft = style.border[3].used, borderRight = style.border[1].used
+        let borderTop = style.border[0].used, borderBottom = style.border[2].used
+        let paddingLeft = style.padding[3].resolve(containingWidth), paddingRight = style.padding[1].resolve(containingWidth)
+        let paddingTop = style.padding[0].resolve(containingWidth), paddingBottom = style.padding[2].resolve(containingWidth)
+        let (frame, marginLeft, contentWidth, imageHeight) = Self.horizontal(
+            box, containingWidth, pageHeight - borderTop - borderBottom - paddingTop - paddingBottom,
+            borderLeft + borderRight + paddingLeft + paddingRight)
+        let borderBoxLeft = containingLeft + marginLeft
+        let contentLeft = borderBoxLeft + borderLeft + paddingLeft
+        let borderBoxWidth = contentWidth + borderLeft + borderRight + paddingLeft + paddingRight
+
+        // Vertical start: the top margin collapses with the margins before it unless a border or padding stands between.
+        margin(style.margin[0].resolve(containingWidth))
+        let hasTopEdge = borderTop > 0 || paddingTop > 0 || box.image != nil
+        if box.image != nil {
+            // A replaced box does not break: it moves to the next page whole.
+            _ = try resolve()
+            let total = borderTop + paddingTop + imageHeight + paddingBottom + borderBottom
+            if total <= pageHeight && page(y) != endPage(y + total) && !atPageStart(y) { y = nextPageStart(y) }
+            frame.top = y
+        } else if style.avoidBreakInside || hasTopEdge {
+            // shortcut: a box that avoids breaks inside resolves its top margin first, so its first child's margin no longer collapses through it.
+            _ = try resolve()
+            frame.top = y
+        } else {
+            waiting.append(frame)
+        }
+
+        let start = save()
+        var slot = newSlot()
+        mark(box.marker, contentLeft)
+
+        let topEdge = hasTopEdge ? borderTop + paddingTop : 0
+
+        // overflow other than visible clips what is inside to the padding box.
+        let clips = style.overflow != "visible" && box.image == nil
+        let outerClip = clip
+        func openClip() {
+            guard clips else { return }
+            clip = newClip()
+            if style.relative { containers[containers.count - 1].clip = clip }
+        }
+        openClip()
+        try boxContent(box, contentLeft, contentWidth, imageHeight, topEdge)
+        var bottom = try close(box, frame, hasTopEdge, borderTop + paddingTop, borderBottom + paddingBottom, containingWidth)
+
+        if style.avoidBreakInside, let top = frame.top, page(top) != endPage(bottom), bottom - top <= pageHeight, !atPageStart(top) {
+            // Laid out again from the top of the next page.
+            restore(start)
+            y = nextPageStart(top)
+            frame.top = y
+            clip = outerClip
+            slot = newSlot()
+            mark(box.marker, contentLeft)
+            openClip()
+            try boxContent(box, contentLeft, contentWidth, imageHeight, topEdge)
+            bottom = try close(box, frame, hasTopEdge, borderTop + paddingTop, borderBottom + paddingBottom, containingWidth)
+        }
+
+        if let own = box.marker {
+            let pending = markers.count
+            markers.removeAll { $0.marker === own }
+            if markers.count < pending || insideMarker === own {
+                // A list item without a line: its marker stands at its top.
+                if insideMarker === own { insideMarker = nil }
+                try drawMarker(own, contentLeft, frame.top! + inline.strut(own.style).top)
+            }
+        }
+
+        if let id = box.id, !id.isEmpty, let anchorTop = frame.top {
+            try use(page(anchorTop))
+            bookmarks.append((page(anchorTop), id, paperY(anchorTop, page(anchorTop))))
+        }
+
+        paddingBox = (borderBoxLeft + borderLeft, frame.top! + borderTop, borderBoxWidth - borderLeft - borderRight, bottom - borderBottom)
+        if clips {
+            setClip(clip, paddingBox)
+            clip = outerClip
+        }
+        try paint(slot, style, borderBoxLeft, frame.top!, borderBoxWidth, bottom)
+        if style.breakAfter == .page && cellDepth == 0 { breakPending = true }
+    }
+
+    /// A list item's marker waits for the first line inside the item: an outside marker beside it (the markers of items
+    /// that start with another item all stand at that line), an inside marker opening it.
+    private func mark(_ marker: CssMarker?, _ contentLeft: Double) {
+        guard let marker else { return }
+        if marker.inside { insideMarker = marker } else { markers.append((marker, contentLeft)) }
+    }
+
+    /// The frame, left margin, used width and, for a replaced element, height of a box.
+    private static func horizontal(
+        _ box: CssBlock, _ containingWidth: Double, _ pageHeight: Double, _ edges: Double
+    ) -> (Frame, marginLeft: Double, contentWidth: Double, imageHeight: Double) {
+        let style = box.style
+        let left = style.margin[3], right = style.margin[1]
+        let boxEdges = style.borderBox ? edges : 0
+        var imageHeight = 0.0
+        var width: Double?
+        if let image = box.image {
+            let size = CssImageSize.resolve(image, style, containingWidth, pageHeight)
+            width = size.width
+            imageHeight = size.height
+        } else if !style.width.isAuto {
+            width = style.width.resolve(containingWidth) - boxEdges
+        }
+
+        let maxWidth = style.maxWidth.isNone ? Double.infinity : style.maxWidth.resolve(containingWidth) - boxEdges
+        let minWidth = style.minWidth.resolve(containingWidth) - boxEdges
+        if let fixed = width { width = max(min(fixed, maxWidth), minWidth) }
+
+        if width == nil {
+            let marginLeft = left.resolve(containingWidth)
+            let auto = containingWidth - marginLeft - right.resolve(containingWidth) - edges
+            let contentWidth = max(0, max(min(auto, maxWidth), minWidth))
+            if contentWidth < auto && (left.isAuto || right.isAuto) {
+                width = contentWidth
+            } else {
+                return (Frame(), marginLeft, contentWidth, imageHeight)
+            }
+        }
+
+        let contentWidth = max(0, width!)
+        let free = containingWidth - contentWidth - edges
+        let marginLeft: Double
+        switch (left.isAuto, right.isAuto) {
+        case (true, true): marginLeft = max(0, free / 2)
+        case (true, false): marginLeft = max(0, free - right.resolve(containingWidth))
+        default: marginLeft = left.resolve(containingWidth)
+        }
+        return (Frame(), marginLeft, contentWidth, imageHeight)
+    }
+
+    private func boxContent(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double, _ imageHeight: Double, _ topEdge: Double) throws {
+        if box.style.ownContext {
+            try ownContext(box, contentLeft, contentWidth, imageHeight, topEdge)
+        } else {
+            try content(box, contentLeft, contentWidth, imageHeight, topEdge)
+        }
+    }
+
+    private func content(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double, _ imageHeight: Double, _ topEdge: Double) throws {
+        y += topEdge
+        if let image = box.image {
+            let top = y
+            let page = page(top)
+            try drawImage(page, image, contentLeft, pdfY(top + imageHeight, page), contentWidth, imageHeight, box.tag)
+            y = top + imageHeight
+        } else if box.inlines != nil {
+            try lines(box, contentLeft, contentWidth)
+        } else {
+            for child in box.children { try block(child, contentLeft, contentWidth) }
+        }
+    }
+
+    /// Ends a box: its height, padding and border at the bottom, and the margin that follows it. Returns the bottom of its border box.
+    private func close(_ box: CssBlock, _ frame: Frame, _ hasTopEdge: Bool, _ topEdge: Double, _ bottomEdge: Double, _ containingWidth: Double) throws -> Double {
+        let style = box.style
+        // A replaced box is as high as its picture, which already took the CSS height into account.
+        let sized = box.image == nil
+        let edges = style.borderBox ? topEdge + bottomEdge : 0
+        let height: Double? = sized && style.height.kind == .points ? style.height.value - edges : nil
+        let minHeight = sized && style.minHeight.kind == .points ? style.minHeight.value - edges : 0
+        let maxHeight = sized && style.maxHeight.kind == .points ? style.maxHeight.value - edges : Double.infinity
+        let hasBottomEdge = bottomEdge > 0 || (height ?? 0) > 0 || minHeight > 0
+        var empty = false
+        if frame.top == nil {
+            if hasBottomEdge {
+                _ = try resolve()
+            } else {
+                // An empty box: its margins collapse through it.
+                waiting.removeAll { $0 === frame }
+                frame.top = y + positive + negative
+                empty = true
+            }
+        } else if hasBottomEdge {
+            _ = try resolve()
+        }
+
+        let contentTop = frame.top! + (hasTopEdge ? topEdge : 0)
+        var contentHeight = max(0, y - contentTop)
+        if let height { contentHeight = max(0, height) }
+        contentHeight = max(min(contentHeight, maxHeight), minHeight)
+        if !empty && (hasBottomEdge || height != nil || contentHeight < y - contentTop) {
+            y = contentTop + contentHeight + bottomEdge
+        }
+
+        try use(endPage(y))
+        margin(style.margin[2].resolve(containingWidth))
+        return y
+    }
+
+    private func lines(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double) throws {
+        if CssInlineLayout.hasFloats(box) || floatBottom("both") > y + max(0, positive) + Self.epsilon {
+            try floatLines(box, contentLeft, contentWidth)
+            return
+        }
+        let lines = try inline.lines(box, contentWidth, insideMarker, isCancelled)
+        if lines.isEmpty { return }
+        insideMarker = nil
+
+        let placedFrames = try resolve()
+        let start = y
+        let positions = self.positions(lines, box.style)
+        if positions[0] > start + Self.epsilon {
+            // The first line moved to the next page; the boxes that start with it move along.
+            for frame in placedFrames { frame.top = positions[0] }
+        }
+
+        for (i, line) in lines.enumerated() {
+            let top = positions[i]
+            let page = page(top)
+            let baseline = top + line.top
+            for (outside, markerX) in markers { try drawMarker(outside, markerX, baseline) }
+            markers.removeAll()
+            try drawLine(line, page, contentLeft, baseline)
+        }
+        y = positions[positions.count - 1] + lines[lines.count - 1].height
+    }
+
+    /// The tops of the lines in the flow: a line that would cross a page break starts the next page, keeping orphans and widows.
+    private func positions(_ lines: [CssLine], _ style: CssStyle) -> [Double] {
+        var positions = [Double](repeating: 0, count: lines.count)
+        var y = self.y
+        var firstOnPage = 0
+        var startedAtTop = atPageStart(y)
+        var i = 0
+        while i < lines.count {
+            let height = lines[i].height
+            let moves = height <= pageHeight && page(y) != endPage(y + height) && !atPageStart(y)
+
+            // A line that starts a page exactly where the one before ended is a break as well.
+            let falls = !moves && i > firstOnPage && atPageStart(y) && page(y) > page(positions[i - 1])
+            if moves || falls {
+                var breakAt = i
+                if firstOnPage == 0 && !startedAtTop && i < style.orphans {
+                    breakAt = 0
+                } else if lines.count - i < style.widows {
+                    let earlier = lines.count - style.widows
+                    if earlier > firstOnPage && (firstOnPage > 0 || startedAtTop || earlier >= style.orphans) { breakAt = earlier }
+                }
+                firstOnPage = breakAt
+                startedAtTop = true
+                if breakAt < i || moves {
+                    y = nextPageStart(breakAt < i ? positions[breakAt] : y)
+                    i = breakAt
+                    continue
+                }
+            }
+            positions[i] = y
+            y += height
+            i += 1
+        }
+        return positions
+    }
+
+    private func drawLine(_ line: CssLine, _ page: Int, _ contentLeft: Double, _ baseline: Double) throws {
+        var x = contentLeft + line.left
+        for atom in line.atoms {
+            atom.x = x
+            x += atom.width + atom.extra
+        }
+
+        let pdfBaseline = pdfY(baseline, page)
+        let hidden = !line.atoms.isEmpty && line.atoms.allSatisfy { $0.style.hidden }
+
+        // Backgrounds of inline elements behind the text, the outer element first.
+        var spans: [(span: CssSpan, left: Double, right: Double, link: PdfTag?)] = []
+        var indexes: [ObjectIdentifier: Int] = [:]
+        for atom in line.atoms {
+            var current = atom.span
+            while let span = current {
+                let right = atom.x + atom.width + (atom.kind == .space ? atom.extra : 0)
+                if let index = indexes[ObjectIdentifier(span)] {
+                    spans[index] = (span, min(spans[index].left, atom.x), max(spans[index].right, right), spans[index].link)
+                } else {
+                    // The link element of this line's part of a link: that of its first atom here (a link split by a block has one in each).
+                    var link = atom.tag
+                    while let found = link, found.role != "Link" { link = found.parent }
+                    indexes[ObjectIdentifier(span)] = spans.count
+                    spans.append((span, atom.x, right, link))
+                }
+                current = span.parent
+            }
+        }
+
+        // A trailing space does not stretch a background or link.
+        let lastContent = line.atoms.lastIndex { $0.kind != .space && $0.kind != .anchor }
+        let contentRight = lastContent.map { line.atoms[$0].x + line.atoms[$0].width } ?? x
+        for (span, left, right, linkElement) in spans.enumerated().sorted(by: { ($0.element.span.depth, $0.offset) < ($1.element.span.depth, $1.offset) }).map(\.element) {
+            let spanRight = min(right, contentRight)
+            if spanRight <= left { continue }
+            if let background = span.style.background, !span.style.hidden {
+                let font = fonts.font(span.style)
+                let ascent = font.metrics.ascentEm * span.style.fontSize
+                let descent = font.metrics.descentEm * span.style.fontSize
+                let bottom = pdfBaseline + span.style.baselineShift - descent
+                try draw(page) { $0.layoutFill(x: left, y: bottom, width: spanRight - left, height: ascent + descent, color: background) }
+            }
+            if let link = span.link, span.parent == nil || span.parent!.link != link {
+                let (size, linkTag) = (span.style.fontSize, linkElement)
+                try draw(page) { $0.layoutLink(link, x1: left, x2: spanRight, baseline: pdfBaseline, fontSize: size, tag: linkTag) }
+            }
+        }
+
+        for atom in line.atoms {
+            switch atom.kind {
+            case .anchor:
+                bookmarks.append((page, atom.text, paperHeight - pdfBaseline - line.top))
+            case .image where !atom.style.hidden:
+                try drawImage(page, atom.image!, atom.x, pdfBaseline + atom.style.baselineShift, atom.width, atom.imageHeight, atom.tag)
+            case .bullet where !atom.style.hidden:
+                try drawBullet(page, atom.text, atom.style, atom.x, pdfBaseline)
+            case .inlineBlock where measuring == 0:
+                try layoutInlineBlock(atom, baseline)
+            default:
+                break
+            }
+        }
+
+        if !hidden { try drawText(line, page, pdfBaseline) }
+        if firstBaseline == nil { firstBaseline = baseline }
+        lastBaseline = baseline
+    }
+
+    /// The words and spaces of a line as runs of one style, with their decorations.
+    private func drawText(_ line: CssLine, _ page: Int, _ pdfBaseline: Double) throws {
+        guard let end = line.atoms.lastIndex(where: { $0.kind != .space && $0.kind != .anchor }) else { return }
+        var i = 0
+        while i <= end {
+            let atom = line.atoms[i]
+            if (atom.kind != .word && atom.kind != .space) || atom.style.hidden {
+                i += 1
+                continue
+            }
+
+            // A run: atoms of the same style up to a justified space or one widened by word-spacing, which ends it (drawn, so
+            // extracted text keeps the space; the PDF's word spacing does not reach the two-byte codes of embedded fonts).
+            var text = atom.text
+            var j = i + 1
+            while j <= end, line.atoms[j].kind == .word || line.atoms[j].kind == .space, line.atoms[j].style === atom.style,
+                  line.atoms[j].tag === atom.tag, line.atoms[j - 1].extra == 0, !(line.atoms[j - 1].kind == .space && atom.style.wordSpacing != 0) {
+                text += line.atoms[j].text
+                j += 1
+            }
+
+            let last = line.atoms[j - 1]
+            let (x, right) = (atom.x, last.x + last.width)
+            let style = atom.style
+            let baseline = pdfBaseline + style.baselineShift
+            if !CssValues.trim(text).isEmpty {
+                let font = fonts.font(style).canvasFont
+                let (size, color, spacing, content, tag, key) = (style.fontSize, style.color, style.letterSpacing, text, atom.tag, atom.key)
+                try draw(page) { page in
+                    Self.tagged(page, tag, key) { page.layoutText(content, font: font, size: size, color: color, x: x, baseline: baseline, characterSpacing: spacing) }
+                }
+            }
+            try decorate(page, style, atom.font!, x, right + (last.kind == .space ? last.extra : 0), baseline)
+            i = j
+        }
+    }
+
+    private func decorate(_ page: Int, _ style: CssStyle, _ font: CssFont, _ left: Double, _ right: Double, _ baseline: Double) throws {
+        if style.decorations.isEmpty || right <= left { return }
+        let size = style.fontSize
+        let thickness = max(size * 0.05, 0.5)
+        let color = style.color
+        if style.decorations.contains(.underline) {
+            try draw(page) { $0.layoutRule(x1: left, x2: right, y: baseline - size * 0.1, thickness: thickness, color: color) }
+        }
+        if style.decorations.contains(.lineThrough) {
+            try draw(page) { $0.layoutRule(x1: left, x2: right, y: baseline + size * 0.3, thickness: thickness, color: color) }
+        }
+        if style.decorations.contains(.overline) {
+            let ascent = font.metrics.ascentEm * size
+            try draw(page) { $0.layoutRule(x1: left, x2: right, y: baseline + ascent, thickness: thickness, color: color) }
+        }
+    }
+
+    /// A picture: the content of its figure element, or an artifact without one (an empty `alt`).
+    private func drawImage(_ page: Int, _ image: CssImage, _ x: Double, _ bottom: Double, _ width: Double, _ height: Double, _ tag: PdfTag?) throws {
+        if width <= 0 || height <= 0 { return }
+        let warn = self.warn
+        try draw(page) {
+            $0.layoutImage(image.data, type: image.type, x: x, y: bottom, width: width, height: height, tag: tag) { warn("HTML to PDF: " + $0) }
+        }
+    }
+
+    /// An outside marker: a bullet left of the first line, or the marker text ending at the content edge.
+    private func drawMarker(_ marker: CssMarker, _ contentLeft: Double, _ baseline: Double) throws {
+        if marker.style.hidden { return }
+        let page = endPage(baseline)
+        let pdfBaseline = pdfY(baseline, page)
+        let style = marker.style
+        let font = fonts.font(style)
+        let space = font.measure(" ", style.fontSize)
+        if CssMarkers.isBullet(marker.type) {
+            try drawBullet(page, marker.type, style, contentLeft - space - style.fontSize * 0.55, pdfBaseline)
+            return
+        }
+
+        // The marker ends one space before the content; the space is drawn so extracted text keeps it.
+        let text = CssMarkers.text(marker.type, marker.ordinal)
+        let x = contentLeft - space - font.measure(text, style.fontSize)
+        let (canvasFont, size, color, tag) = (font.canvasFont, style.fontSize, style.color, marker.tag)
+        try draw(page) { page in
+            Self.tagged(page, tag, tag?.key ?? 0) { page.layoutText(text + " ", font: canvasFont, size: size, color: color, x: x, baseline: pdfBaseline) }
+        }
+    }
+
+    private func drawBullet(_ page: Int, _ type: String, _ style: CssStyle, _ left: Double, _ pdfBaseline: Double) throws {
+        let size = style.fontSize * 0.35
+        let bottom = pdfBaseline + style.fontSize * 0.3 - size / 2
+        let color = style.color
+        try draw(page) { canvas in
+            switch type {
+            case "square":
+                canvas.layoutFill(x: left, y: bottom, width: size, height: size, color: color)
+            case "circle":
+                canvas.layoutStrokeRounded(x: left + size * 0.08, y: bottom + size * 0.08, width: size * 0.84, height: size * 0.84,
+                                           radius: size, lineWidth: size * 0.16, color: color)
+            default:
+                canvas.layoutFill(x: left, y: bottom, width: size, height: size, radius: size / 2, color: color)
+            }
+        }
+    }
+
+    /// The background and borders of a box, slice by slice over the pages it covers.
+    private func paint(_ slot: CssSlot, _ style: CssStyle, _ left: Double, _ top: Double, _ width: Double, _ bottom: Double) throws {
+        let hasBorder = style.border.contains { $0.visible }
+        if style.hidden || (style.background == nil && !hasBorder) || width <= 0 || (bottom - top <= Self.epsilon && !hasBorder) { return }
+
+        let first = page(top)
+        let last = max(first, endPage(bottom))
+        for page in first...last {
+            try use(page)
+            let sliceTop = max(top, Double(page) * pageHeight)
+            let sliceBottom = min(bottom, Double(page + 1) * pageHeight)
+            let (pdfTop, pdfBottom) = (pdfY(sliceTop, page), pdfY(sliceBottom, page))
+            let radius = first == last ? style.borderRadius : 0
+            let (drawTop, drawBottom) = (page == first, page == last)
+            if let background = style.background {
+                slot.operations.append(CssOperation(page: page) {
+                    $0.layoutFill(x: left, y: pdfBottom, width: width, height: pdfTop - pdfBottom, radius: radius, color: background)
+                })
+            }
+            if hasBorder {
+                let borders = style.border
+                slot.operations.append(CssOperation(page: page) {
+                    Self.borders($0, borders, left, pdfBottom, width, pdfTop - pdfBottom, radius, drawTop, drawBottom)
+                })
+            }
+        }
+    }
+
+    private static func borders(
+        _ canvas: PdfCanvasPage, _ borders: [CssBorder], _ x: Double, _ y: Double, _ width: Double, _ height: Double,
+        _ radius: Double, _ top: Bool, _ bottom: Bool
+    ) {
+        let uniform = borders.allSatisfy { $0 == borders[0] } && top && bottom
+        if uniform && radius > 0 && borders[0].style == .solid {
+            let w = borders[0].used
+            canvas.layoutStrokeRounded(x: x + w / 2, y: y + w / 2, width: width - w, height: height - w,
+                                       radius: max(0, radius - w / 2), lineWidth: w, color: borders[0].color ?? .black)
+            return
+        }
+
+        // Top, right, bottom, left as bands inside the border box.
+        side(canvas, borders[0], top, x, y + height - borders[0].used, width, borders[0].used, horizontal: true)
+        side(canvas, borders[1], true, x + width - borders[1].used, y, borders[1].used, height, horizontal: false)
+        side(canvas, borders[2], bottom, x, y, width, borders[2].used, horizontal: true)
+        side(canvas, borders[3], true, x, y, borders[3].used, height, horizontal: false)
+    }
+
+    private static func side(
+        _ canvas: PdfCanvasPage, _ border: CssBorder, _ draw: Bool, _ x: Double, _ y: Double, _ width: Double, _ height: Double,
+        horizontal: Bool
+    ) {
+        guard draw, border.visible, width > 0, height > 0 else { return }
+        let color = border.color ?? .black
+        switch border.style {
+        case .dashed, .dotted:
+            let style: TextUnderlineStyle = border.style == .dashed ? .dashed : .dotted
+            if horizontal {
+                canvas.layoutLine(x1: x, y1: y + height / 2, x2: x + width, y2: y + height / 2, width: height, color: color, style: style)
+            } else {
+                canvas.layoutLine(x1: x + width / 2, y1: y, x2: x + width / 2, y2: y + height, width: width, color: color, style: style)
+            }
+        case .double where border.used >= 3 * CssValues.pixel:
+            if horizontal {
+                canvas.layoutFill(x: x, y: y, width: width, height: height / 3, color: color)
+                canvas.layoutFill(x: x, y: y + height * 2 / 3, width: width, height: height / 3, color: color)
+            } else {
+                canvas.layoutFill(x: x, y: y, width: width / 3, height: height, color: color)
+                canvas.layoutFill(x: x + width * 2 / 3, y: y, width: width / 3, height: height, color: color)
+            }
+        default:
+            canvas.layoutFill(x: x, y: y, width: width, height: height, color: color)
+        }
+    }
+
+    /// The background of the root or body element covers every page (CSS 2.1 §14.2, as a PDF converter prints backgrounds).
+    func paintCanvas(_ background: Color, paperWidth: Double) {
+        let paperHeight = self.paperHeight
+        for page in 0...lastPage {
+            canvas.append(CssOperation(page: page) { $0.layoutFill(x: 0, y: 0, width: paperWidth, height: paperHeight, color: background) })
+        }
+    }
+}
+
+// MARK: - Tables (step 10b)
+
+/// The table layout of step 10b (CSS 2.1 §17), as .NET `CssLayout.Tables`: the table box with its captions, the rows one
+/// after another in the flow, each cell a block formatting context of its own. A row that fits on a page moves to the
+/// next one whole, and the header rows repeat on every page the table continues on.
+extension CssLayout {
+    /// A cell as a row pass placed it: the top and width of its box, its height (at least its CSS height), the height of
+    /// its content with padding and borders, its background slot, and where its drawings stand in the lists.
+    private struct PlacedCell {
+        var top = 0.0
+        var left = 0.0
+        var width = 0.0
+        var height = 0.0
+        var natural = 0.0
+        var slot = CssSlot(0)
+        var drawn = (backgrounds: 0, backgroundsEnd: 0, content: 0, contentEnd: 0, bookmarks: 0, bookmarksEnd: 0)
+        var markers: [(marker: CssMarker, x: Double)] = []
+        var inside: CssMarker?
+    }
+
+    /// A cell box whose collapsed borders are drawn once the table is laid out.
+    private struct CellEdges {
+        let cell: CssGridCell
+        let left: Double
+        let width: Double
+        let top: Double
+        let bottom: Double
+    }
+
+    /// The cells spanning rows that have started and not ended yet.
+    private final class PendingCells {
+        var cells: [CssGridCell] = []
+    }
+
+    /// The column positions and spacing a table's rows are laid out with.
+    private struct TableFrame {
+        let pending = PendingCells()
+        let grid: CssTableGrid
+        let x: [Double]
+        let collapse: Bool
+        let spacingX: Double
+        let spacingY: Double
+    }
+
+    // Cells holding tables are aligned in the outer two table levels only, so nested tables are laid out a bounded number of times.
+    private static var alignedTableDepth: Int { 2 }
+
+    /// - Parameters:
+    ///   - room: The containing block before floats narrowed it, to measure the room again on a new page.
+    ///   - restarted: Laid out again at the top of a page: the margin above was dropped at the break.
+    private func table(
+        _ box: CssBlock, _ containingLeft: Double, _ containingWidth: Double, room: (left: Double, width: Double)? = nil, restarted: Bool = false
+    ) throws {
+        let style = box.style
+        let (grid, outer) = try sizing.grid(box)
+        let edges = CssTableSizing.edges(box, grid, outer, containingWidth)
+        let left = style.margin[3], right = style.margin[1]
+        let available = containingWidth - (left.isAuto ? 0 : left.resolve(containingWidth)) - (right.isAuto ? 0 : right.resolve(containingWidth))
+        let (width, columns) = try sizing.layout(box, grid, edges, containingWidth, available)
+        let free = containingWidth - width
+        let marginLeft: Double
+        switch (left.isAuto, right.isAuto) {
+        case (true, true): marginLeft = max(0, free / 2)
+        case (true, false): marginLeft = max(0, free - right.resolve(containingWidth))
+        default: marginLeft = left.resolve(containingWidth)
+        }
+        let tableLeft = containingLeft + marginLeft
+
+        // A table's margins collapse with its siblings', never with its content.
+        if !restarted {
+            margin(style.margin[0].resolve(containingWidth))
+            _ = try resolve()
+        }
+        var outerTop = y
+        let state = save()
+
+        // A table whose first row moves to the next page, or that avoids breaks inside and fits on a page, starts there
+        // again whole: its captions, top border and background go along.
+        let placed = try tableBody(box, outer, tableLeft, width, columns, containingWidth, outerTop, mayRestart: !atPageStart(outerTop))
+        if !placed || (style.avoidBreakInside && page(outerTop) != endPage(y) && y - outerTop <= pageHeight && !atPageStart(outerTop)) {
+            restore(state)
+            outerTop = nextPageStart(outerTop)
+            y = outerTop
+            if let before = room {
+                // Beside floats the table was narrower: on the new page it takes the room there.
+                let (roomLeft, roomWidth) = beside(try needed(box, before.width), before.left, before.width)
+                if abs(roomLeft - containingLeft) > Self.epsilon || abs(roomWidth - containingWidth) > Self.epsilon {
+                    try table(box, roomLeft, roomWidth, room: before, restarted: true)
+                    return
+                }
+            }
+            _ = try tableBody(box, outer, tableLeft, width, columns, containingWidth, outerTop, mayRestart: false)
+        }
+
+        try use(endPage(y))
+        paddingBox = (tableLeft, outerTop, width, y)
+        if let id = box.id, !id.isEmpty {
+            try use(page(outerTop))
+            bookmarks.append((page(outerTop), id, paperY(outerTop, page(outerTop))))
+        }
+        margin(style.margin[2].resolve(containingWidth))
+        if style.breakAfter == .page && cellDepth == 0 { breakPending = true }
+    }
+
+    /// The captions, the table box and its rows from `outerTop`. False when the table should start on the next page.
+    private func tableBody(
+        _ box: CssBlock, _ outer: (top: Double, right: Double, bottom: Double, left: Double), _ tableLeft: Double, _ width: Double,
+        _ columns: [Double], _ containingWidth: Double, _ outerTop: Double, mayRestart: Bool
+    ) throws -> Bool {
+        let style = box.style
+        let grid = try sizing.grid(box).grid
+        let collapse = style.borderCollapse
+        y = outerTop
+        for caption in box.table!.captions where !caption.style.captionBottom { try block(caption, tableLeft, width) }
+        _ = try resolve()
+        let tableTop = y
+        let tableSlot = newSlot()
+
+        let borderTop, borderBottom, borderLeft, paddingTop, paddingBottom, paddingLeft, spacingX, spacingY: Double
+        if collapse {
+            (borderTop, borderBottom, borderLeft) = (outer.top / 2, outer.bottom / 2, outer.left / 2)
+            (paddingTop, paddingBottom, paddingLeft, spacingX, spacingY) = (0, 0, 0, 0, 0)
+        } else {
+            (borderTop, borderBottom, borderLeft) = (style.border[0].used, style.border[2].used, style.border[3].used)
+            paddingTop = style.padding[0].resolve(containingWidth)
+            paddingBottom = style.padding[2].resolve(containingWidth)
+            paddingLeft = style.padding[3].resolve(containingWidth)
+            (spacingX, spacingY) = (style.borderSpacingX, style.borderSpacingY)
+        }
+
+        // The left edge of each column's cell boxes; a cell spans to the left edge of the column after it, less the spacing.
+        var x = [Double](repeating: 0, count: grid.columns + 1)
+        x[0] = tableLeft + borderLeft + paddingLeft + spacingX
+        for c in 0..<grid.columns { x[c + 1] = x[c] + columns[c] + spacingX }
+
+        y = tableTop + borderTop + paddingTop + (grid.rows.isEmpty ? 0 : spacingY)
+        var cellEdges: [CellEdges] = []
+        let frame = TableFrame(grid: grid, x: x, collapse: collapse, spacingX: spacingX, spacingY: spacingY)
+        if try !rows(frame, &cellEdges, mayRestart, outerTop) { return false }
+        y += paddingBottom + borderBottom
+
+        // shortcut: a table taller by its height than its rows leaves the room at its bottom (a browser gives it to the rows).
+        if style.height.kind == .points { y = max(y, tableTop + style.height.value) }
+
+        let tableBottom = y
+        if collapse {
+            try fill(tableSlot, style.hidden ? nil : style.background, tableLeft, tableTop, width, tableBottom)
+            try drawCollapsedBorders(newSlot(), cellEdges)
+        } else {
+            try paint(tableSlot, style, tableLeft, tableTop, width, tableBottom)
+        }
+        for caption in box.table!.captions where caption.style.captionBottom { try block(caption, tableLeft, width) }
+        _ = try resolve()
+        return true
+    }
+
+    /// The rows in display order, block by block (rows joined by cells spanning rows make one block): a block that fits
+    /// on a page moves to the next one whole, with the header repeated before it. Returns false when the first block
+    /// should move and the table may start on the next page instead.
+    private func rows(_ frame: TableFrame, _ cellEdges: inout [CellEdges], _ mayRestart: Bool, _ outerTop: Double) throws -> Bool {
+        let grid = frame.grid
+        var placed = [PlacedCell](repeating: PlacedCell(), count: grid.cells.count)
+        var bodyStarted = false
+        var breakAfter = false
+        var lastPage = -1
+        // The header repeats when it takes at most a quarter of the page (as Firefox; a taller one would crowd out the rows).
+        var headerHeight = Double.infinity
+        // Where a header repeated at the top of a page ends: a row there gains nothing by moving.
+        var headerEnd = Double.nan
+        var r = 0
+
+        func repeats() -> Bool { grid.headerRows > 0 && headerHeight <= pageHeight / 4 }
+
+        func repeatHeader() throws {
+            let top = y
+            // The absolute boxes of the header stand where it was first laid out.
+            repeating += 1
+            defer { repeating -= 1 }
+            for h in 0..<grid.headerRows { y = try row(frame, h, y, &placed, &cellEdges) + frame.spacingY }
+            if atPageStart(top) { headerEnd = y }
+        }
+
+        func block(_ first: Int, _ last: Int, _ start: Double) throws -> Double {
+            var (top, bottom) = (start, start)
+            for index in first...last {
+                bottom = try row(frame, index, top, &placed, &cellEdges)
+                top = bottom + frame.spacingY
+            }
+            return bottom
+        }
+
+        while r < grid.rows.count {
+            if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
+            let end = grid.blockEnd[r]
+            let header = r < grid.headerRows
+            if !header && cellDepth == 0 && (breakAfter || grid.rows[r].row.style.breakBefore == .page) && !atPageStart(y) && lastPage >= 0 {
+                y = nextPageStart(y)
+            }
+            breakAfter = false
+
+            // A body row that starts a page the table continues on: the header comes first.
+            if !header && repeats() && lastPage >= 0 && page(y) > lastPage { try repeatHeader() }
+
+            let start = save()
+            let edges = cellEdges.count
+            var top = y
+            var bottom = try block(r, end, top)
+            if page(top) != endPage(bottom) && bottom - top <= pageHeight && !atPageStart(top) && top != headerEnd {
+                if mayRestart && !bodyStarted && bottom - outerTop <= pageHeight { return false }
+                restore(start)
+                cellEdges.removeSubrange(edges...)
+                frame.pending.cells.removeAll()
+                y = nextPageStart(top)
+                if !header && repeats() { try repeatHeader() }
+                top = y
+                bottom = try block(r, end, top)
+            }
+            if header && end == grid.headerRows - 1 && headerHeight.isInfinite { headerHeight = bottom - outerTop }
+            if !header { bodyStarted = true }
+            lastPage = endPage(bottom)
+            breakAfter = grid.rows[end].row.style.breakAfter == .page
+            y = bottom + frame.spacingY
+            r = end + 1
+        }
+        return true
+    }
+
+    /// Lays out a row from `top`, aligns its cells vertically and paints the cells that end in it. Returns its bottom.
+    private func row(_ frame: TableFrame, _ r: Int, _ top: Double, _ placed: inout [PlacedCell], _ cellEdges: inout [CellEdges]) throws -> Double {
+        let grid = frame.grid
+        for cell in grid.starting[r] where cell.rowSpan > 1 { frame.pending.cells.append(cell) }
+        let rowStyle = grid.rows[r].row.style
+        var bottom = top + (rowStyle.height.kind == .points ? rowStyle.height.value : 0)
+        for cell in grid.starting[r] {
+            placed[cell.index] = try placeCell(frame, cell, top, 0)
+            if cell.rowSpan == 1 { bottom = max(bottom, top + placed[cell.index].height) }
+        }
+        for cell in grid.ending[r] where cell.rowSpan > 1 {
+            bottom = max(bottom, placed[cell.index].top + placed[cell.index].height)
+        }
+
+        // Cells shorter than their rows stand in the middle or at the bottom: laid out again lower, when the cell's box stays
+        // on one page. A cell spanning rows is aligned in its last row. Only those cells are laid out again; their drawings
+        // are taken out first, the last one first, and the cells spanning on past this row keep track of where theirs stand.
+        var shifts: [(cell: CssGridCell, top: Double, shift: Double)] = []
+        for cell in grid.starting[r].filter({ $0.rowSpan == 1 }) + grid.ending[r].filter({ $0.rowSpan > 1 }) {
+            let factor: Double
+            switch cell.style.verticalAlign {
+            case "middle": factor = 0.5
+            case "bottom": factor = 1
+            default: factor = 0
+            }
+            let cellTop = placed[cell.index].top
+            let room = bottom - cellTop - placed[cell.index].natural
+            if factor > 0 && room > Self.epsilon && page(cellTop) == endPage(bottom)
+                && (cellDepth < Self.alignedTableDepth || !sizing.containsTable(cell.cell.block)) {
+                shifts.append((cell, cellTop, room * factor))
+            }
+        }
+        for item in shifts.sorted(by: { placed[$0.cell.index].drawn.backgrounds > placed[$1.cell.index].drawn.backgrounds }) {
+            let drawn = placed[item.cell.index].drawn
+            bookmarks.removeSubrange(drawn.bookmarks..<drawn.bookmarksEnd)
+            content.removeSubrange(drawn.content..<drawn.contentEnd)
+            backgrounds.removeSubrange(drawn.backgrounds..<drawn.backgroundsEnd)
+            let lengths = (drawn.backgroundsEnd - drawn.backgrounds, drawn.contentEnd - drawn.content, drawn.bookmarksEnd - drawn.bookmarks)
+            for pending in frame.pending.cells where pending.lastRow > r && placed[pending.index].drawn.backgrounds > drawn.backgrounds {
+                let later = placed[pending.index].drawn
+                placed[pending.index].drawn = (later.backgrounds - lengths.0, later.backgroundsEnd - lengths.0, later.content - lengths.1,
+                                               later.contentEnd - lengths.1, later.bookmarks - lengths.2, later.bookmarksEnd - lengths.2)
+            }
+        }
+        // Each cell again from the list markers as they stood before it (a marker its first line drew goes along).
+        if !shifts.isEmpty {
+            let (savedMarkers, savedInside) = (markers, insideMarker)
+            for (cell, cellTop, shift) in shifts {
+                (markers, insideMarker) = (placed[cell.index].markers, placed[cell.index].inside)
+                placed[cell.index] = try placeCell(frame, cell, cellTop, shift)
+            }
+            (markers, insideMarker) = (savedMarkers, savedInside)
+        }
+        frame.pending.cells.removeAll { $0.lastRow <= r }
+
+        for cell in grid.ending[r] { try paintCell(grid, cell, placed[cell.index], bottom, frame.collapse, &cellEdges) }
+        return bottom
+    }
+
+    /// Lays out a cell whose box starts at `top`, its content lowered by `shift`.
+    private func placeCell(_ frame: TableFrame, _ cell: CssGridCell, _ top: Double, _ shift: Double) throws -> PlacedCell {
+        let left = frame.x[cell.column]
+        let width = max(0, frame.x[cell.column + cell.columnSpan] - left - frame.spacingX)
+        let (insetLeft, insetRight) = CssTableSizing.insets(cell, frame.collapse, width)
+        let insetTop = cell.style.padding[0].resolve(width) + (frame.collapse ? cell.edges[0].used / 2 : cell.edges[0].used)
+        let insetBottom = cell.style.padding[2].resolve(width) + (frame.collapse ? cell.edges[2].used / 2 : cell.edges[2].used)
+        let (backgroundsStart, contentStart, bookmarksStart) = (backgrounds.count, content.count, bookmarks.count)
+        let (markersBefore, insideBefore) = (markers, insideMarker)
+        let slot = newSlot()
+        let height = try layoutCell(cell.cell.block, left + insetLeft, max(0, width - insetLeft - insetRight), top + insetTop + shift)
+        let natural = insetTop + height + insetBottom
+        var boxHeight = natural
+        if cell.style.height.kind == .points {
+            boxHeight = max(boxHeight, cell.style.height.value + (cell.style.borderBox ? 0 : insetTop + insetBottom))
+        }
+        return PlacedCell(
+            top: top, left: left, width: width, height: max(boxHeight, shift + natural), natural: natural, slot: slot,
+            drawn: (backgroundsStart, backgrounds.count, contentStart, content.count, bookmarksStart, bookmarks.count),
+            markers: markersBefore, inside: insideBefore)
+    }
+
+    /// The content of a cell, a block formatting context: margins inside it stay inside. Returns its height.
+    private func layoutCell(_ block: CssBlock, _ left: Double, _ width: Double, _ top: Double) throws -> Double {
+        let height = try contained(block, left, width, top)
+        y = top + height
+        if let id = block.id, !id.isEmpty {
+            try use(page(top))
+            bookmarks.append((page(top), id, paperY(top, page(top))))
+        }
+        return height
+    }
+
+    /// The layers under a cell's content (CSS 2.1 §17.5.1): column group, column, row group, row, then the cell itself.
+    private func paintCell(_ grid: CssTableGrid, _ cell: CssGridCell, _ placed: PlacedCell, _ bottom: Double, _ collapse: Bool, _ cellEdges: inout [CellEdges]) throws {
+        let (row, group) = grid.rows[cell.row]
+        let (column, columnGroup) = cell.column < grid.columnStyles.count ? grid.columnStyles[cell.column] : (nil, nil)
+        for layer in [columnGroup, column, group.style, row.style] {
+            if let layer, !layer.hidden { try fill(placed.slot, layer.background, placed.left, placed.top, placed.width, bottom) }
+        }
+        if collapse {
+            try fill(placed.slot, cell.style.hidden ? nil : cell.style.background, placed.left, placed.top, placed.width, bottom)
+            if !cell.style.hidden { cellEdges.append(CellEdges(cell: cell, left: placed.left, width: placed.width, top: placed.top, bottom: bottom)) }
+        } else if !(cell.style.emptyCellsHidden && cell.isEmpty) {
+            try paint(placed.slot, cell.style, placed.left, placed.top, placed.width, bottom)
+        }
+    }
+
+    /// A background colour over a rectangle of the flow, slice by slice over its pages.
+    private func fill(_ slot: CssSlot, _ color: Color?, _ left: Double, _ top: Double, _ width: Double, _ bottom: Double) throws {
+        guard let color, width > 0, bottom - top > Self.epsilon else { return }
+        let first = page(top)
+        for page in first...max(first, endPage(bottom)) {
+            try use(page)
+            let pdfTop = pdfY(max(top, Double(page) * pageHeight), page)
+            let pdfBottom = pdfY(min(bottom, Double(page + 1) * pageHeight), page)
+            slot.operations.append(CssOperation(page: page) { $0.layoutFill(x: left, y: pdfBottom, width: width, height: pdfTop - pdfBottom, color: color) })
+        }
+    }
+
+    /// The collapsed borders: each cell's edges centred on the grid lines, the horizontal ones reaching over the half of
+    /// the vertical ones they meet. Neighbours draw a shared edge alike, so drawing it twice changes nothing.
+    private func drawCollapsedBorders(_ slot: CssSlot, _ cells: [CellEdges]) throws {
+        for item in cells {
+            let edges = item.cell.edges
+            let (top, bottom) = (item.top, item.bottom)
+            let x0 = item.left - edges[3].used / 2
+            let x1 = item.left + item.width + edges[1].used / 2
+
+            func horizontal(_ border: CssBorder, _ y: Double, _ page: Int) throws {
+                guard border.visible else { return }
+                try use(page)
+                let w = border.used
+                let pdf = pdfY(y, page)
+                slot.operations.append(CssOperation(page: page) { Self.side($0, border, true, x0, pdf - w / 2, x1 - x0, w, horizontal: true) })
+            }
+
+            func vertical(_ border: CssBorder, _ x: Double) throws {
+                guard border.visible, bottom - top > Self.epsilon else { return }
+                let w = border.used
+                let first = page(top)
+                for page in first...max(first, endPage(bottom)) {
+                    try use(page)
+                    let pdfTop = pdfY(max(top, Double(page) * pageHeight), page)
+                    let pdfBottom = pdfY(min(bottom, Double(page + 1) * pageHeight), page)
+                    slot.operations.append(CssOperation(page: page) { Self.side($0, border, true, x - w / 2, pdfBottom, w, pdfTop - pdfBottom, horizontal: false) })
+                }
+            }
+
+            try horizontal(edges[0], top, page(top))
+            try horizontal(edges[2], bottom, endPage(bottom))
+            try vertical(edges[3], item.left)
+            try vertical(edges[1], item.left + item.width)
+        }
+    }
+}
+
+/// Floats and inline-blocks of step 10c (CSS 2.1 §9.5, §10.3.5, §10.3.9), as .NET `CssLayout.Floats`: each block
+/// formatting context keeps the floats placed in it; lines beside them are broken one by one to the width left free,
+/// boxes that make their own context stand beside them, and `clear` moves below them. Floats and inline-blocks are
+/// measured before they are placed (kept per box and width, so nested ones are measured once) and laid out once.
+extension CssLayout {
+    /// A float placed in the current block formatting context: its margin box in flow coordinates.
+    fileprivate struct FloatBox {
+        let left: Bool
+        let x0: Double
+        let x1: Double
+        let top: Double
+        let bottom: Double
+    }
+
+    /// The floats of a block formatting context, with the lowest bottom on each side kept, so a block beside no float costs nothing.
+    fileprivate struct FloatList {
+        private(set) var boxes: [FloatBox] = []
+        private(set) var leftBottom = 0.0
+        private(set) var rightBottom = 0.0
+        var bottom: Double { max(leftBottom, rightBottom) }
+
+        mutating func add(_ box: FloatBox) {
+            boxes.append(box)
+            if box.left { leftBottom = max(leftBottom, box.bottom) } else { rightBottom = max(rightBottom, box.bottom) }
+        }
+
+        mutating func truncate(_ count: Int) {
+            guard count < boxes.count else { return }
+            boxes.removeSubrange(count...)
+            (leftBottom, rightBottom) = (0, 0)
+            for box in boxes {
+                if box.left { leftBottom = max(leftBottom, box.bottom) } else { rightBottom = max(rightBottom, box.bottom) }
+            }
+        }
+    }
+
+    fileprivate struct MeasureKey: Hashable {
+        let box: ObjectIdentifier
+        let width: Double
+    }
+
+    /// Margins (auto as 0) and the borders with padding of each side of a box, in points.
+    private struct BoxEdges {
+        let marginTop: Double, marginRight: Double, marginBottom: Double, marginLeft: Double
+        let top: Double, right: Double, bottom: Double, left: Double
+        var horizontal: Double { left + right }
+        var vertical: Double { top + bottom }
+        var margins: Double { marginLeft + marginRight }
+    }
+
+    private static func edgesOf(_ style: CssStyle, _ containingWidth: Double) -> BoxEdges {
+        func margin(_ length: CssLength) -> Double { length.isAuto ? 0 : length.resolve(containingWidth) }
+        return BoxEdges(
+            marginTop: margin(style.margin[0]), marginRight: margin(style.margin[1]), marginBottom: margin(style.margin[2]),
+            marginLeft: margin(style.margin[3]),
+            top: style.border[0].used + style.padding[0].resolve(containingWidth), right: style.border[1].used + style.padding[1].resolve(containingWidth),
+            bottom: style.border[2].used + style.padding[2].resolve(containingWidth), left: style.border[3].used + style.padding[3].resolve(containingWidth))
+    }
+
+    /// The lowest bottom of the floats on a side (left, right or both), or 0 without any.
+    private func floatBottom(_ side: String) -> Double {
+        switch side {
+        case "left": return floats.leftBottom
+        case "right": return floats.rightBottom
+        default: return floats.bottom
+        }
+    }
+
+    /// The stretch from `left` over `width` left free by the floats between `top` and `top + height`.
+    private func space(_ top: Double, _ height: Double, _ left: Double, _ width: Double) -> (left: Double, right: Double) {
+        var (from, to) = (left, left + width)
+        if floats.bottom <= top + Self.epsilon { return (from, to) }
+        for box in floats.boxes where box.top < top + max(height, Self.epsilon) - Self.epsilon && box.bottom > top + Self.epsilon {
+            if box.left { from = max(from, box.x1) } else { to = min(to, box.x0) }
+        }
+        return (from, max(from, to))
+    }
+
+    /// The nearest bottom of the floats beside that stretch: where to look next for more room. Nil without any.
+    private func nextFloatBottom(_ top: Double, _ height: Double) -> Double? {
+        var next: Double?
+        if floats.bottom <= top + Self.epsilon { return nil }
+        for box in floats.boxes where box.top < top + max(height, Self.epsilon) - Self.epsilon && box.bottom > top + Self.epsilon {
+            next = min(next ?? box.bottom, box.bottom)
+        }
+        return next
+    }
+
+    /// Where a box that may not overlap floats (a table, a picture, a box with its own context) fits: moves the flow
+    /// position down until `needed` is free beside them, and returns that stretch.
+    private func beside(_ needed: Double, _ left: Double, _ width: Double) -> (Double, Double) {
+        while true {
+            let (from, to) = space(y, 1, left, width)
+            guard to - from < needed - Self.epsilon, let below = nextFloatBottom(y, 1) else { return (from, to - from) }
+            y = below
+        }
+    }
+
+    /// The narrowest margin box a box that stands beside floats needs: its width if given, else its narrowest content.
+    private func needed(_ box: CssBlock, _ containingWidth: Double) throws -> Double {
+        let style = box.style
+        let edges = Self.edgesOf(style, containingWidth)
+        if let image = box.image {
+            return CssImageSize.resolve(image, style, containingWidth, pageHeight).width + edges.horizontal + edges.margins
+        }
+        if !style.width.isAuto && !style.width.isNone {
+            return style.width.resolve(containingWidth) + (style.borderBox ? 0 : edges.horizontal) + edges.margins
+        }
+        return try sizing.intrinsic(box).min + edges.horizontal + edges.margins
+    }
+
+    /// The narrowest and widest margin box of a float or inline-block, for the widths of what holds it.
+    private func outerIntrinsic(_ box: CssBlock) throws -> (min: Double, max: Double) {
+        let style = box.style
+        func fixed(_ length: CssLength) -> Double { length.kind == .points ? length.value : 0 }
+        let edges = style.border[1].used + style.border[3].used + fixed(style.padding[1]) + fixed(style.padding[3])
+        let margins = max(0, fixed(style.margin[1])) + max(0, fixed(style.margin[3]))
+        if let image = box.image {
+            let (width, _) = CssImageSize.resolve(image, style, 0, .infinity)
+            return (width + edges + margins, width + edges + margins)
+        }
+        if style.width.kind == .points {
+            let width = style.width.value + (style.borderBox ? 0 : edges) + margins
+            return (width, width)
+        }
+        let (low, high) = try sizing.intrinsic(box)
+        return (low + edges + margins, high + edges + margins)
+    }
+
+    /// The content width of a float or inline-block: its width if given, else shrink-to-fit (CSS 2.1 §10.3.5).
+    private func shrinkWidth(_ box: CssBlock, _ containingWidth: Double, _ edges: BoxEdges) throws -> Double {
+        let style = box.style
+        let inside = style.borderBox ? edges.horizontal : 0
+        var width: Double
+        if !style.width.isAuto && !style.width.isNone {
+            width = style.width.resolve(containingWidth) - inside
+        } else {
+            let (low, high) = try sizing.intrinsic(box)
+            width = min(max(low, containingWidth - edges.horizontal - edges.margins), high)
+        }
+        if !style.maxWidth.isNone { width = min(width, style.maxWidth.resolve(containingWidth) - inside) }
+        return max(0, max(width, style.minWidth.resolve(containingWidth) - inside))
+    }
+
+    /// The height of a box's content laid out at a width, with the baselines of its first and last line from its top;
+    /// measured once per box and width.
+    private func measureContent(_ box: CssBlock, _ contentWidth: Double) throws -> (height: Double, first: Double?, last: Double?) {
+        let key = MeasureKey(box: ObjectIdentifier(box), width: (contentWidth * 1000).rounded() / 1000)
+        if let known = measured[key] { return known }
+        let state = save()
+        let saved = (y, firstBaseline, lastBaseline)
+        (firstBaseline, lastBaseline) = (nil, nil)
+        // List markers waiting for a line stay outside (restore puts them back).
+        markers.removeAll()
+        insideMarker = nil
+        measuring += 1
+        defer {
+            measuring -= 1
+            restore(state)
+            (y, firstBaseline, lastBaseline) = saved
+        }
+        let height = try contained(box, 0, contentWidth, 0)
+        let result = (height, firstBaseline, lastBaseline)
+        measured[key] = result
+        return result
+    }
+
+    /// The content height of a float or inline-block at a content width: a picture's, its CSS height, or its measured content.
+    private func contentHeight(_ box: CssBlock, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges) throws -> Double {
+        let style = box.style
+        if let image = box.image { return CssImageSize.resolve(image, style, containingWidth, pageHeight).height }
+        let inside = style.borderBox ? edges.vertical : 0
+        var height = style.height.kind == .points ? style.height.value - inside : try measureContent(box, contentWidth).height
+        if style.minHeight.kind == .points { height = max(height, style.minHeight.value - inside) }
+        return max(0, height)
+    }
+
+    /// The outer width and height of an inline-block on a line of the given width, and how far its baseline lies below
+    /// its top margin edge: its last line's (an inline table's first row's), or its bottom margin edge without a line or
+    /// with `overflow` other than visible (CSS 2.1 §10.8.1).
+    private func inlineBlockSize(_ box: CssBlock, _ lineWidth: Double) throws -> (width: Double, height: Double, ascent: Double) {
+        let edges = Self.edgesOf(box.style, lineWidth)
+        let width = try shrinkWidth(box, lineWidth, edges)
+        let height = try contentHeight(box, width, lineWidth, edges) + edges.vertical + edges.marginTop + edges.marginBottom
+        var ascent = height
+        if !box.style.ownContext && box.image == nil {
+            let (_, first, last) = try measureContent(box, width)
+            let table = box.children.count == 1 && box.children[0].table != nil
+            if let baseline = table ? first : last { ascent = min(height, edges.marginTop + edges.top + baseline) }
+        }
+        return (width + edges.horizontal + edges.margins, height, ascent)
+    }
+
+    /// Lays out a float or inline-block whose margin box stands at (`left`, `top`): its background and borders above the
+    /// flow's, its content a context of its own. Returns the height of its margin box.
+    private func layoutOwnBox(
+        _ box: CssBlock, _ left: Double, _ top: Double, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges,
+        layer ownLayer: Int = 1, fixedHeight: Double? = nil
+    ) throws -> Double {
+        let style = box.style
+        let saved = (layer, markers, insideMarker)
+        layer = ownLayer
+        // List markers waiting for a line wait for the flow's next line, not for one inside this box.
+        markers.removeAll()
+        insideMarker = nil
+        defer { (layer, markers, insideMarker) = saved }
+        let slot = newSlot()
+        let contentTop = top + edges.marginTop + edges.top
+        let contentLeft = left + edges.marginLeft + edges.left
+        var height: Double
+        if let image = box.image {
+            height = CssImageSize.resolve(image, style, containingWidth, pageHeight).height
+            let page = page(contentTop)
+            if !style.hidden { try drawImage(page, image, contentLeft, pdfY(contentTop + height, page), contentWidth, height, box.tag) }
+        } else {
+            // An absolute box holds the absolute boxes inside it; overflow other than visible clips its content.
+            let container = style.outOfFlow ? pushContainer() : nil
+            let outerClip = clip
+            let clips = style.overflow != "visible"
+            if clips { clip = newClip() }
+            container?.clip = clip
+            height = try contained(box, contentLeft, contentWidth, contentTop)
+            let inside = style.borderBox ? edges.vertical : 0
+            if let fixedHeight {
+                height = fixedHeight
+            } else if style.height.kind == .points {
+                height = max(0, style.height.value - inside)
+            } else if style.minHeight.kind == .points {
+                height = max(height, style.minHeight.value - inside)
+            }
+            let padding = (contentLeft - edges.left + style.border[3].used, contentTop - edges.top + style.border[0].used,
+                           contentWidth + edges.horizontal - style.border[1].used - style.border[3].used,
+                           contentTop + height + edges.bottom - style.border[2].used)
+            if clips { setClip(clip, padding) }
+            clip = outerClip
+            if let container { try popContainer(container, padding) }
+        }
+        try paint(slot, style, left + edges.marginLeft, top + edges.marginTop, contentWidth + edges.horizontal, contentTop + height + edges.bottom)
+        if let id = box.id, !id.isEmpty {
+            try use(page(top))
+            bookmarks.append((page(top), id, paperY(top, page(top))))
+        }
+        return height + edges.vertical + edges.marginTop + edges.marginBottom
+    }
+
+    /// Places a float met at `top` (CSS 2.1 §9.5.1): as high as it fits, not above earlier floats, at the left or right of
+    /// what the floats before it leave free; a float that fits on a page and would cross a page break moves to the next page.
+    private func placeFloat(_ box: CssBlock, _ top: Double, _ left: Double, _ width: Double) throws {
+        let style = box.style
+        let edges = Self.edgesOf(style, width)
+        let contentWidth = try box.image.map { CssImageSize.resolve($0, style, width, pageHeight).width } ?? shrinkWidth(box, width, edges)
+        let outerWidth = contentWidth + edges.horizontal + edges.margins
+        var outerHeight = try contentHeight(box, contentWidth, width, edges) + edges.vertical + edges.marginTop + edges.marginBottom
+        let onLeft = style.float == "left"
+        // Not above an earlier float: their tops only grow, so the last one's is the highest.
+        var y = max(top, floats.boxes.last?.top ?? top)
+        if style.clear != "none" { y = max(y, floatBottom(style.clear)) }
+        var x: Double
+        while true {
+            if outerHeight <= pageHeight && page(y) != endPage(y + outerHeight) && !atPageStart(y) {
+                y = nextPageStart(y)
+                continue
+            }
+            let (from, to) = space(y, outerHeight, left, width)
+            if to - from >= outerWidth - Self.epsilon || nextFloatBottom(y, outerHeight) == nil {
+                x = onLeft ? from : max(from, to - outerWidth)
+                break
+            }
+            y = nextFloatBottom(y, outerHeight)!
+        }
+        if measuring == 0 { outerHeight = try layoutOwnBox(box, x, y, contentWidth, width, edges) }
+        floats.add(FloatBox(left: onLeft, x0: x, x1: x + outerWidth, top: y, bottom: y + outerHeight))
+        try use(endPage(y + outerHeight))
+    }
+
+    /// An inline-block on its line: its margin box rises from the baseline by the atom's height.
+    private func layoutInlineBlock(_ atom: CssAtom, _ baseline: Double) throws {
+        let box = atom.box!
+        let edges = Self.edgesOf(box.style, atom.containing)
+        let contentWidth = max(0, atom.width - edges.horizontal - edges.margins)
+        _ = try layoutOwnBox(box, atom.x, baseline - atom.top, contentWidth, atom.containing, edges)
+    }
+
+    /// Content laid out in a block formatting context of its own (a table cell, a float, an inline-block): margins stay
+    /// inside, forced page breaks do not apply, and its floats are held in it. Returns its height; the flow position is kept.
+    private func contained(_ block: CssBlock, _ left: Double, _ width: Double, _ top: Double) throws -> Double {
+        let saved = (y, positive, negative, breakPending, floats, waiting)
+        waiting.removeAll()
+        positive = 0
+        negative = 0
+        breakPending = false
+        floats = FloatList()
+        cellDepth += 1
+        defer {
+            cellDepth -= 1
+            (y, positive, negative, breakPending, floats, waiting) = saved
+        }
+        y = top
+        try content(block, left, width, 0, 0)
+        _ = try resolve()
+        y = max(y, floatBottom("both"))
+        return max(0, y - top)
+    }
+
+    /// The content of a box with `overflow` other than visible or `display: flow-root`: a context of its own that holds its floats.
+    private func ownContext(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double, _ imageHeight: Double, _ topEdge: Double) throws {
+        let saved = floats
+        floats = FloatList()
+        defer { floats = saved }
+        try content(box, contentLeft, contentWidth, imageHeight, topEdge)
+        _ = try resolve()
+        y = max(y, floatBottom("both"))
+    }
+
+    /// The lines of a block beside floats, broken one by one to the width the floats leave at each line: floats met in
+    /// the text are placed at the top of their line (before its content) or of the next one; a line too wide for the
+    /// room beside the floats moves below them; a forced break with `clear` moves below the floats. Shortcut: orphans and
+    /// widows do not apply here.
+    private func floatLines(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double) throws {
+        // Floats before any line stand where the next content would: below the margins waiting above, which stay waiting
+        // until a line comes (a block of floats alone takes no room, so they collapse with what follows).
+        var placedFrames: [Frame]?
+        let style = box.style
+        let atoms = try inline.prepare(box, contentWidth, insideMarker)
+        insideMarker = nil
+        let indent = style.textIndent.resolve(contentWidth)
+        let strut = inline.strut(style)
+        var y = self.y + positive + negative
+        var first = true
+        var index = 0
+        var later: [CssAtom] = []
+        while true {
+            if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
+            for floating in later { try outOfFlow(floating, y, contentLeft, contentWidth) }
+            later.removeAll()
+
+            // Floats before the line's first content stand at its top; leading collapsible spaces go anyway.
+            while index < atoms.count, let leading = atoms[index],
+                  leading.kind == .float || leading.kind == .outOfFlow || (leading.kind == .space && leading.collapsible) {
+                if leading.kind == .float || leading.kind == .outOfFlow { try outOfFlow(leading, y, contentLeft, contentWidth) }
+                index += 1
+            }
+            if index >= atoms.count { break }
+            if placedFrames == nil {
+                placedFrames = try resolve()
+                y = self.y
+            }
+
+            let guess = strut.top + strut.bottom
+            let (from, to) = space(y, guess, contentLeft, contentWidth)
+            let limit = to - from - (first ? indent : 0)
+            let save = index
+            guard let line = inline.next(atoms, &index, limit) else { break }
+            let used = line.atoms.reduce(0.0) { $0 + ($1.kind == .space ? 0 : $1.width) }
+            if line.hasContent && used > limit + Self.epsilon, let below = nextFloatBottom(y, guess) {
+                // Not even its first piece fits beside the floats: the line goes below them.
+                index = save
+                y = below
+                continue
+            }
+
+            let last = line.forced || atoms[index...].allSatisfy { atom in
+                guard let atom else { return false }
+                return atom.kind == .float || atom.kind == .outOfFlow || atom.kind == .anchor || (atom.kind == .space && atom.collapsible)
+            }
+            inline.place(line, style, to - from, first: first && line.hasContent, last: last)
+            if !line.forced && !line.hasContent {
+                // Anchors alone take no room: they stand where the next line would.
+                line.top = 0
+                line.bottom = 0
+            }
+            if line.height <= pageHeight && page(y) != endPage(y + line.height) && !atPageStart(y) {
+                index = save
+                y = nextPageStart(y)
+                // The first line moved to the next page; the boxes that start with it move along.
+                if first { for frame in placedFrames ?? [] { frame.top = y } }
+                continue
+            }
+
+            let baseline = y + line.top
+            for (outside, markerX) in markers { try drawMarker(outside, markerX, baseline) }
+            markers.removeAll()
+            try drawLine(line, page(y), from, baseline)
+            y += line.height
+            if line.forced && line.clear != "none" { y = max(y, floatBottom(line.clear)) }
+            later += line.floats
+            first = first && !line.hasContent
+        }
+        for floating in later { try outOfFlow(floating, y, contentLeft, contentWidth) }
+        if placedFrames != nil { self.y = y }
+    }
+}
+
+/// Positioning of step 10d (CSS 2.1 §9.3, §9.6, §9.9, §10.3.7, §10.6.4, §11.1.1, Appendix E), as .NET
+/// `CssLayout.Positioning`: relative boxes are laid out in the flow and their drawings moved; absolute boxes are laid out
+/// when their containing block closes; fixed boxes are drawn on every page. Every positioned box is a stacking context
+/// (shortcut: also with `z-index: auto`); `overflow` other than visible clips. Offsets and clips are applied to each
+/// drawing once, when the pages are painted.
+extension CssLayout {
+    /// A stacking context: the one it stands in, its `z-index`, the order of its box in the tree, and its offset.
+    fileprivate final class StackContext {
+        let parent: Int
+        let z: Int
+        let order: Int
+        var dx = 0.0
+        var dy = 0.0
+
+        init(parent: Int, z: Int, order: Int) {
+            self.parent = parent
+            self.z = z
+            self.order = order
+        }
+    }
+
+    /// A clip: the one it stands in, the stacking context of its box (whose offset it follows) and its padding box.
+    fileprivate final class ClipArea {
+        let parent: Int
+        let stack: Int
+        var box = (left: 0.0, top: 0.0, width: 0.0, bottom: 0.0)
+
+        init(parent: Int, stack: Int) {
+            self.parent = parent
+            self.stack = stack
+        }
+    }
+
+    /// A containing block for absolute boxes: the boxes waiting for it, with their static positions and reserved stacking contexts.
+    fileprivate final class Container {
+        /// The clip inside the box (its own, with `overflow` other than visible): its absolute boxes are clipped by it.
+        var clip = 0
+        private(set) var pending: [(box: CssBlock, x: Double, y: Double, stack: Int)] = []
+        private var index: [ObjectIdentifier: Int] = [:]
+
+        /// Adds a box, or moves it when it is met again (a cell laid out anew).
+        func add(_ box: CssBlock, _ x: Double, _ y: Double, _ stack: () -> Int) {
+            if let at = index[ObjectIdentifier(box)] {
+                pending[at] = (box, x, y, pending[at].stack)
+                return
+            }
+            index[ObjectIdentifier(box)] = pending.count
+            pending.append((box, x, y, stack()))
+        }
+
+        func truncate(_ count: Int) {
+            while pending.count > count { index[ObjectIdentifier(pending.removeLast().box)] = nil }
+        }
+    }
+
+    // Drawings of fixed boxes copied to the other pages, at most (a document of many pages and fixed boxes is bounded).
+    private static var maxFixedCopies: Int { 200_000 }
+
+    /// A new stacking context inside the current one.
+    private func newStack(_ z: Int?) -> Int {
+        stacks.append(StackContext(parent: stack, z: z ?? 0, order: stacks.count))
+        return stacks.count - 1
+    }
+
+    /// A new clip inside the current one, its box set once known.
+    private func newClip() -> Int {
+        clips.append(ClipArea(parent: clip, stack: stack))
+        return clips.count - 1
+    }
+
+    private func setClip(_ clip: Int, _ box: (Double, Double, Double, Double)) { clips[clip].box = box }
+
+    private func pushContainer() -> Container {
+        let container = Container()
+        container.clip = clip
+        containers.append(container)
+        return container
+    }
+
+    /// Ends a containing block: the absolute boxes waiting for it are laid out against its padding box.
+    private func popContainer(_ container: Container, _ box: (left: Double, top: Double, width: Double, bottom: Double)) throws {
+        containers.removeLast()
+        guard measuring == 0 else { return }
+        for (positioned, x, y, stack) in container.pending {
+            try layoutAbsolute(positioned, (box.left, box.top, box.width, box.bottom - box.top), x, y, stack, container.clip)
+        }
+    }
+
+    /// A box in the flow: a relatively positioned one is laid out in a stacking context of its own and is the containing
+    /// block of the absolute boxes inside it; its drawings are moved by its offsets afterwards.
+    private func block(_ box: CssBlock, _ containingLeft: Double, _ containingWidth: Double) throws {
+        let outerName = pageName
+        defer { pageName = outerName }
+        if cellDepth == 0 && measuring == 0 { namePage(Self.startName(box) ?? pageName, box.style.page ?? pageName) }
+        try positionedBlock(box, containingLeft, containingWidth)
+    }
+
+    private func positionedBlock(_ box: CssBlock, _ containingLeft: Double, _ containingWidth: Double) throws {
+        let style = box.style
+        guard style.relative else {
+            try flowBlock(box, containingLeft, containingWidth)
+            return
+        }
+        let outer = stack
+        stack = newStack(style.zIndex)
+        let own = stack
+        let container = pushContainer()
+        let marks = bookmarks.count
+        try flowBlock(box, containingLeft, containingWidth)
+        try popContainer(container, paddingBox)
+        stack = outer
+
+        // A sticky box keeps its place: a printed page does not scroll.
+        if style.position == "sticky" { return }
+        // Percentages of top and bottom resolve against a height the containing block does not know yet: 0 (shortcut).
+        func offset(_ length: CssLength, _ reference: Double?) -> Double {
+            if length.isAuto { return 0 }
+            guard let reference else { return length.kind == .percent ? 0 : length.resolve(0) }
+            return length.resolve(reference)
+        }
+        let dx = !style.inset[3].isAuto ? offset(style.inset[3], containingWidth) : -offset(style.inset[1], containingWidth)
+        let dy = !style.inset[0].isAuto ? offset(style.inset[0], nil) : -offset(style.inset[2], nil)
+        stacks[own].dx = dx
+        stacks[own].dy = dy
+        for i in marks..<bookmarks.count { bookmarks[i].y += dy }
+    }
+
+    /// Notes an absolute or fixed box at its static position, to be laid out when its containing block closes.
+    private func register(_ box: CssBlock, _ x: Double, _ y: Double) {
+        guard measuring == 0 && repeating == 0 else { return }
+        let fixed = box.style.position == "fixed"
+        let parent = fixed ? 0 : stack
+        (fixed ? fixedBoxes : containers[containers.count - 1]).add(box, x, y) {
+            stacks.append(StackContext(parent: parent, z: box.style.zIndex ?? 0, order: stacks.count))
+            return stacks.count - 1
+        }
+    }
+
+    /// A float or an absolute or fixed box met in the text at `top`.
+    private func outOfFlow(_ atom: CssAtom, _ top: Double, _ left: Double, _ width: Double) throws {
+        if atom.kind == .outOfFlow {
+            register(atom.box!, left, top)
+        } else {
+            try placeFloat(atom.box!, top, left, width)
+        }
+    }
+
+    /// Lays out an absolute box against its containing block (CSS 2.1 §10.3.7, §10.6.4): left and right, else the
+    /// static position; a width if given, else what left and right leave, else shrink-to-fit; top and bottom likewise.
+    private func layoutAbsolute(
+        _ box: CssBlock, _ block: (left: Double, top: Double, width: Double, height: Double), _ staticX: Double, _ staticY: Double,
+        _ ownStack: Int, _ ownClip: Int
+    ) throws {
+        let style = box.style
+        let edges = Self.edgesOf(style, block.width)
+        let (top, right, bottom, left) = (style.inset[0], style.inset[1], style.inset[2], style.inset[3])
+        let contentWidth: Double
+        if let image = box.image {
+            contentWidth = CssImageSize.resolve(image, style, block.width, pageHeight).width
+        } else if style.width.isAuto && !left.isAuto && !right.isAuto {
+            contentWidth = max(0, block.width - left.resolve(block.width) - right.resolve(block.width) - edges.horizontal - edges.margins)
+        } else {
+            let room = block.width - (left.isAuto ? 0 : left.resolve(block.width)) - (right.isAuto ? 0 : right.resolve(block.width))
+            contentWidth = try shrinkWidth(box, room, edges)
+        }
+        var height: Double?
+        if box.image == nil && style.height.kind == .percent {
+            height = max(0, style.height.resolve(block.height) - (style.borderBox ? edges.vertical : 0))
+        } else if box.image == nil && style.height.kind != .points && !top.isAuto && !bottom.isAuto {
+            height = max(0, block.height - top.resolve(block.height) - bottom.resolve(block.height) - edges.vertical - edges.marginTop - edges.marginBottom)
+        }
+        let outerWidth = contentWidth + edges.horizontal + edges.margins
+        var x = !left.isAuto ? block.left + left.resolve(block.width)
+            : !right.isAuto ? block.left + block.width - right.resolve(block.width) - outerWidth
+            : staticX
+        // left, width and right all given: auto margins share what is left (§10.3.7; auto margins counted 0 above).
+        if !left.isAuto && !right.isAuto && (box.image != nil || !style.width.isAuto) {
+            x += Self.autoMargin(style.margin[3], style.margin[1], block.width - left.resolve(block.width) - right.resolve(block.width) - outerWidth)
+        }
+        var y: Double
+        if !top.isAuto {
+            y = block.top + top.resolve(block.height)
+            // top, height and bottom all given: auto margins share what is left (§10.6.4).
+            if !bottom.isAuto && (box.image != nil || style.height.kind == .points || style.height.kind == .percent) {
+                let content = try height ?? contentHeight(box, contentWidth, block.width, edges)
+                let outerHeight = content + edges.vertical + edges.marginTop + edges.marginBottom
+                y += Self.autoMargin(style.margin[0], style.margin[2], block.height - top.resolve(block.height) - bottom.resolve(block.height) - outerHeight)
+            }
+        } else if !bottom.isAuto {
+            let content = try height ?? contentHeight(box, contentWidth, block.width, edges)
+            y = block.top + block.height - bottom.resolve(block.height) - (content + edges.vertical + edges.marginTop + edges.marginBottom)
+        } else {
+            y = staticY
+        }
+        let outer = (stack, clip)
+        (stack, clip) = (ownStack, ownClip)
+        defer { (stack, clip) = outer }
+        _ = try layoutOwnBox(box, x, max(0, y), contentWidth, block.width, edges, layer: 0, fixedHeight: height)
+    }
+
+    /// How far auto margins move a box in the room left beside it: half each when both are auto, all of it for the first alone.
+    private static func autoMargin(_ first: CssLength, _ second: CssLength, _ free: Double) -> Double {
+        switch (first.isAuto, second.isAuto) {
+        case (true, true): return max(0, free / 2)
+        case (true, false): return free
+        default: return 0
+        }
+    }
+
+    /// The fixed boxes, laid out against the page area of the first page and drawn on every page, as browsers print
+    /// them; what reaches past the first page is left out.
+    private func layoutFixed() throws {
+        if fixedBoxes.pending.isEmpty { return }
+        let last = lastPage
+        let (backgroundStart, contentStart) = (backgrounds.count, content.count)
+        // A fixed box inside a fixed box is noted while they are laid out: it comes after them.
+        var i = 0
+        while i < fixedBoxes.pending.count {
+            let (box, x, y, stack) = fixedBoxes.pending[i]
+            i += 1
+            try layoutAbsolute(box, (pageLeft, 0, pageWidth, pageHeight), x, y - Double(page(y)) * pageHeight, stack, 0)
+        }
+        lastPage = last
+        var copies = 0
+        func copy(_ operations: [CssOperation]) -> [CssOperation] {
+            var result: [CssOperation] = []
+            for operation in operations where operation.page == 0 {
+                result.append(operation)
+                // The copies are pagination artifacts: the box's content is tagged once, on the first page.
+                let draw = operation.draw
+                var artifact = operation
+                artifact.draw = { page in
+                    page.layoutBeginArtifact()
+                    draw(page)
+                    page.layoutEndArtifact()
+                }
+                var page = 1
+                while page <= last && copies < Self.maxFixedCopies {
+                    var copied = artifact
+                    copied.page = page
+                    result.append(copied)
+                    page += 1
+                    copies += 1
+                }
+            }
+            return result
+        }
+        for slot in backgrounds[backgroundStart...] { slot.operations = copy(slot.operations) }
+        let drawn = copy(Array(content[contentStart...]))
+        content.removeSubrange(contentStart...)
+        content += drawn
+        if copies >= Self.maxFixedCopies { warn("HTML to PDF: fixed boxes are drawn on the first pages only (too many drawings to repeat).") }
+    }
+
+    /// The drawings in painting order (CSS 2.1 Appendix E): in each stacking context, those with a negative z-index,
+    /// then the backgrounds of the blocks, of floats and inline-blocks, the content, then the positioned boxes by z-index
+    /// and tree order; each drawing moved by the offsets of its contexts and clipped by its clips.
+    private func painted() -> [CssOperation] {
+        let count = stacks.count
+        var lower = [[CssOperation]](repeating: [], count: count)
+        var upper = lower
+        var text = lower
+        var children = [[Int]](repeating: [], count: count)
+        for i in 1..<max(1, count) { children[stacks[i].parent].append(i) }
+        for slot in backgrounds {
+            for var operation in slot.operations {
+                (operation.stack, operation.clip) = (slot.stack, slot.clip)
+                if slot.layer == 0 { lower[slot.stack].append(operation) } else { upper[slot.stack].append(operation) }
+            }
+        }
+        for operation in content { text[operation.stack].append(operation) }
+
+        // Offsets add up through the contexts (a parent's is known before its children, which come later in the list).
+        var dx = [Double](repeating: 0, count: count)
+        var dy = dx
+        for i in 1..<max(1, count) {
+            dx[i] = dx[stacks[i].parent] + stacks[i].dx
+            dy[i] = dy[stacks[i].parent] + stacks[i].dy
+        }
+
+        var result: [CssOperation] = []
+        var pending: [(stack: Int, phase: Int)] = [(0, 0)]
+        while let (stack, phase) = pending.popLast() {
+            let ordered = children[stack].sorted { (stacks[$0].z, stacks[$0].order) < (stacks[$1].z, stacks[$1].order) }
+            if phase == 0 {
+                // Children with a negative z-index first, then this context's own drawings, then the others.
+                pending.append((stack, 1))
+                for child in ordered.filter({ stacks[$0].z < 0 }).reversed() { pending.append((child, 0)) }
+                continue
+            }
+            for operation in lower[stack] + upper[stack] + text[stack] { result.append(placed(operation, dx, dy)) }
+            for child in ordered.filter({ stacks[$0].z >= 0 }).reversed() { pending.append((child, 0)) }
+        }
+        return result
+    }
+
+    /// A drawing with the offset of its stacking context and the clip of its clips on its page.
+    private func placed(_ operation: CssOperation, _ dx: [Double], _ dy: [Double]) -> CssOperation {
+        let (shiftX, shiftY) = (dx[operation.stack], -dy[operation.stack])
+        var area: (left: Double, bottom: Double, right: Double, top: Double)?
+        var c = operation.clip
+        while c > 0 {
+            // The clip's padding box on this page, moved with its own box.
+            let clipArea = clips[c]
+            let page = operation.page
+            let top = max(clipArea.box.top, Double(page) * pageHeight)
+            let bottom = min(clipArea.box.bottom, Double(page + 1) * pageHeight)
+            let rect = (left: clipArea.box.left + dx[clipArea.stack], bottom: pdfY(max(top, bottom), page) - dy[clipArea.stack],
+                        right: clipArea.box.left + clipArea.box.width + dx[clipArea.stack], top: pdfY(top, page) - dy[clipArea.stack])
+            if let known = area {
+                area = (max(known.left, rect.left), max(known.bottom, rect.bottom), min(known.right, rect.right), min(known.top, rect.top))
+            } else {
+                area = rect
+            }
+            c = clipArea.parent
+        }
+        if area == nil && shiftX == 0 && shiftY == 0 { return operation }
+        let draw = operation.draw
+        var result = operation
+        result.draw = { canvas in
+            if let area {
+                canvas.layoutBeginClip(x: area.left, y: area.bottom, width: max(0, area.right - area.left), height: max(0, area.top - area.bottom))
+            }
+            if shiftX != 0 || shiftY != 0 { canvas.layoutBeginTranslation(dx: shiftX, dy: shiftY) }
+            draw(canvas)
+            if shiftX != 0 || shiftY != 0 { canvas.layoutEndTranslation() }
+            if area != nil { canvas.layoutEndClip() }
+        }
+        return result
+    }
+}

@@ -1,7 +1,10 @@
 import Foundation
 import Reglet
+import RegletMarkdown
 import RegletCore
+import RegletCss
 import RegletDocx
+import RegletImaging
 import RegletOdt
 import RegletPdf
 import RegletValidation
@@ -38,7 +41,9 @@ public struct DocumentTools: Sendable {
 
     public func createDocument(outputPath: String, markdown: String, title: String?, overwrite: Bool) throws -> String {
         let path = try paths.writable(outputPath, overwrite: overwrite)
-        let document = try guarded { try MarkdownDocument.parse(markdown, title: title) }
+        let read = try guarded { try MarkdownDocumentReader.read(Array(markdown.utf8)) }
+        let document = title.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } == false
+            ? read.document.with(metadata: DocumentMetadata(title: title)) : read.document
         let format = try guarded { try DocumentWriter.formatFromPath(path) }
         let result = try Self.writeFile(path) { output in try DocumentWriter.write(document, to: &output, format: format) }
         return Self.written(path, result)
@@ -47,9 +52,20 @@ public struct DocumentTools: Sendable {
     public func convertDocument(inputPath: String, outputPath: String, overwrite: Bool) throws -> String {
         let input = try paths.existing(inputPath)
         let output = try paths.writable(outputPath, overwrite: overwrite)
+        if Self.isHtml(input) && (output as NSString).pathExtension.lowercased() == "pdf" {
+            let html = try Self.readFile(input)
+            let laidOut = try Self.writeFile(output) { bytes in try HtmlPdfWriter.write(html, to: &bytes) }
+            return "Wrote \(output) (HTML laid out with CSS)." + Self.notes(laidOut.warnings.map { "layout: " + $0.message })
+        }
         let read = try guarded { try DocumentReader.read(try Self.readFile(input), format: try DocumentWriter.formatFromPath(input)) }
-        let format = try guarded { try DocumentWriter.formatFromPath(output) }
-        let result = try Self.writeFile(output) { bytes in try DocumentWriter.write(read.document, to: &bytes, format: format) }
+        // XPS lies outside the facade's formats: it is written through the PDF layout (RegletImaging).
+        let result: WriteResult
+        if (output as NSString).pathExtension.lowercased() == "xps" {
+            result = try Self.writeFile(output) { bytes in try XpsDocumentWriter.write(read.document, to: &bytes) }
+        } else {
+            let format = try guarded { try DocumentWriter.formatFromPath(output) }
+            result = try Self.writeFile(output) { bytes in try DocumentWriter.write(read.document, to: &bytes, format: format) }
+        }
         let notes = read.warnings.map { "read: " + $0.message } + result.warnings.map { "write: " + $0.message }
         return "Wrote \(output)." + Self.notes(notes)
     }
@@ -92,20 +108,22 @@ public struct DocumentTools: Sendable {
         return text
     }
 
-    public func readWorkbook(path: String, maxRows: Int?) throws -> String {
+    public func readWorkbook(path: String, maxRows: Int?, maxCharacters: Int? = nil) throws -> String {
         let input = try paths.existing(path)
         let bytes = try Self.readFile(input)
         let workbook = try guarded { Self.isOds(input) ? try OdsWorkbookReader.read(bytes) : try XlsxWorkbookReader.read(bytes) }
         let limit = min(max(maxRows ?? 200, 1), 100_000)
+        let characters = min(max(maxCharacters ?? Self.defaultMaxCharacters, 100), Self.maxCharactersLimit)
         let invariant = Locale(identifier: "en_US_POSIX")
         var text = ""
-        for sheet in workbook.worksheets {
+        // Long cells, many sheets: nothing is built beyond what is returned (counted in UTF-16 units, as .NET does).
+        for sheet in workbook.worksheets where text.utf16.count <= characters {
             text += "## \(sheet.name)\n"
             var rows: [Int: [Int: WorksheetCell]] = [:]
             for cell in sheet.cells { rows[cell.address.row, default: [:]][cell.address.column] = cell }
             let ordered = rows.keys.sorted()
             var cut = false
-            for row in ordered.prefix(limit) {
+            for row in ordered.prefix(limit) where text.utf16.count <= characters {
                 let cells = rows[row]!
                 var last = cells.keys.max() ?? 0
                 if last > Self.maxColumns {
@@ -124,8 +142,20 @@ public struct DocumentTools: Sendable {
             if cut { text += "[columns after \(Self.maxColumns) are not shown]\n" }
             text += "\n"
         }
+        if text.utf16.count > characters {
+            return String(decoding: Array(text.utf16.prefix(characters)), as: UTF16.self) + "\n\n[… cut at \(characters) characters]"
+        }
         while text.last?.isWhitespace == true { text.removeLast() }
         return text
+    }
+
+    /// The output path, refused unless it names a file of the kind the tool writes (not a script or a dot file).
+    static func withExtension(_ output: String, _ suffix: String) throws -> String {
+        let name = (output as NSString).lastPathComponent
+        guard output.lowercased().hasSuffix(suffix), name.count > suffix.count else {
+            throw ToolError("The output file must end in \(suffix).")
+        }
+        return output
     }
 
     static func isOds(_ path: String) -> Bool { path.lowercased().hasSuffix(".ods") }
@@ -177,7 +207,7 @@ public struct DocumentTools: Sendable {
     public func mergePdfs(inputPaths: [String], outputPath: String, overwrite: Bool) throws -> String {
         guard (1...Self.maxMergeInputs).contains(inputPaths.count) else { throw ToolError("Merge 1 to \(Self.maxMergeInputs) PDFs.") }
         let inputs = try inputPaths.map(paths.existing)
-        let output = try paths.writable(outputPath, overwrite: overwrite)
+        let output = try Self.withExtension(try paths.writable(outputPath, overwrite: overwrite), ".pdf")
         let sources = try inputs.map(Self.readFile)
         _ = try Self.writeFile(output) { bytes in
             bytes = try PdfPageOperations.merge(sources)
@@ -188,7 +218,7 @@ public struct DocumentTools: Sendable {
 
     public func extractPdfPages(inputPath: String, pages: String, outputPath: String, overwrite: Bool) throws -> String {
         let input = try paths.existing(inputPath)
-        let output = try paths.writable(outputPath, overwrite: overwrite)
+        let output = try Self.withExtension(try paths.writable(outputPath, overwrite: overwrite), ".pdf")
         let list = try Self.pageList(pages)
         let source = try Self.readFile(input)
         _ = try Self.writeFile(output) { bytes in
@@ -197,6 +227,40 @@ public struct DocumentTools: Sendable {
         }
         return "Wrote \(output) (\(list.count) page(s))."
     }
+
+    /// The `render_page` tool: a page of a PDF, or of a document laid out as Reglet writes it as PDF, as a PNG image.
+    public func renderPage(inputPath: String, outputPath: String, page: Int, resolution: Double, overwrite: Bool) throws -> String {
+        let input = try paths.existing(inputPath)
+        let output = try Self.withExtension(try paths.writable(outputPath, overwrite: overwrite), ".png")
+        guard resolution >= 1 && resolution <= 600 else { throw ToolError("The resolution must be between 1 and 600 pixels an inch.") }
+        guard page >= 1 else { throw ToolError("The page is counted from 1.") }
+        let options = PdfRasterOptions(resolution: resolution)
+        let source = try Self.readFile(input)
+        let format = try guarded { try DocumentWriter.formatFromPath(input) }
+        var notes: [String] = []
+        let image: PdfPageImage
+        if format == .pdf {
+            image = try guarded { try PdfRasterizer.renderPage(source, pageNumber: page, options: options) }
+        } else if Self.isHtml(input) {
+            // The page as convert_document writes it: the CSS layout.
+            var pdf: [UInt8] = []
+            let laidOut = try guarded { try HtmlPdfWriter.write(source, to: &pdf) }
+            image = try guarded { try PdfRasterizer.renderPage(pdf, pageNumber: page, options: options) }
+            notes = laidOut.warnings.map { "layout: " + $0.message }
+        } else {
+            let read = try guarded { try DocumentReader.read(source, format: format) }
+            let drawn = try guarded { try DocumentRasterizer.renderPage(read.document, pageNumber: page, options: options) }
+            image = drawn.pages[0]
+            notes = read.warnings.map { "read: " + $0.message } + drawn.warnings.map { "layout: " + $0.message }
+        }
+        _ = try Self.writeFile(output) { bytes in
+            bytes = image.png
+            return WriteResult(warnings: [])
+        }
+        return "Wrote \(output) (\(image.width) × \(image.height) pixels)." + Self.notes(notes + image.warnings.map(\.message))
+    }
+
+    private static func isHtml(_ path: String) -> Bool { ["html", "htm"].contains((path as NSString).pathExtension.lowercased()) }
 
     /// Parses "1-3,5" into 1-based page numbers (at most 10,000).
     static func pageList(_ pages: String) throws -> [Int] {

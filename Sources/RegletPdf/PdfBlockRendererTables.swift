@@ -1103,7 +1103,7 @@ extension PdfBlockRenderer {
             var number = spec.start
             for item in list.items {
                 let marker = try TextRun(
-                    text: (spec.kind == .number ? Self.formatListNumber(number, spec.format) + "." : bullet(level)) + "\t",
+                    text: (spec.kind == .number ? ListNumbers.format(number, spec.format) + "." : bullet(level)) + "\t",
                     bold: spec.numberBold ? true : nil, color: spec.numberColor)
                 number += 1
                 // The marker goes onto the item's first paragraph; an item starting with something

@@ -19,7 +19,7 @@ var document = PortableDocument.Create()
 
 foreach (var (name, output) in new[] { ("parity", document), ("styles", StyledDocument()), ("lists", ListDocument()), ("sections", SectionDocument()), ("tables", TableDocument()), ("fields", FieldDocument()), ("shapes", ShapeDocument()), ("tabs", AlignmentTabDocument()), ("charts", ChartDocument()), ("forms", FormDocument()), ("barcodes", BarcodeDocument()), ("comments", CommentDocument()), ("revisions", RevisionDocument()), ("macros", MacroDocument()), ("ole", OleDocument()), ("flow", FlowDocument()), ("math", MathDocument()), ("longflow", LongFlowDocument()) })
 {
-    foreach (var extension in new[] { "docx", "odt", "pdf" })
+    foreach (var extension in new[] { "docx", "odt", "pdf", "rtf" })
     {
         var path = Path.Combine(directory, name + "." + extension);
         await DocumentWriter.WriteAsync(output, path);

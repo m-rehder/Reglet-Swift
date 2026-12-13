@@ -54,9 +54,9 @@ public enum PdfPageOperations {
         }
     }
 
-    struct PageEntry {
-        var page: Int
-        var inherited: PdfDictionary
+    package struct PageEntry {
+        package var page: Int
+        package var inherited: PdfDictionary
     }
 
     private struct Document {
@@ -80,7 +80,7 @@ public enum PdfPageOperations {
     }
 
     /// The page objects with their inherited attributes, top to bottom.
-    static func collectPages(_ file: PdfFile) throws -> [PageEntry] {
+    package static func collectPages(_ file: PdfFile) throws -> [PageEntry] {
         guard let catalog = try file.dictionary(file.trailer["Root"]),
               case let .reference(pages)? = catalog["Pages"] else {
             throw RegletError.validation("PDF catalog or page tree is missing.")
@@ -312,11 +312,11 @@ public enum PdfPageOperations {
 
     // MARK: - Outline
 
-    private struct OutlineNode {
-        var title: String
-        var pageObject: Int
-        var y: Double
-        var children: [OutlineNode]
+    package struct OutlineNode {
+        package var title: String
+        package var pageObject: Int
+        package var y: Double
+        package var children: [OutlineNode]
     }
 
     private final class OutlineEntry {
@@ -410,7 +410,7 @@ public enum PdfPageOperations {
         return result
     }
 
-    private static func readOutlineTree(_ file: PdfFile) throws -> [OutlineNode] {
+    package static func readOutlineTree(_ file: PdfFile) throws -> [OutlineNode] {
         guard let catalog = try file.dictionary(file.trailer["Root"]),
               case let .reference(reference)? = catalog["Outlines"],
               let outline = try file.dictionary(.reference(reference)) else { return [] }
@@ -462,7 +462,7 @@ public enum PdfPageOperations {
         return (page, y)
     }
 
-    private static func collectNamedDestinations(_ file: PdfFile) throws -> [(name: String, page: Int, y: Double)] {
+    package static func collectNamedDestinations(_ file: PdfFile) throws -> [(name: String, page: Int, y: Double)] {
         guard let catalog = try file.dictionary(file.trailer["Root"]),
               let names = try file.dictionary(catalog["Names"]) else { return [] }
         var items: [(name: String, page: Int, y: Double)] = []

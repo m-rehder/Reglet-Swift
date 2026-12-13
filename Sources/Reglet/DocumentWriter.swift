@@ -2,10 +2,12 @@ import Foundation
 import RegletCore
 import RegletDocx
 import RegletHtml
+import RegletMarkdown
 import RegletOdt
 import RegletPdf
+import RegletRtf
 
-/// Entry point of the library: writes a `PortableDocument` to DOCX, ODT or PDF.
+/// Entry point of the library: writes a `PortableDocument` to DOCX, ODT, PDF, HTML, Markdown, plain text or RTF.
 /// For a path the format is derived from the extension; for bytes it is given
 /// explicitly. The format-specific options of the writers are passed directly,
 /// so the compiler already ensures that format and options match.
@@ -30,6 +32,17 @@ public enum DocumentWriter {
             return try PdfDocumentWriter.write(document, to: &output, isCancelled: isCancelled)
         case .html:
             return try HtmlDocumentWriter.write(document, to: &output, isCancelled: isCancelled)
+        case .markdown:
+            return try MarkdownDocumentWriter.write(document, to: &output, isCancelled: isCancelled)
+        case .text:
+            return try TextDocumentWriter.write(document, to: &output, isCancelled: isCancelled)
+        case .flatOpc:
+            return try DocxDocumentWriter.write(
+                document, to: &output, options: DocxWriteOptions(flatOpc: true), isCancelled: isCancelled)
+        case .rtf:
+            return try RtfDocumentWriter.write(document, to: &output, isCancelled: isCancelled)
+        case .doc:
+            throw RegletError.unsupported("DOC is read only (ADR-0053); write DOCX instead.")
         }
     }
 
@@ -42,7 +55,9 @@ public enum DocumentWriter {
         options: DocxWriteOptions,
         isCancelled: @escaping () -> Bool = { false }
     ) throws -> WriteResult {
-        guard format == .docx else { throw optionsMismatch(format) }
+        guard format == .docx || format == .flatOpc else { throw optionsMismatch(format) }
+        var options = options
+        if format == .flatOpc { options.flatOpc = true }
         return try DocxDocumentWriter.write(
             document, to: &output, options: options, isCancelled: isCancelled)
     }
@@ -87,6 +102,48 @@ public enum DocumentWriter {
     ) throws -> WriteResult {
         guard format == .html else { throw optionsMismatch(format) }
         return try HtmlDocumentWriter.write(
+            document, to: &output, options: options, isCancelled: isCancelled)
+    }
+
+    /// Writes the document as Markdown with the given options.
+    @discardableResult
+    public static func write(
+        _ document: PortableDocument,
+        to output: inout [UInt8],
+        format: DocumentFormat,
+        options: MarkdownWriteOptions,
+        isCancelled: @escaping () -> Bool = { false }
+    ) throws -> WriteResult {
+        guard format == .markdown else { throw optionsMismatch(format) }
+        return try MarkdownDocumentWriter.write(
+            document, to: &output, options: options, isCancelled: isCancelled)
+    }
+
+    /// Writes the document as plain text with the given options.
+    @discardableResult
+    public static func write(
+        _ document: PortableDocument,
+        to output: inout [UInt8],
+        format: DocumentFormat,
+        options: TextWriteOptions,
+        isCancelled: @escaping () -> Bool = { false }
+    ) throws -> WriteResult {
+        guard format == .text else { throw optionsMismatch(format) }
+        return try TextDocumentWriter.write(
+            document, to: &output, options: options, isCancelled: isCancelled)
+    }
+
+    /// Writes the document as RTF with the given options.
+    @discardableResult
+    public static func write(
+        _ document: PortableDocument,
+        to output: inout [UInt8],
+        format: DocumentFormat,
+        options: RtfWriteOptions,
+        isCancelled: @escaping () -> Bool = { false }
+    ) throws -> WriteResult {
+        guard format == .rtf else { throw optionsMismatch(format) }
+        return try RtfDocumentWriter.write(
             document, to: &output, options: options, isCancelled: isCancelled)
     }
 
@@ -149,6 +206,45 @@ public enum DocumentWriter {
         _ document: PortableDocument,
         toFile path: String,
         options: HtmlWriteOptions,
+        isCancelled: @escaping () -> Bool = { false }
+    ) throws -> WriteResult {
+        try writeAtomically(path: path) { output, format in
+            try write(document, to: &output, format: format, options: options, isCancelled: isCancelled)
+        }
+    }
+
+    /// Writes the document as Markdown to a file.
+    @discardableResult
+    public static func write(
+        _ document: PortableDocument,
+        toFile path: String,
+        options: MarkdownWriteOptions,
+        isCancelled: @escaping () -> Bool = { false }
+    ) throws -> WriteResult {
+        try writeAtomically(path: path) { output, format in
+            try write(document, to: &output, format: format, options: options, isCancelled: isCancelled)
+        }
+    }
+
+    /// Writes the document as plain text to a file.
+    @discardableResult
+    public static func write(
+        _ document: PortableDocument,
+        toFile path: String,
+        options: TextWriteOptions,
+        isCancelled: @escaping () -> Bool = { false }
+    ) throws -> WriteResult {
+        try writeAtomically(path: path) { output, format in
+            try write(document, to: &output, format: format, options: options, isCancelled: isCancelled)
+        }
+    }
+
+    /// Writes the document as RTF to a file.
+    @discardableResult
+    public static func write(
+        _ document: PortableDocument,
+        toFile path: String,
+        options: RtfWriteOptions,
         isCancelled: @escaping () -> Bool = { false }
     ) throws -> WriteResult {
         try writeAtomically(path: path) { output, format in

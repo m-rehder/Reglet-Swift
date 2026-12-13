@@ -1,6 +1,6 @@
 /// Chooses one of the 14 PDF standard fonts (Helvetica, Times, Courier).
-enum PdfStandardFonts {
-    static func resolve(_ fontFamily: String?, _ bold: Bool, _ italic: Bool) -> String {
+package enum PdfStandardFonts {
+    package static func resolve(_ fontFamily: String?, _ bold: Bool, _ italic: Bool) -> String {
         let family = (fontFamily ?? "").lowercased()
 
         if family.contains("courier") || family.contains("mono") {

@@ -31,9 +31,14 @@ enum OdtEmbeddedObjects {
     static func writeParts(_ package: OdtPackageWriter, _ objects: [(object: EmbeddedObject, name: String)]) throws {
         for (object, name) in objects {
             try package.addBinaryPart(name, mediaType: oleMediaType, content: object.data)
+            let mediaType: String
+            switch object.preview?.mediaType {
+            case .jpeg?: mediaType = "image/jpeg"
+            case .svg?: mediaType = OdtNamespaces.svgContentType
+            default: mediaType = "image/png"
+            }
             try package.addBinaryPart(
-                "ObjectReplacements/" + name, mediaType: object.preview?.mediaType == .jpeg ? "image/jpeg" : "image/png",
-                content: object.preview?.data ?? EmbeddedObject.placeholderPreviewPng)
+                "ObjectReplacements/" + name, mediaType: mediaType, content: object.preview?.data ?? EmbeddedObject.placeholderPreviewPng)
         }
     }
 

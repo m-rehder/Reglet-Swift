@@ -27,12 +27,13 @@ public final class EmbeddedObject: Block {
     public let progId: String
     /// The file extension of a `.package` part without the dot (`xlsx`), lowercase; `bin` by default.
     public let fileExtension: String
-    /// The preview picture (PNG or JPEG), or nil.
+    /// The preview picture (PNG, JPEG, or SVG as the readers make of an EMF or WMF preview), or nil. ODT writes an
+    /// SVG preview as it is, DOCX as a placeholder.
     public let preview: ImageBlock?
 
     /// Creates an embedded object.
-    /// - Throws: `RegletError.invalidArgument` if the data is empty, a size is not positive, the preview is an
-    ///   SVG or the extension is not 1 to 8 letters or digits.
+    /// - Throws: `RegletError.invalidArgument` if the data is empty, a size is not positive or the extension is not
+    ///   1 to 8 letters or digits.
     public init(
         _ data: [UInt8], kind: EmbeddedObjectKind, width: Length, height: Length,
         progId: String = "", fileExtension: String = "bin", preview: ImageBlock? = nil
@@ -42,9 +43,6 @@ public final class EmbeddedObject: Block {
         }
         guard width.points > 0, height.points > 0 else {
             throw RegletError.invalidArgument("The size of an embedded object must be positive.")
-        }
-        if preview?.mediaType == .svg {
-            throw RegletError.invalidArgument("The preview of an embedded object must be a PNG or JPEG.")
         }
         guard (1...8).contains(fileExtension.utf8.count), fileExtension.utf8.allSatisfy({
             ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A)

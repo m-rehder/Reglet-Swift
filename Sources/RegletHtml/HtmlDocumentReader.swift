@@ -18,17 +18,21 @@ public enum HtmlDocumentReader {
     }
 }
 
-final class HtmlWarnings {
-    var items: [ReadWarning] = []
+package final class HtmlWarnings {
+    package var items: [ReadWarning] = []
+    // Beside the list: searching it for each of many different warnings was quadratic.
+    private var seen = Set<String>()
 
-    func add(_ message: String) {
-        if !items.contains(where: { $0.message == message }) { items.append(ReadWarning(message)) }
+    package init() {}
+
+    package func add(_ message: String) {
+        if seen.insert(message).inserted { items.append(ReadWarning(message)) }
     }
 }
 
 /// Finds the character set of an HTML byte stream: a byte order mark, then a meta tag in the first 1,024 bytes.
-enum HtmlEncoding {
-    static func decode(_ bytes: [UInt8], warn: (String) -> Void) -> String {
+package enum HtmlEncoding {
+    package static func decode(_ bytes: [UInt8], warn: (String) -> Void) -> String {
         if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
             return String(decoding: bytes[3...], as: UTF8.self)
         }
@@ -65,7 +69,7 @@ enum HtmlEncoding {
             case "utf-16be":
                 return utf16(bytes[...], bigEndian: true)
             default:
-                warn("HTML: the character set '\(name)' is not known; the file is read as UTF-8.")
+                warn("HTML: the character set the file names is not known; the file is read as UTF-8.")
             }
         }
         return String(decoding: bytes, as: UTF8.self)
@@ -88,18 +92,13 @@ enum HtmlEncoding {
         return String(decoding: units, as: UTF16.self)
     }
 
-    private static let cp1252High: [UInt16] = [
-        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
-    ]
-
-    private static func windows1252(_ bytes: [UInt8]) -> String {
-        String(decoding: bytes.map { $0 >= 0x80 && $0 <= 0x9F ? cp1252High[Int($0) - 0x80] : UInt16($0) }, as: UTF16.self)
+    package static func windows1252(_ bytes: [UInt8]) -> String {
+        String(decoding: Windows1252.decode(bytes), as: UTF16.self)
     }
 }
 
 /// Walks the parsed tree and builds the blocks.
-final class HtmlConverter {
+package final class HtmlConverter {
     private static let bulletList = "html-bullet"
     private static let numberList = "html-number"
     private static let baseSize = 11.0
@@ -111,22 +110,27 @@ final class HtmlConverter {
     private static let skipped: Set<String> = ["script", "style", "head", "noscript", "template", "meta", "link", "title"]
     private static let embedded: Set<String> = ["iframe", "object", "embed", "video", "audio", "canvas", "svg", "math", "map"]
     private static let formControls: Set<String> = ["input", "select", "textarea", "button", "datalist"]
+    /// The input types of HTML that are not form fields here.
+    private static let inputTypes: Set<String> = [
+        "button", "color", "date", "datetime-local", "file", "hidden", "image", "month", "range", "reset", "submit", "time", "week",
+    ]
 
     private let warnings: HtmlWarnings
+    private let media = ReaderGuard.MediaBudget()
     private let isCancelled: () -> Bool
     private var blocks = 0
     private var usesBullet = false
     private var usesNumber = false
     private var title: String?
 
-    init(_ warnings: HtmlWarnings, _ isCancelled: @escaping () -> Bool) {
+    package init(_ warnings: HtmlWarnings, _ isCancelled: @escaping () -> Bool) {
         self.warnings = warnings
         self.isCancelled = isCancelled
     }
 
     private func warn(_ message: String) { warnings.add(message) }
 
-    func convert(_ root: HtmlNode) throws -> ReadResult {
+    package func convert(_ root: HtmlNode) throws -> ReadResult {
         title = Self.findTitle(root)
         var output: [Block] = []
         let builder = Builder(nil)
@@ -355,7 +359,7 @@ final class HtmlConverter {
                 continue
             }
 
-            if name == "a", let href = child.attribute("href"), !href.isEmpty {
+            if name == "a", let href = child.attribute("href"), !href.allSatisfy(\.isWhitespace) {
                 try closeRun(builder)
                 var start = builder.inlines.count
                 let flushes = builder.flushes
@@ -378,6 +382,23 @@ final class HtmlConverter {
     }
 
     private func block(_ element: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ listDepth: Int, _ outerStyle: ParagraphStyle?) throws {
+        // A page break before or after a block (CSS page-break-* or break-*), as the HTML writer writes one.
+        let css = HtmlStyles.declarations(element.attribute("style"))
+        func breaks(_ side: String) -> Bool {
+            css["page-break-" + side]?.lowercased() == "always" || css["break-" + side]?.lowercased() == "page"
+        }
+        if breaks("before") {
+            try count()
+            output.append(PageBreak())
+        }
+        try blockContent(element, format, &output, listDepth, outerStyle)
+        if breaks("after") {
+            try count()
+            output.append(PageBreak())
+        }
+    }
+
+    private func blockContent(_ element: HtmlNode, _ format: HtmlFormat, _ output: inout [Block], _ listDepth: Int, _ outerStyle: ParagraphStyle?) throws {
         let name = element.name!
         let inner = HtmlStyles.apply(format, element, Self.baseSize)
         if Self.isArea(element) {
@@ -480,7 +501,7 @@ final class HtmlConverter {
         } else {
             width = items.map { ($0.offsetX?.points ?? 0) + $0.width.points }.max() ?? 1
         }
-        if height <= 0 || width <= 0 || items.count > PositionedArea.maxItems {
+        if height <= 0 || width <= 0 || !width.isFinite || !height.isFinite || items.count > PositionedArea.maxItems {
             warn("HTML: a positioned area without a height or with too many items is not read.")
             return
         }
@@ -510,7 +531,8 @@ final class HtmlConverter {
         case "radio": kind = .radioButton
         case "select": kind = .dropDown
         default:
-            warn("HTML: a <\(name)\(name == "input" ? " type=\"\(type)\"" : "")> is not a form field Reglet writes; it is left out.")
+            // Only a type HTML knows is named: the warnings carry no values of the file, and each other one would be its own.
+            warn("HTML: a <\(name)\(name == "input" && Self.inputTypes.contains(type) ? " type=\"\(type)\"" : "")> is not a form field Reglet writes; it is left out.")
             return nil
         }
 
@@ -566,7 +588,7 @@ final class HtmlConverter {
             }
             return field
         } catch let error as RegletError {
-            warn("HTML: the form field \"\(fieldName)\" is left out: \(error.description)")
+            warn("HTML: a form field is left out: \(error.description)")
             return nil
         }
     }
@@ -782,7 +804,10 @@ final class HtmlConverter {
     private func readImage(_ element: HtmlNode, _ format: HtmlFormat, _ builder: Builder) throws {
         let alt = element.attribute("alt") ?? ""
         guard let image = dataUri(element.attribute("src")) else {
-            warn("HTML: an image that is not a data: URI is not read (nothing is fetched).")
+            // A data: URI that cannot be read has been reported where it was decoded.
+            if element.attribute("src")?.lowercased().hasPrefix("data:") != true {
+                warn("HTML: an image that is not a data: URI is not read (nothing is fetched).")
+            }
             if !alt.isEmpty { try appendText(builder, alt, format) }
             return
         }
@@ -810,14 +835,27 @@ final class HtmlConverter {
     }
 
     private func dataUri(_ source: String?) -> (data: [UInt8], type: ImageMediaType)? {
-        guard let source, source.lowercased().hasPrefix("data:"), let comma = source.firstIndex(of: ",") else { return nil }
+        Self.decodeDataUri(source, media: media, warn: { [weak self] in self?.warn($0) })
+    }
+
+    /// The picture of a `data:` URI (PNG, JPEG, SVG; GIF, BMP, TIFF and metafiles converted), charged against `media`.
+    package static func decodeDataUri(_ source: String?, media: ReaderGuard.MediaBudget, warn: @escaping (String) -> Void) -> (data: [UInt8], type: ImageMediaType)? {
+        guard let source, source.lowercased().hasPrefix("data:") else { return nil }
+        guard let comma = source.firstIndex(of: ",") else {
+            warn("HTML: an image data: URI cannot be decoded.")
+            return nil
+        }
         let header = source[source.index(source.startIndex, offsetBy: 5)..<comma].lowercased()
         let type: ImageMediaType
         switch header.split(separator: ";", omittingEmptySubsequences: false).first.map(String.init) ?? "" {
         case "image/png": type = .png
         case "image/jpeg", "image/jpg": type = .jpeg
         case "image/svg+xml": type = .svg
-        default: return nil
+        // Converted to PNG below (ADR-0053).
+        case "image/gif", "image/bmp", "image/x-ms-bmp", "image/tiff": type = .png
+        default:
+            warn("HTML: an image of a type other than PNG, JPEG, SVG, GIF, BMP or TIFF is not read.")
+            return nil
         }
 
         let payload = String(source[source.index(after: comma)...])
@@ -831,9 +869,17 @@ final class HtmlConverter {
                 .replacingOccurrences(of: "\r", with: "", options: .literal)
                 .replacingOccurrences(of: "\n", with: "", options: .literal)
                 .replacingOccurrences(of: "\t", with: "", options: .literal)
-            guard let data = Data(base64Encoded: compact) else { return nil }
-            return ([UInt8](data), type)
+            guard let data = Data(base64Encoded: compact) else {
+                warn("HTML: an image data: URI cannot be decoded.")
+                return nil
+            }
+            return picture([UInt8](data), type)
         }
-        return (Array((payload.removingPercentEncoding ?? payload).utf8), type)
+        return picture(Array((payload.removingPercentEncoding ?? payload).utf8), type)
+
+        // The bytes decide the type: BMP, GIF and TIFF become PNG, a picture under another MIME type is taken as it is.
+        func picture(_ bytes: [UInt8], _ declared: ImageMediaType) -> (data: [UInt8], type: ImageMediaType)? {
+            ImageConversion.forReading(bytes, declared: declared, format: "HTML", name: "data: URI", media: media, warn: { warn($0) })
+        }
     }
 }

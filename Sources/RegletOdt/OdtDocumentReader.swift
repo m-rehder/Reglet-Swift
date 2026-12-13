@@ -1428,12 +1428,11 @@ public enum OdtDocumentReader {
            let previewEntry = context.zip.allEntries.first(where: { $0.name == previewName }), previewEntry.uncompressedSize > 0 {
             do {
                 let bytes = try context.media.read(context.zip, previewEntry, limit: ResourceLimits.default.maxImageBytes)
-                if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
-                    preview = try ImageBlock(bytes, mediaType: .png)
-                } else if bytes.starts(with: [0xFF, 0xD8, 0xFF]) {
-                    preview = try ImageBlock(bytes, mediaType: .jpeg)
-                } else {
-                    context.warnings.warn("ODT: the preview of the embedded object '\(name)' is not a PNG or JPEG and is dropped.")
+                // PNG and JPEG as they are, BMP, GIF and TIFF as PNG, EMF and WMF as SVG, an SVG as it is; other bytes (SVM) are reported.
+                let declared: ImageMediaType = ImageLayout.svgSize(bytes) != nil ? .svg : .png
+                if let picture = ImageConversion.forReading(
+                    bytes, declared: declared, format: "ODT", name: previewName, media: context.media, warn: { context.warnings.warn($0) }) {
+                    preview = try ImageBlock(picture.data, mediaType: picture.type)
                 }
             } catch is DecodedSizeLimitExceeded {
                 context.warnings.warn("ODT: the preview of the embedded object '\(name)' exceeds the size limit and is dropped.")
@@ -1463,19 +1462,24 @@ public enum OdtDocumentReader {
         // Bounded while inflating: a compressed image bomb must not occupy
         // unbounded memory. An oversized image is left out instead of failing
         // the whole document; corruption propagates to the guard.
-        let bytes: [UInt8]
+        let stored: [UInt8]
         do {
-            bytes = try context.media.read(
+            stored = try context.media.read(
                 context.zip, entry, limit: ResourceLimits.default.maxImageBytes)
         } catch is DecodedSizeLimitExceeded {
             warnings.warn("ODT: the image part '\(href)' exceeds the size limit and is not mapped.")
             return nil
         }
 
-        guard !bytes.isEmpty, let mediaType = mediaTypeOf(href) else {
+        guard !stored.isEmpty, let declaredType = mediaTypeOf(href) else {
             warnings.warn("ODT: the image part '\(href)' cannot be mapped.")
             return nil
         }
+
+        // The bytes decide the type: BMP, GIF and TIFF become PNG, a picture under another name is taken as it is.
+        guard let picture = ImageConversion.forReading(
+            stored, declared: declaredType, format: "ODT", name: href, media: context.media, warn: { warnings.warn($0) }) else { return nil }
+        let (bytes, mediaType) = picture
 
         let properties = frame.attribute(draw, "style-name").flatMap { context.graphicStyles[$0] }
         let anchorType = frame.attribute(text, "anchor-type")
@@ -1597,6 +1601,8 @@ public enum OdtDocumentReader {
         case "png": return .png
         case "jpg", "jpeg": return .jpeg
         case "svg": return .svg
+        // Converted when read (ADR-0053): rasters to PNG, metafiles to SVG; the bytes decide.
+        case "gif", "bmp", "dib", "tif", "tiff", "emf", "wmf": return .png
         default: return nil
         }
     }
@@ -1930,9 +1936,11 @@ public enum OdtDocumentReader {
     /// unmappable feature once).
     private final class Warnings {
         private(set) var items: [ReadWarning] = []
+        // Beside the list: searching it for each of many different warnings was quadratic.
+        private var seen = Set<String>()
 
         func warn(_ message: String) {
-            if !items.contains(where: { $0.message == message }) {
+            if seen.insert(message).inserted {
                 items.append(ReadWarning(message))
             }
         }

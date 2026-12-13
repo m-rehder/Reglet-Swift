@@ -1,8 +1,6 @@
-import RegletCore
-
-/// A minimal Microsoft compound file (MS-CFB, version 3, 512-byte sectors) with the flat set of
-/// streams that an encrypted OOXML package needs. Port of the .NET `CompoundFile`.
-enum CompoundFile {
+/// A minimal Microsoft compound file (MS-CFB, version 3, 512-byte sectors): the flat set of streams that an encrypted
+/// OOXML package needs, and the streams the DOC reader reads. Port of the .NET `CompoundFile`.
+package enum CompoundFile {
     static let signature: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
 
     private static let sectorSize = 512
@@ -15,11 +13,11 @@ enum CompoundFile {
     private static let difatSector: UInt32 = 0xFFFF_FFFC
     private static let directoryEntrySize = 128
 
-    static func isCompoundFile(_ data: [UInt8]) -> Bool {
+    package static func isCompoundFile(_ data: [UInt8]) -> Bool {
         data.count >= signature.count && Array(data[0..<signature.count]) == signature
     }
 
-    static func write(_ streams: [(name: String, data: [UInt8])]) throws -> [UInt8] {
+    package static func write(_ streams: [(name: String, data: [UInt8])]) throws -> [UInt8] {
         guard streams.count <= 64 else {
             throw RegletError.validation("At most 64 streams are supported in a compound file.")
         }
@@ -148,9 +146,12 @@ enum CompoundFile {
     }
 
     /// The stream with the given name (case-insensitive), or nil when the file has none.
-    static func read(_ data: [UInt8], _ name: String) throws -> [UInt8]? {
+    package static func read(_ data: [UInt8], _ name: String) throws -> [UInt8]? {
         guard isCompoundFile(data), data.count >= sectorSize else {
             throw RegletError.validation("The compound file is too short.")
+        }
+        guard read16(data, 30) == 9 else {
+            throw RegletError.validation("Compound files with sectors other than 512 bytes (version 4) are not read.")
         }
         let fatSectors = Int(read32(data, 44))
         let directoryStart = read32(data, 48)
@@ -187,11 +188,7 @@ enum CompoundFile {
         }
 
         let directory = try chain(data, fat, directoryStart, -1)
-        var entry = -1
-        for index in 1..<max(1, directory.count / directoryEntrySize) where entryName(directory, index).lowercased() == name.lowercased() {
-            entry = index
-            break
-        }
+        let entry = find(directory, name)
         if entry < 0 { return nil }
 
         let size = Int(read32(directory, entry * directoryEntrySize + 120))
@@ -327,6 +324,23 @@ enum CompoundFile {
 
     private static func put32(_ target: inout [UInt8], _ offset: Int, _ value: UInt32) {
         for shift in 0..<4 { target[offset + shift] = UInt8((value >> (8 * UInt32(shift))) & 0xFF) }
+    }
+
+    /// The stream of that name among the root storage's children: their tree is walked from the root's child, each entry
+    /// once, so a stream of an embedded object (inside a storage) is never taken for the document's own.
+    private static func find(_ directory: [UInt8], _ name: String) -> Int {
+        let count = directory.count / directoryEntrySize
+        var pending = [count > 0 ? Int(Int32(bitPattern: read32(directory, 76))) : -1]
+        var seen: Set<Int> = []
+        let wanted = name.lowercased()
+        while let index = pending.popLast() {
+            guard index > 0, index < count, seen.insert(index).inserted else { continue }
+            let offset = index * directoryEntrySize
+            if directory[offset + 66] == 2, entryName(directory, index).lowercased() == wanted { return index }
+            pending.append(Int(Int32(bitPattern: read32(directory, offset + 68))))
+            pending.append(Int(Int32(bitPattern: read32(directory, offset + 72))))
+        }
+        return -1
     }
 
     private static func read16(_ source: [UInt8], _ offset: Int) -> UInt16 {

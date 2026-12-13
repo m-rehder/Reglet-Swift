@@ -5,7 +5,7 @@ import RegletCore
 /// match it, in the order of the cascade, ahead of its own `style` attribute, so the rest of the reader sees one `style`
 /// as before. Selectors: type, `*`, `.class`, `#id`, compounds of them and the descendant and child combinators; rules
 /// for print and all media, not screen-only ones.
-enum HtmlStylesheet {
+package enum HtmlStylesheet {
     private struct Compound {
         let tag: String?
         let classes: [String]
@@ -34,7 +34,7 @@ enum HtmlStylesheet {
     private static let maxParts = 32
     private static let maxNesting = 8
 
-    static func apply(_ root: HtmlNode, warn: (String) -> Void, isCancelled: () -> Bool = { false }) throws {
+    package static func apply(_ root: HtmlNode, warn: (String) -> Void, isCancelled: () -> Bool = { false }) throws {
         var css = ""
         collect(root, &css)
         if css.isEmpty { return }
@@ -53,7 +53,8 @@ enum HtmlStylesheet {
             }
         }
 
-        if rules.reduce(0, { $0 + $1.selector.parts.count }) * elements.count > maxWork {
+        // A compound costs one test and one more for each of its classes.
+        if rules.reduce(0, { $0 + $1.selector.parts.reduce(0) { $0 + 1 + $1.classes.count } }) * elements.count > maxWork {
             warn("HTML: the stylesheet is too large for a document of this size; it is left out.")
             return
         }
@@ -84,13 +85,14 @@ enum HtmlStylesheet {
 
         for element in elements {
             guard let list = matched[element.index] else { continue }
+            // As .NET: a repeated name moves to the end, so the later of a shorthand and its part wins in the CSS layout.
             var merged = OrderedDeclarations()
-            func put(_ name: String, _ value: String) { merged.set(name, value) }
+            func put(_ name: String, _ value: String) { merged.move(name, value) }
             // A stable sort by specificity keeps the order of rules of equal specificity.
             let sorted = list.enumerated().sorted { ($0.element.selector.specificity, $0.offset) < ($1.element.selector.specificity, $1.offset) }
             for (_, rule) in sorted { for (name, value) in rule.declarations { put(name, value) } }
             for (name, value) in orderedDeclarations(element.attribute("style")) { put(name, value) }
-            element.attributes["style"] = merged.items.map { $0.0 + ":" + $0.1 }.joined(separator: ";")
+            element.attributes["style"] = merged.ordered.map { $0.0 + ":" + $0.1 }.joined(separator: ";")
         }
     }
 
@@ -115,7 +117,7 @@ enum HtmlStylesheet {
         }
     }
 
-    private static func stripComments(_ css: String) -> String {
+    package static func stripComments(_ css: String) -> String {
         let units = Array(css.utf16)
         var out: [UInt16] = []
         out.reserveCapacity(units.count)
@@ -140,20 +142,25 @@ enum HtmlStylesheet {
 
     private static func parse(_ css: [UInt16], _ rules: inout [Rule], _ warn: (String) -> Void, _ nesting: Int) {
         var i = 0
+        var open = -1
         while i < css.count {
-            guard let open = css[i...].firstIndex(of: 123) else { return } // {
-            // Only up to the brace: searching to the end for every rule made a long sheet without ";" quadratic.
-            let semicolon = css[i..<open].firstIndex(of: 59)
+            // The brace found for an at-rule without a block is kept: searched again for each of them, a long run of
+            // "@a;" was quadratic.
+            if open < i {
+                guard let next = css[i...].firstIndex(of: 123) else { return } // {
+                open = next
+            }
             // A stray ";" between rules is skipped, as browsers do. Trimmed on the units: a string per step cost much per rule.
             var from = i
-            var to = open
-            while from < to && (HtmlChars.isWhiteSpace(css[from]) || css[from] == 59) { from += 1 }
-            while to > from && HtmlChars.isWhiteSpace(css[to - 1]) { to -= 1 }
-            let prelude = string(css, from, to)
-            if prelude.hasPrefix("@"), let semicolon, semicolon < open {
+            while from < open && (HtmlChars.isWhiteSpace(css[from]) || css[from] == 59) { from += 1 }
+            // Only up to the brace: searching to the end for every rule made a long sheet without ";" quadratic.
+            if from < open && css[from] == 64, let semicolon = css[from..<open].firstIndex(of: 59) { // @ … ;
                 i = semicolon + 1 // @import, @charset: nothing to read
                 continue
             }
+            var to = open
+            while to > from && HtmlChars.isWhiteSpace(css[to - 1]) { to -= 1 }
+            let prelude = string(css, from, to)
 
             let close = blockEnd(css, open)
             let body = css[(open + 1)..<close]
@@ -186,6 +193,9 @@ enum HtmlStylesheet {
         private(set) var items: [(String, String)] = []
         private var positions: [String: Int] = [:]
 
+        // Entries moved to the end leave a gap here, so moving stays linear.
+        private var removed = Set<Int>()
+
         mutating func set(_ name: String, _ value: String) {
             if let position = positions[name] {
                 items[position].1 = value
@@ -194,10 +204,21 @@ enum HtmlStylesheet {
                 items.append((name, value))
             }
         }
+
+        /// The value under its name at the end, the earlier entry dropped.
+        mutating func move(_ name: String, _ value: String) {
+            if let position = positions[name] { removed.insert(position) }
+            positions[name] = items.count
+            items.append((name, value))
+        }
+
+        var ordered: [(String, String)] {
+            removed.isEmpty ? items : items.enumerated().filter { !removed.contains($0.offset) }.map(\.element)
+        }
     }
 
     /// The declarations of a style, the later of a repeated name winning (as `HtmlStyles.declarations`).
-    private static func orderedDeclarations(_ style: String?) -> [(String, String)] {
+    package static func orderedDeclarations(_ style: String?) -> [(String, String)] {
         var result = OrderedDeclarations()
         guard let style else { return [] }
         for part in style.split(separator: ";", omittingEmptySubsequences: false) {
@@ -206,7 +227,7 @@ enum HtmlStylesheet {
                 result.set(HtmlStyles.trim(String(p[..<colon])).lowercased(), HtmlStyles.trim(String(p[p.index(after: colon)...])))
             }
         }
-        return result.items
+        return result.ordered
     }
 
     /// The index of the brace that closes the block opened at `open`, or the end of the text.

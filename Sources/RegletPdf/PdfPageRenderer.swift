@@ -20,7 +20,13 @@ final class PdfPageRenderer {
     private let resourcesObject: Int
     private let decoration: PdfPageDecoration?
     private var pageObjects: [Int] = []
-    private var annotations: [(target: String, x1: Double, y1: Double, x2: Double, y2: Double)] = []
+    private var annotations: [(target: String, x1: Double, y1: Double, x2: Double, y2: Double, structKey: Int)] = []
+    // Artifacts started by beginArtifact: content inside them is not tagged. Whether each beginTagged wrote marked content.
+    private var artifacts = 0
+    private var tags: [Bool] = []
+    // The offset of the translations in force, which links follow as well.
+    private var shift = (x: 0.0, y: 0.0)
+    private var shifts: [(x: Double, y: Double)] = []
     private var pageComments: [PdfAnnotation] = []
     /// Whether the comments of the document are written as sticky notes (ADR-0026).
     var writeComments = false
@@ -539,6 +545,22 @@ final class PdfPageRenderer {
         content.closePath().fill().restoreState()
     }
 
+    /// Draws the outline of a rectangle with rounded corners; the radius is clamped to half of the shorter side.
+    func strokeRoundedRectangle(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ radius: Double,
+                                _ lineWidth: Double, _ color: Color) {
+        let r = min(radius, min(width, height) / 2)
+        guard r > 0 else {
+            strokeRectangle(x, y, width, height, lineWidth, color)
+            return
+        }
+        let right = x + width, top = y + height, k = 0.5522847498307933
+        content.saveState().setStrokeColor(color).setLineWidth(lineWidth).moveTo(x + r, y).lineTo(right - r, y)
+            .curveTo(right - r + r*k, y, right, y + r - r*k, right, y + r).lineTo(right, top - r)
+            .curveTo(right, top - r + r*k, right - r + r*k, top, right - r, top).lineTo(x + r, top)
+            .curveTo(x + r - r*k, top, x, top - r + r*k, x, top - r).lineTo(x, y + r)
+            .curveTo(x, y + r - r*k, x + r - r*k, y, x + r, y).closePath().stroke().restoreState()
+    }
+
     func strokeCurve(_ x1: Double, _ y1: Double, _ cx1: Double, _ cy1: Double,
                      _ cx2: Double, _ cy2: Double, _ x2: Double, _ y2: Double,
                      _ border: ParagraphBorder) {
@@ -581,8 +603,28 @@ final class PdfPageRenderer {
         if !inBand { structure.end() }
     }
 
-    func beginArtifact() { content.beginArtifact() }
-    func endArtifact() { content.endMarkedContent() }
+    func beginArtifact() {
+        artifacts += 1
+        content.beginArtifact()
+    }
+
+    func endArtifact() {
+        artifacts = max(0, artifacts - 1)
+        content.endMarkedContent()
+    }
+
+    /// Starts marked content of a tag's element (the CSS layout's tagged PDF); `key` places it among the element's
+    /// kids. Inside an artifact or a band nothing is tagged.
+    func beginTagged(_ tag: PdfTag, _ key: Int64) {
+        let isTagged = artifacts == 0 && !inBand
+        tags.append(isTagged)
+        if isTagged { content.beginStructure(tag.role, structure.beginTagged(tag, key, pageObject, structParents)) }
+    }
+
+    /// Ends what `beginTagged` started.
+    func endTagged() {
+        if let isTagged = tags.popLast(), isTagged { content.endMarkedContent() }
+    }
 
     /// Clips to a rectangle until `endClip` (for cropped images).
     func beginClip(_ x: Double, _ y: Double, _ width: Double, _ height: Double) {
@@ -592,6 +634,20 @@ final class PdfPageRenderer {
     }
 
     func endClip() { content.restoreState() }
+
+    /// Moves everything drawn until `endTranslation`, links included (a relatively positioned box).
+    func beginTranslation(_ dx: Double, _ dy: Double) {
+        content.saveState()
+        _ = content.concatMatrix(1, 0, 0, 1, dx, dy)
+        shifts.append(shift)
+        shift = (shift.x + dx, shift.y + dy)
+    }
+
+    /// Ends the translation started by `beginTranslation`.
+    func endTranslation() {
+        content.restoreState()
+        shift = shifts.removeLast()
+    }
 
     /// Rotates everything drawn until `endRotation` clockwise around a point.
     func beginRotation(_ centerX: Double, _ centerY: Double, _ degrees: Double) {
@@ -810,11 +866,14 @@ final class PdfPageRenderer {
     }
 
     /// Records a link annotation for a drawn hyperlink.
-    func addLinkAnnotation(_ target: String, _ x1: Double, _ x2: Double, _ baseline: Double, _ fontSize: Double) {
+    /// `tag` is the link's structure element (the CSS layout's tagged PDF), unless in an artifact.
+    func addLinkAnnotation(_ target: String, _ x1: Double, _ x2: Double, _ baseline: Double, _ fontSize: Double, tag: PdfTag? = nil) {
         if suppressAnnotations { return }
         let ascent = fontSize * 0.8
         let descent = fontSize * 0.25
-        annotations.append((target, x1, baseline - descent, x2, baseline + ascent))
+        // An annotation cannot be an artifact: a link in a repeated header or a margin box is another object reference of its element.
+        let key = tag != nil && !inBand ? structure.addTaggedAnnotation(tag!, pageObject) : -1
+        annotations.append((target, x1 + shift.x, baseline - descent + shift.y, x2 + shift.x, baseline + ascent + shift.y, key))
     }
 
     func finish() throws -> [Int] {
@@ -1017,8 +1076,10 @@ final class PdfPageRenderer {
         let pageObject = self.pageObject
         var annotationObjects: [Int] = []
         if pageObjects.isEmpty, let signatureWidget { annotationObjects.append(signatureWidget) }
+        let taggedAnnotations = annotations.contains { $0.structKey >= 0 }
         for annotation in annotations {
             let annotationObject = file.reserveObject()
+            if annotation.structKey >= 0 { structure.setTaggedAnnotation(annotation.structKey, annotationObject, pageObject) }
             file.writeObject(annotationObject) { tokens in
                 tokens.writeDictionary { annot in
                     annot.writeName("Type"); annot.writeName("Annot")
@@ -1035,6 +1096,12 @@ final class PdfPageRenderer {
                         border.writeInteger(0); border.writeInteger(0); border.writeInteger(0)
                     }
                     annot.writeName("F"); annot.writeInteger(4)
+                    if annotation.structKey >= 0 {
+                        // A tagged link describes itself (PDF/UA 7.18.5).
+                        annot.writeName("StructParent"); annot.writeInteger(Int64(annotation.structKey))
+                        annot.writeName("Contents")
+                        annot.writeLiteralString(annotation.target.hasPrefix("#") ? "Link to " + annotation.target.dropFirst() : annotation.target)
+                    }
                     if annotation.target.hasPrefix("#"), annotation.target.count > 1 {
                         annot.writeName("Dest")
                         annot.writeLiteralString(String(annotation.target.dropFirst()))
@@ -1084,6 +1151,10 @@ final class PdfPageRenderer {
                     mediaBox.writeNumber(self.pageWidth); mediaBox.writeNumber(self.pageHeight)
                 }
                 page.writeName("StructParents"); page.writeInteger(Int64(self.structParents))
+                if taggedAnnotations {
+                    // Annotations in the order of the structure (PDF/UA 7.18.3).
+                    page.writeName("Tabs"); page.writeName("S")
+                }
                 page.writeName("Contents"); page.writeReference(contentObject)
                 if !annotationObjects.isEmpty {
                     page.writeName("Annots")

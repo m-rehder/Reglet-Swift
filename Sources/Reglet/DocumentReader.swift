@@ -1,11 +1,14 @@
 import Foundation
 import RegletCore
+import RegletDoc
 import RegletDocx
 import RegletHtml
+import RegletMarkdown
 import RegletOdt
 import RegletPdf
+import RegletRtf
 
-/// Entry point of the library: reads a DOCX, ODT or PDF file into an immutable
+/// Entry point of the library: reads a DOCX, DOC, ODT, PDF, HTML, Markdown, RTF or text file into an immutable
 /// `PortableDocument` content model. The format is derived from the file
 /// extension, or given explicitly for bytes. Layout is not preserved (reader
 /// subset, see the feature matrix).
@@ -63,7 +66,7 @@ public enum DocumentReader {
         isCancelled: @escaping () -> Bool
     ) throws -> ReadResult {
         switch format {
-        case .docx:
+        case .docx, .flatOpc:
             return try DocxDocumentReader.read(input, isCancelled: isCancelled)
         case .odt:
             return try OdtDocumentReader.read(input, isCancelled: isCancelled)
@@ -71,6 +74,14 @@ public enum DocumentReader {
             return try PdfDocumentReader.read(input, isCancelled: isCancelled)
         case .html:
             return try HtmlDocumentReader.read(input, isCancelled: isCancelled)
+        case .markdown:
+            return try MarkdownDocumentReader.read(input, isCancelled: isCancelled)
+        case .text:
+            return try TextDocumentReader.read(input, isCancelled: isCancelled)
+        case .rtf:
+            return try RtfDocumentReader.read(input, isCancelled: isCancelled)
+        case .doc:
+            return try DocDocumentReader.read(input, isCancelled: isCancelled)
         }
     }
 }

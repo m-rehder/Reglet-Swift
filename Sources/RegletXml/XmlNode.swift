@@ -88,6 +88,8 @@ public final class XmlElement {
     public package(set) var children: [XmlNode]
     /// The byte offset (UTF-8) of the start tag's `<` in the parsed input; 0 for a built element.
     public package(set) var sourceOffset = 0
+    /// The byte offset just past the element's end tag (or `/>`) in the parsed input; 0 for a built element.
+    public package(set) var sourceEnd = 0
     /// Namespace declarations that were in scope on this element
     /// (prefix → URI, where the empty prefix is the default namespace).
     public let namespaces: [String: String]

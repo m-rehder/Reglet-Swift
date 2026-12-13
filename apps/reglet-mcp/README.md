@@ -16,13 +16,14 @@ replaced only with `overwrite: true`, and always through a temporary file, so a 
 
 | Tool | |
 |---|---|
-| `create_document` | Markdown → DOCX, ODT, PDF or HTML |
-| `convert_document` | between DOCX, ODT, PDF and HTML |
+| `create_document` | Markdown (CommonMark with GitHub tables) → DOCX, ODT, PDF, HTML, Markdown, text or RTF |
+| `convert_document` | between DOCX, Word XML (`.xml`), ODT, PDF, HTML, Markdown, RTF and plain text; HTML to PDF laid out with CSS as a browser prints it |
 | `read_document` | a document as Markdown-like text |
 | `fill_template` | `{{Name}}` placeholders of a DOCX or ODT template |
 | `validate_file` | DOCX, XLSX, ODT/ODS or PDF against the standards |
 | `read_workbook` / `create_workbook` | XLSX or ODS as tab-separated rows; codes such as `01067` stay text |
 | `merge_pdfs` / `extract_pdf_pages` | PDF pages |
+| `render_page` | a page of a PDF, DOCX, ODT, HTML (laid out with CSS), Markdown, RTF or text file as a PNG image (shapes, text, images, shadings, patterns and transparency) |
 
 A client configuration (for example Claude Desktop):
 

@@ -15,6 +15,10 @@ final class PdfStructureTree {
         var content: (page: Int, mcid: Int)?
         /// The annotation this element stands for (an object reference, OBJR), its page.
         var reference: (annotation: Int, page: Int)?
+        /// The kids of an element of a `PdfTag`: elements, marked content and annotations by key, then in the order they came.
+        var ordered: [(key: Int64, order: Int, write: (PdfTokenWriter) -> Void)] = []
+        /// The scope of a header cell, written as `/A <</O /Table /Scope ...>>`.
+        var scope: String?
 
         init(object: Int, role: String, alt: String?, parent: Int, page: Int) {
             self.object = object
@@ -35,6 +39,10 @@ final class PdfStructureTree {
     /// The parent tree entries of annotations: their /StructParent key and their element.
     private var annotationKeys: [Int: Int] = [:]
     private var nextKey = 0
+    // The elements of the tags drawn so far, the elements of the annotations of tags not yet written, the order of kids.
+    private var tagged: [ObjectIdentifier: Element] = [:]
+    private var taggedAnnotations: [Int: Element] = [:]
+    private var order = 0
 
     init(_ file: PdfFileWriter) {
         self.file = file
@@ -119,6 +127,75 @@ final class PdfStructureTree {
         if stack.count > 1 { stack.removeLast() }
     }
 
+    /// The element of a tag, made with those of its parents when content is first drawn for it.
+    private func element(_ tag: PdfTag, _ pageObject: Int) -> Element {
+        if let known = tagged[ObjectIdentifier(tag)] { return known }
+        // The parents first, without recursion (a deep document).
+        var missing: [PdfTag] = []
+        var current: PdfTag? = tag
+        while let next = current, tagged[ObjectIdentifier(next)] == nil {
+            missing.append(next)
+            current = next.parent
+        }
+        var made = document
+        for next in missing.reversed() {
+            let parent = next.parent.map { tagged[ObjectIdentifier($0)]! } ?? document
+            made = Element(object: file.reserveObject(), role: next.role, alt: next.alt, parent: parent.object, page: pageObject)
+            made.scope = next.scope
+            elements[made.object] = made
+            elementOrder.append(made.object)
+            tagged[ObjectIdentifier(next)] = made
+            let reference = made.object
+            parent.ordered.append((next.key, order, { kids in kids.writeReference(reference) }))
+            order += 1
+        }
+        return made
+    }
+
+    /// Starts marked content of a tag's element on a page; returns its MCID. `key` places it among the element's kids.
+    func beginTagged(_ tag: PdfTag, _ key: Int64, _ pageObject: Int, _ structParents: Int) -> Int {
+        let element = self.element(tag, pageObject)
+        let mcid = parentTree[structParents]?.count ?? 0
+        parentTree[structParents, default: []].append(element.object)
+        let page = element.page
+        element.ordered.append((key, order, { kids in
+            if pageObject == page {
+                kids.writeInteger(Int64(mcid))
+                return
+            }
+            kids.writeDictionary { reference in
+                reference.writeName("Type"); reference.writeName("MCR")
+                reference.writeName("Pg"); reference.writeReference(pageObject)
+                reference.writeName("MCID"); reference.writeInteger(Int64(mcid))
+            }
+        }))
+        order += 1
+        return mcid
+    }
+
+    /// The /StructParent key of an annotation of a tag's element (a link); `setTaggedAnnotation` names it once written.
+    func addTaggedAnnotation(_ tag: PdfTag, _ pageObject: Int) -> Int {
+        let element = self.element(tag, pageObject)
+        let key = nextKey
+        nextKey += 1
+        annotationKeys[key] = element.object
+        taggedAnnotations[key] = element
+        return key
+    }
+
+    /// Adds the written annotation of `addTaggedAnnotation` to its element (an object reference, OBJR).
+    func setTaggedAnnotation(_ key: Int, _ annotation: Int, _ pageObject: Int) {
+        guard let element = taggedAnnotations.removeValue(forKey: key) else { return }
+        element.ordered.append((Int64.max, order, { kids in
+            kids.writeDictionary { reference in
+                reference.writeName("Type"); reference.writeName("OBJR")
+                reference.writeName("Obj"); reference.writeReference(annotation)
+                reference.writeName("Pg"); reference.writeReference(pageObject)
+            }
+        }))
+        order += 1
+    }
+
     /// Writes structure elements, parent tree and root.
     func write() {
         for objectNumber in elementOrder {
@@ -168,8 +245,20 @@ final class PdfStructureTree {
             if let alt = element.alt, !alt.isEmpty {
                 dict.writeName("Alt"); dict.writeLiteralString(alt)
             }
+            if let scope = element.scope {
+                dict.writeName("A")
+                dict.writeDictionary { attributes in
+                    attributes.writeName("O"); attributes.writeName("Table")
+                    attributes.writeName("Scope"); attributes.writeName(scope)
+                }
+            }
             dict.writeName("K")
-            if let reference = element.reference {
+            if !element.ordered.isEmpty {
+                dict.writeArray { kids in
+                    for kid in element.ordered.sorted(by: { ($0.key, $0.order) < ($1.key, $1.order) }) { kid.write(kids) }
+                    for child in element.children { kids.writeReference(child) }
+                }
+            } else if let reference = element.reference {
                 dict.writeDictionary { k in
                     k.writeName("Type"); k.writeName("OBJR")
                     k.writeName("Obj"); k.writeReference(reference.annotation)

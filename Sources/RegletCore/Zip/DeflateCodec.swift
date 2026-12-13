@@ -27,11 +27,16 @@ internal enum Crc32 {
 
 /// Bit reader for DEFLATE streams: bits are consumed least significant first.
 internal struct BitReader {
-    private var data: [UInt8]
+    // A slice, so a stream inside a larger buffer is read in place.
+    private var data: ArraySlice<UInt8>
     private var byteOffset = 0
     private var bitOffset = 0
 
     init(_ data: [UInt8]) {
+        self.data = data[...]
+    }
+
+    init(_ data: ArraySlice<UInt8>) {
         self.data = data
     }
 
@@ -42,7 +47,7 @@ internal struct BitReader {
         if byteOffset >= data.count {
             throw RegletError.write("Truncated DEFLATE stream.")
         }
-        let bit = UInt32(data[byteOffset] >> bitOffset) & 1
+        let bit = UInt32(data[data.startIndex + byteOffset] >> bitOffset) & 1
         bitOffset += 1
         if bitOffset == 8 {
             bitOffset = 0

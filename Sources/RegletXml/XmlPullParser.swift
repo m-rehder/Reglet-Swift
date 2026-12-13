@@ -260,6 +260,7 @@ public final class XmlPullParser {
         }
 
         if selfClosing {
+            element.sourceEnd = offset
             namespaces = savedNamespaces
             return element
         }
@@ -287,6 +288,7 @@ public final class XmlPullParser {
             throw XmlError(
                 "Mismatched end tag: expected '</\(element.name.qualifiedName)>'.", offset: offset)
         }
+        element.sourceEnd = offset
         _ = stack.popLast()
         namespaces = current()?.namespaces ?? [:]
         depth -= 1

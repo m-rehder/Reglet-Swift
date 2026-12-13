@@ -1,9 +1,9 @@
 import RegletCore
 
 /// A filter to apply to a stream, with an optional `/DecodeParms` dictionary.
-struct PdfFilter {
-    let name: String
-    let params: PdfDictionary?
+package struct PdfFilter {
+    package let name: String
+    package let params: PdfDictionary?
 
     init(_ name: String, _ params: PdfDictionary?) {
         self.name = name
@@ -15,8 +15,8 @@ struct PdfFilter {
 /// ASCIIHexDecode and RunLengthDecode. For FlateDecode and LZWDecode the
 /// `/DecodeParms` predictor (TIFF 2 and PNG 10–15) is applied. Image filters
 /// (DCT, JPX, CCITT) are clearly rejected.
-enum PdfStreamFilters {
-    static func decode(_ data: [UInt8], _ filters: [PdfFilter]) throws -> [UInt8] {
+package enum PdfStreamFilters {
+    package static func decode(_ data: [UInt8], _ filters: [PdfFilter]) throws -> [UInt8] {
         var result = data
         for filter in filters {
             switch filter.name {

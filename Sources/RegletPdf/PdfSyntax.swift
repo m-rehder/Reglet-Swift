@@ -304,9 +304,9 @@ package final class PdfObjectParser {
 
     package init(_ lexer: PdfLexer) { self.lexer = lexer }
 
-    var pos: Int { lexer.pos }
+    package var pos: Int { lexer.pos }
 
-    func resetTo(_ position: Int) {
+    package func resetTo(_ position: Int) {
         lookahead.removeAll()
         lexer.reset(position)
     }
@@ -399,7 +399,7 @@ package final class PdfObjectParser {
 
 /// Decodes PDF text strings (ISO 32000-1, 7.9.2.2): UTF-16BE with byte order
 /// mark, UTF-8 with byte order mark, otherwise PDFDocEncoding.
-enum PdfTextString {
+package enum PdfTextString {
     private static let highTable: [Character] = Array(
         "•†‡…—–ƒ⁄‹›−‰„“”‘" + "’‚™ﬁﬂŁŒŠŸŽıłœšž�€")
     private static let lowTable: [Character] = Array("˘ˇˆ˙˝˛˚˜")
@@ -414,7 +414,7 @@ enum PdfTextString {
         return bytes
     }
 
-    static func decode(_ bytes: [UInt8]) -> String {
+    package static func decode(_ bytes: [UInt8]) -> String {
         if bytes.count >= 2, bytes[0] == 0xFE, bytes[1] == 0xFF {
             let length = (bytes.count - 2) & ~1
             return decodeUTF16BE(Array(bytes[2..<(2 + length)]))

@@ -29,6 +29,9 @@ package final class PdfFile {
         self.trailer = trailer
     }
 
+    /// The highest object number of the cross-reference table, 0 without objects.
+    var highestObjectNumber: Int { max(offsets.keys.max() ?? 0, compressed.keys.max() ?? 0) }
+
     /// Whether the document is encrypted (the trailer contains `/Encrypt`).
     package var isEncrypted: Bool { trailer["Encrypt"] != nil }
 
@@ -625,7 +628,7 @@ package final class PdfFile {
         try PdfStreamFilters.decode(stream.raw, buildFilters(stream.dictionary))
     }
 
-    private static func buildFilters(_ dictionary: PdfDictionary) -> [PdfFilter] {
+    package static func buildFilters(_ dictionary: PdfDictionary) -> [PdfFilter] {
         let names = filterNames(dictionary)
         let parameters = decodeParameters(dictionary)
         var filters: [PdfFilter] = []

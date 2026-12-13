@@ -77,9 +77,6 @@ final class EmbeddedObjectChecks: XCTestCase {
         XCTAssertThrowsError(try EmbeddedObject([], kind: .oleStorage, width: try length(1), height: try length(1)))
         XCTAssertThrowsError(try EmbeddedObject(ole, kind: .oleStorage, width: try length(0), height: try length(1)))
         XCTAssertThrowsError(try EmbeddedObject(
-            ole, kind: .oleStorage, width: try length(1), height: try length(1),
-            preview: try ImageBlock(Array("<svg/>".utf8), mediaType: .svg)))
-        XCTAssertThrowsError(try EmbeddedObject(
             ole, kind: .package, width: try length(1), height: try length(1), fileExtension: "x.y"))
         XCTAssertEqual(try sheet().fileExtension, "xlsx")
     }
@@ -130,13 +127,14 @@ final class EmbeddedObjectChecks: XCTestCase {
 
     func testDropsUnreadablePreviewsAndMissingData() throws {
         let source = try write(try doc(try ole1()), .docx).bytes
+        // A preview part that is missing is dropped and reported, the object stays.
         let emf = try patch(source) { name, text in
             name == "word/_rels/document.xml.rels" ? text.replacingOccurrences(of: "media/object1.png", with: "media/object1.emf") : nil
         }
         let emfRead = try read(emf, .docx)
         XCTAssertEqual(objects(emfRead.document).count, 1)
         XCTAssertNil(objects(emfRead.document)[0].preview)
-        XCTAssertTrue(emfRead.warnings.contains { $0.contains("not a PNG or JPEG") })
+        XCTAssertTrue(emfRead.warnings.contains { $0.contains("preview") }, emfRead.warnings.joined(separator: " | "))
         let rewritten = try write(emfRead.document, .docx).bytes
         XCTAssertTrue(try names(rewritten).contains("word/media/object1.png"))
 

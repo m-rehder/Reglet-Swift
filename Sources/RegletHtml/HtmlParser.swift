@@ -2,32 +2,32 @@ import Foundation
 import RegletCore
 
 /// A node of the tree the tolerant HTML parser builds: an element (`name` set) or a text.
-final class HtmlNode {
-    let name: String?
-    var text: String
-    var attributes: [String: String] = [:]
+package final class HtmlNode {
+    package let name: String?
+    package var text: String
+    package var attributes: [String: String] = [:]
     /// The attribute names in the order of the source (for writing XHTML).
     var attributeOrder: [String] = []
-    var children: [HtmlNode] = []
-    weak var parent: HtmlNode?
+    package var children: [HtmlNode] = []
+    package weak var parent: HtmlNode?
     /// The element's place in document order, set while the style sheet is applied (ADR-0049).
     var index = 0
 
-    init(name: String? = nil, text: String = "") {
+    package init(name: String? = nil, text: String = "") {
         self.name = name
         self.text = text
     }
 
-    var isText: Bool { name == nil }
+    package var isText: Bool { name == nil }
 
-    func attribute(_ key: String) -> String? { attributes[key] }
+    package func attribute(_ key: String) -> String? { attributes[key] }
 
-    func append(_ child: HtmlNode) {
+    package func append(_ child: HtmlNode) {
         child.parent = self
         children.append(child)
     }
 
-    func textContent() -> String {
+    package func textContent() -> String {
         var result = ""
         var stack: [HtmlNode] = [self]
         while let node = stack.popLast() {
@@ -66,7 +66,7 @@ enum HtmlChars {
 /// A tolerant HTML tokenizer and tree builder (ADR-0032): implied end tags for the elements that
 /// have them, void elements, raw text elements, character references. It builds the tree without
 /// recursion and never reads anything from outside the string.
-enum HtmlParser {
+package enum HtmlParser {
     /// The deepest nesting of the tree; deeper elements are attached to the deepest one.
     static let maxDepth = 256
 
@@ -113,7 +113,7 @@ enum HtmlParser {
         return -1
     }
 
-    static func parse(_ html: String, maxNodes: Int = 5_000_000) throws -> HtmlNode {
+    package static func parse(_ html: String, maxNodes: Int = 5_000_000) throws -> HtmlNode {
         let chars = Array(html.utf16)
         let root = HtmlNode(name: "#root")
         var open: [HtmlNode] = [root]

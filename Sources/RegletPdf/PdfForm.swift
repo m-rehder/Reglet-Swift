@@ -320,10 +320,13 @@ final class PdfAcroFormTree {
         if kids.isEmpty {
             field.widgets.append(Widget(number: number, dictionary: dictionary))
         } else {
+            // A widget listed twice is one widget: each gets an appearance of its own when the field is filled.
+            var listed = Set<Int>()
             for kid in kids {
-                guard let widget = try file.dictionary(kid) else { continue }
                 var kidNumber: Int?
                 if case let .reference(reference) = kid { kidNumber = reference }
+                if let repeated = kidNumber, !listed.insert(repeated).inserted { continue }
+                guard let widget = try file.dictionary(kid) else { continue }
                 field.widgets.append(Widget(number: kidNumber, dictionary: widget))
             }
         }
@@ -352,10 +355,12 @@ final class PdfFormEditor {
     private var restricted = Set<ObjectIdentifier>()
 
     private let original: [UInt8]
+    private let flattening: Bool
 
     private init(_ bytes: [UInt8], _ warnings: [String], _ options: PdfFormFillOptions, flatten: Bool) throws {
         self.options = options
         original = bytes
+        flattening = flatten
         file = try PdfFile.load(bytes, password: options.password)
         // An encrypted file opened with the user password keeps its permissions (/P, ISO 32000-1 table 22): filling needs
         // bit 6 (annotations and forms) or 9 (fill forms), flattening bit 4 (change the contents). The owner may do all.
@@ -382,14 +387,14 @@ final class PdfFormEditor {
         if let family = options.fontFamily, !(options.fonts?.contains(family) ?? false) {
             editor.warnings.append("PDF: the font family \"\(family)\" is not in the fonts of the options; values are drawn without it.")
         }
-        var fields: [String: PdfAcroFormTree.Field] = [:]
-        for field in editor.tree.fields where fields[field.name] == nil { fields[field.name] = field }
+        // Fields of one name are one field to the form's user (ISO 32000-1, 12.7.3.2): each gets the value.
+        let fields = Dictionary(grouping: editor.tree.fields, by: \.name)
         for name in values.keys.sorted() {
-            guard let field = fields[name] else {
+            guard let group = fields[name] else {
                 editor.warnings.append("PDF: no field is named \"\(name)\"; its value is not filled.")
                 continue
             }
-            try editor.fillField(field, values[name]!)
+            for field in group { try editor.fillField(field, values[name]!) }
         }
         editor.dropXfa()
         let result = try editor.complete()
@@ -509,7 +514,8 @@ final class PdfFormEditor {
     private func fillCheckBox(_ field: PdfAcroFormTree.Field, _ value: String) throws {
         let states = try field.widgets.compactMap { try PdfAcroFormTree.Field.onState(file, $0) }
         let lowered = value.trimmingCharacters(in: .whitespaces).lowercased()
-        let on = ["true", "1", "yes", "on", "x"].contains(lowered) ? states.first : states.first { $0 == value }
+        // A state of the box first: boxes with the states "0" and "1" exist, and "1" then means that state.
+        let on = states.first { $0 == value } ?? (["true", "1", "yes", "on", "x"].contains(lowered) ? states.first : nil)
         if on == nil && !["false", "0", "no", "off", ""].contains(lowered) {
             warnings.append("PDF: \"\(value)\" is no state of the check box \"\(field.name)\" (true, false or \(states.joined(separator: ", "))); it is not filled.")
             return
@@ -754,15 +760,24 @@ final class PdfFormEditor {
     /// Lines of at most `width`: the paragraphs of the text broken at spaces (a long word stays whole).
     private static func wrap(_ text: String, _ width: Double, _ measure: (String) -> Double) -> [String] {
         var lines: [String] = []
+        let space = measure(" ")
         for paragraph in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
+            // The width of the line is kept, not measured again for each word: a long line in a wide field stays linear.
             var line = ""
+            var lineWidth = 0.0
             for word in paragraph.split(separator: " ", omittingEmptySubsequences: false) {
-                let candidate = line.isEmpty ? String(word) : line + " " + word
-                if !line.isEmpty && measure(candidate) > width {
+                let wordWidth = measure(String(word))
+                if !line.isEmpty && lineWidth + space + wordWidth > width {
                     lines.append(line)
                     line = String(word)
+                    lineWidth = wordWidth
                 } else {
-                    line = candidate
+                    if !line.isEmpty {
+                        line += " "
+                        lineWidth += space
+                    }
+                    line += word
+                    lineWidth += wordWidth
                 }
             }
             lines.append(line)
@@ -810,11 +825,12 @@ final class PdfFormEditor {
         }
         for page in tree.pages {
             let annotations = try tree.annotations(page.page)
+            var ours = Set<Int>()
+            // A widget listed twice on the page is drawn once.
             let numbers = annotations.compactMap { annotation -> Int? in
-                if case let .reference(number) = annotation, widgets[number] != nil { return number }
+                if case let .reference(number) = annotation, widgets[number] != nil, ours.insert(number).inserted { return number }
                 return nil
             }
-            let ours = Set(numbers)
             if ours.isEmpty { continue }
             // The names of the drawn forms are new on the page: a page flattened before already has some.
             let pageDictionary = try file.dictionary(try file.getObject(page.page))
@@ -1017,6 +1033,14 @@ final class PdfFormEditor {
     private func complete() throws -> [UInt8] {
         // Nothing to change (no value filled, nothing flattened): the file as it is, without an empty revision.
         if changes.isEmpty && embeddedOrder.isEmpty { return original }
+        // The signed bytes stay, but the update changes what the signature covered: said here, not found in a viewer.
+        let catalog = try file.dictionary(file.trailer["Root"])
+        if try file.dictionary(catalog?["Perms"])?["DocMDP"] != nil
+            || tree.fields.contains(where: { $0.kind == .signature && $0.value != nil }) {
+            warnings.append(flattening
+                ? "PDF: the file is signed or certified; flattening changes its pages, so viewers will report the signature as broken."
+                : "PDF: the file is signed or certified; the filled values are changes after the signature, which viewers report and a certification or a field lock may forbid.")
+        }
         for font in embeddedOrder { try PdfTrueTypeFontManager.write(update, font) }
         // The update writes revisions with generation 0 and refers to objects as generation 0, as Reglet parses them; a
         // form whose objects have another generation may then be read differently by strict readers.
@@ -1031,7 +1055,7 @@ final class PdfFormEditor {
             for (key, value) in changes[number]! { entries[key] = value }
             update.writeObject(number) { PdfPageOperations.writeValue($0, .dictionary(PdfDictionary(entries))) }
         }
-        return update.complete()
+        return try update.complete()
     }
 }
 

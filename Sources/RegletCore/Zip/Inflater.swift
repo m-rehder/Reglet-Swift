@@ -7,24 +7,41 @@ package enum DeflateInflater {
     /// Decompresses a raw DEFLATE stream (no zlib/gzip wrapper).
     /// - Throws: `RegletError.validation` for malformed input.
     package static func inflate(_ data: [UInt8], limit: Int = maxDecodedBytes) throws -> [UInt8] {
+        try inflate(data[...], limit: limit, stopAtLimit: false)
+    }
+
+    /// Thrown inside when `stopAtLimit` asks for the output so far once the limit is reached.
+    private struct LimitReached: Error {}
+
+    /// Decompresses a raw DEFLATE stream read in place; with `stopAtLimit` the output ends at `limit` bytes instead of
+    /// failing (for a caller that needs only that many, such as the visible rows of a TIFF tile).
+    package static func inflate(_ data: ArraySlice<UInt8>, limit: Int, stopAtLimit: Bool) throws -> [UInt8] {
         var reader = BitReader(data)
         var output: [UInt8] = []
         output.reserveCapacity(min(data.count * 4, limit))
+        do {
+            try inflateBlocks(&reader, into: &output, limit: limit, stopAtLimit: stopAtLimit)
+        } catch is LimitReached {
+            // The caller asked for no more than `limit` bytes.
+        }
+        return output
+    }
 
+    private static func inflateBlocks(_ reader: inout BitReader, into output: inout [UInt8], limit: Int, stopAtLimit: Bool) throws {
         while true {
             let isFinal = try reader.readBit() == 1
             let type = try reader.readBits(2)
             switch type {
             case 0:
-                try readStored(&reader, into: &output, limit: limit)
+                try readStored(&reader, into: &output, limit: limit, stopAtLimit: stopAtLimit)
             case 1:
                 let tables = fixedTables()
                 try decodeBlock(&reader, literals: tables.literals, distances: tables.distances,
-                                into: &output, limit: limit)
+                                into: &output, limit: limit, stopAtLimit: stopAtLimit)
             case 2:
                 let tables = try readDynamicTables(&reader)
                 try decodeBlock(&reader, literals: tables.literals, distances: tables.distances,
-                                into: &output, limit: limit)
+                                into: &output, limit: limit, stopAtLimit: stopAtLimit)
             default:
                 throw RegletError.validation("Invalid DEFLATE block type.")
             }
@@ -32,13 +49,12 @@ package enum DeflateInflater {
                 break
             }
         }
-        return output
     }
 
     // MARK: - Block readers
 
     private static func readStored(
-        _ reader: inout BitReader, into output: inout [UInt8], limit: Int
+        _ reader: inout BitReader, into output: inout [UInt8], limit: Int, stopAtLimit: Bool
     ) throws {
         reader.alignToByteBoundary()
         let length = Int(try reader.readBits(16))
@@ -47,7 +63,11 @@ package enum DeflateInflater {
             throw RegletError.validation("Invalid stored block length.")
         }
         guard output.count + length <= limit else {
-            throw RegletError.validation("Decompressed data exceeds the limit.")
+            guard stopAtLimit else { throw RegletError.validation("Decompressed data exceeds the limit.") }
+            for _ in 0..<(limit - output.count) {
+                output.append(UInt8(try reader.readBits(8)))
+            }
+            throw LimitReached()
         }
         for _ in 0..<length {
             output.append(UInt8(try reader.readBits(8)))
@@ -59,12 +79,14 @@ package enum DeflateInflater {
         literals: HuffmanTable,
         distances: HuffmanTable,
         into output: inout [UInt8],
-        limit: Int
+        limit: Int,
+        stopAtLimit: Bool
     ) throws {
         while true {
             let symbol = try literals.decode(&reader)
             if symbol < 256 {
                 guard output.count < limit else {
+                    if stopAtLimit { throw LimitReached() }
                     throw RegletError.validation("Decompressed data exceeds the limit.")
                 }
                 output.append(UInt8(symbol))
@@ -87,7 +109,12 @@ package enum DeflateInflater {
                     throw RegletError.validation("DEFLATE match refers before the output.")
                 }
                 guard output.count + length <= limit else {
-                    throw RegletError.validation("Decompressed data exceeds the limit.")
+                    guard stopAtLimit else { throw RegletError.validation("Decompressed data exceeds the limit.") }
+                    let start = output.count - distance
+                    for offset in 0..<(limit - output.count) {
+                        output.append(output[start + offset])
+                    }
+                    throw LimitReached()
                 }
                 let start = output.count - distance
                 for offset in 0..<length {

@@ -48,7 +48,8 @@ public enum MergeDataSource {
             throw RegletError.validation("The XML data source is not well formed: \(error.message)")
         }
         let elements = rowElement.map { name in
-            root.descendants().filter { $0.name.namespace.isEmpty && $0.name.localName == name }
+            // By local name, as the fields are read: a default namespace of the file does not hide the rows.
+            root.descendants().filter { $0.name.localName == name || "{\($0.name.namespace)}\($0.name.localName)" == name }
         } ?? root.elements
         return elements.map { element in
             var row = Row()

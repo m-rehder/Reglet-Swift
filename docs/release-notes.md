@@ -1,5 +1,176 @@
 # Release notes
 
+## 1.14.0
+
+The Swift port follows Reglet 1.14.0 (.NET): the conversion engine of ADR-0053, phases 1 to 10.
+
+### Markdown and plain text
+
+Reglet reads and writes Markdown and plain text, as a new target `RegletMarkdown` that the facade includes. Convert in
+either direction with the file extension:
+
+```swift
+let read = try DocumentReader.read("README.md")
+try DocumentWriter.write(read.document, toFile: "README.pdf")
+
+try DocumentWriter.write(try DocumentReader.read("report.docx").document, toFile: "report.md")
+```
+
+- **Reading** follows CommonMark 0.31.2 (651 of the 652 examples of the spec pass) with GitHub's tables,
+  strikethrough, task lists and autolinks. A thematic break (`---`) is a page break, a block quote an indented
+  paragraph, a code block a paragraph in a monospaced font. Images are read from `data:` URIs only; nothing is fetched.
+- **Writing** gives headings, bold, italic, strikethrough, code, links, nested and task lists, code blocks, block
+  quotes, pipe tables, images as `data:` URIs and footnotes; what Markdown cannot hold (headers, footers, merged cells)
+  is reported.
+- **Plain text** (`.txt`) as Word reads and saves it: a line per paragraph, a form feed for a page break, list markers
+  and tab-separated table cells.
+- The MCP server's `create_document` now reads full Markdown (block quotes, code blocks, links, task lists) and also
+  writes `.md` and `.txt`; `convert_document` and `read_document` take `.md` and `.txt`.
+
+### Word XML (Flat OPC)
+
+Word's "Word XML Document" (`.xml`), a DOCX package as one XML file, is read and written like DOCX
+(`DocumentFormat.flatOpc`, `DocxWriteOptions.flatOpc`). `DocxFlatOpc.toDocx` and `fromDocx` convert between the two part
+by part, without changing anything.
+
+### BMP, GIF and TIFF pictures
+
+Pictures in BMP, GIF and TIFF are read as PNG, so every writer takes them: in DOCX, ODT, HTML and Markdown sources,
+and with `ImageConversion.toPng(bytes)` for your own files. A GIF gives its first frame, a TIFF its first page.
+
+### RTF
+
+Documents are written as RTF, with a new target `RegletRtf` that the facade includes (ADR-0053 phase 4):
+
+```swift
+try DocumentWriter.write(try DocumentReader.read("report.docx").document, toFile: "report.rtf")
+```
+
+Formatting, styles, lists, tables with merged and nested cells, pictures, links, fields, footnotes, comments, tracked
+changes, headers, footers and sections come through; LibreOffice and TextEdit read them. What RTF has no form for here
+(charts, equations, shapes, form fields) is reported. Reading RTF follows in a later release.
+
+The plain text writer now numbers list items in the format and from the start of their level (`a.`, `II.`, `5.`), and
+continues a list of the same numbering, as Word saves plain text; it numbered every list `1.`, `2.` before.
+
+### PDF pages as images
+
+A new module `RegletImaging` draws PDF pages as PNG images with Reglet's own renderer, any PDF, not only Reglet's, and
+the pages of any document as Reglet lays it out as PDF (ADR-0053 phase 7):
+
+```swift
+let image = try PdfRasterizer.renderPage(pdfBytes, pageNumber: 1, options: PdfRasterOptions(resolution: 150))
+try Data(image.png).write(to: URL(fileURLWithPath: "page-1.png"))
+
+let document = try DocumentReader.read("letter.docx").document
+let pages = try DocumentRasterizer.renderPages(document, options: PdfRasterOptions(resolution: 150))
+```
+
+- Shapes: filled and stroked paths with anti-aliasing, both fill rules, caps, joins, dashes and hairlines, clipping,
+  form XObjects, annotation appearances (form fields, stamps), grey, RGB, CMYK, ICC-based, indexed, Lab, CalRGB and
+  CalGray colours, constant opacity, the crop box and `/Rotate`.
+- Text in embedded TrueType, CFF, Type 1 and Type 3 fonts, simple and composite, with the text state, all rendering
+  modes (text as a clip too) and vertical writing. Fonts the PDF names but does not embed, as Helvetica, Times and
+  Courier in Reglet's own PDFs, are drawn with an installed font of the same family or class, stretched to the PDF's
+  widths: `PdfRasterOptions.fontCollection`, by default the system's fonts (read once); `FontCollection.empty` leaves
+  such text out with a warning.
+- Images (JPEG, JPEG 2000, JBIG2 and CCITT fax decoded) with their masks, shadings of all seven types, tiling patterns
+  laid out as poppler lays them out, spot colours through their tint transforms, blend modes, soft masks and
+  transparency groups (knockout groups too), composed as poppler draws them.
+- Documents (DOCX, ODT, HTML, RTF, Markdown or built in code) through `DocumentRasterizer`: laid out by the PDF writer,
+  then drawn; the writer's warnings come with the pages.
+- A page has a work limit, so a crafted file cannot keep it busy.
+- The MCP server has a tool for it: `render_page`, for a PDF or any document it reads.
+
+### XPS
+
+Documents are written as XPS, laid out as their PDF (`RegletImaging`, ADR-0053 phase 8):
+
+```swift
+let result = try XpsDocumentWriter.write(try DocumentReader.read("letter.docx").document, toFile: "letter.xps")
+```
+
+- Paths, strokes, clips and images are XPS elements; text is searchable `Glyphs` in TrueType fonts: the PDF's embedded
+  fonts, or for the standard fonts an installed font, subset to the glyphs shown and stretched to the PDF's widths.
+- Links, bookmarks, the outline and the document properties come along.
+- What XPS cannot draw (shadings, patterns, soft masks, transparency groups) is an image at 192 dpi in its place; blend
+  modes are reported.
+- The MCP server's `convert_document` writes `.xps`.
+
+### Word 97–2003 (DOC)
+
+Word's binary `.doc` files are read, as a new module `RegletDoc` that the facade includes (ADR-0053 phase 9):
+
+```swift
+let read = try DocumentReader.read("old-letter.doc")
+try DocumentWriter.write(read.document, toFile: "old-letter.docx")
+```
+
+- Text with character and paragraph formatting, styles and headings, lists, tables with merged and nested cells and
+  cell shading, pictures (inline and floating; PNG, JPEG, EMF, WMF, DIB, TIFF), links and other fields with their
+  result, bookmarks, footnotes and endnotes, comments, tracked changes, headers, footers, sections and the document
+  properties.
+- Encrypted files and Word 6.0/95 files are refused with a clear message. DOC is not written; write DOCX instead.
+- The MCP server's `convert_document` and `read_document` take `.doc`.
+
+### HTML to PDF with a CSS layout
+
+HTML is laid out with CSS as a browser prints it, by a new module `RegletCss` that the facade does not include
+(ADR-0053 phase 10), not mapped to the document model as `DocumentReader` does:
+
+```swift
+var pdf: [UInt8] = []
+let result = try HtmlPdfWriter.write(try String(contentsOfFile: "note.html", encoding: .utf8), to: &pdf)
+```
+
+- Blocks and inline text with margins that collapse, padding, borders, backgrounds and rounded corners; text with its
+  font, size, weight, colour, line height, alignment and justification, decorations and inline backgrounds; lists;
+  images from `data:` URIs; links.
+- Pages from `@page` (size and margins; A4 with 10 mm margins by default), forced page breaks, `break-inside: avoid`,
+  orphans and widows; a box that breaks keeps its background on both pages.
+- Tables: rows and cells (also without `<tr>` or `<tbody>`), `colspan` and `rowspan`, column widths from the content
+  or given (`width`, percentages, `<col>`, `table-layout: fixed`), separated borders with spacing or collapsed borders,
+  captions, cells aligned in the middle or at the bottom, and the attributes of HTML 4 (`border`, `cellpadding`,
+  `cellspacing`, `align`, `valign`, `bgcolor`). Over pages a row moves whole and the header repeats on every page.
+- Floats (`float`, also `align` on pictures and tables) with the text flowing around them, `clear` (also
+  `<br clear>`), `inline-block` and `inline-table` on the line, and boxes that hold their floats (`overflow`,
+  `display: flow-root`). Positioned boxes: `relative`, `absolute` (against the nearest positioned ancestor), `fixed`
+  (on every page), `z-index`, and `overflow: hidden` clipping.
+- Pages: headers and footers from the `@page` margin boxes (`@top-center` and the others) with page numbers
+  (`counter(page)`, `counter(pages)`), different ones on the first, left and right pages (`:first`, `:left`, `:right`),
+  and named pages (`page: chapter` starts a page whose margin boxes come from `@page chapter`).
+- A tagged PDF: headings, paragraphs, lists, tables, figures (with their `alt` text) and links in the order of the
+  document, for screen readers and accessibility checks; headers and footers are artifacts.
+- The MCP server's `convert_document` lays HTML out this way when it writes PDF, and `render_page` draws HTML pages so.
+
+### HTML
+
+- `page-break-before`/`page-break-after: always` (and `break-before`/`break-after: page`) are read as page breaks, so
+  the page breaks the HTML writer writes come back.
+
+### Hardening and fixes from a code audit
+
+- **PDF forms:** `PdfForm.fill` and `flatten` number new objects above every object of the file (a `/Size` that was
+  too small let them replace existing objects), fill every field of the same name, take a check box state such as `1`
+  literally before the words for "on", stay linear for long multiline values and repeated widgets, and warn when the
+  file is signed or certified.
+- **PDF pages as images and text extraction:** crafted JBIG2 and JPEG 2000 images, font width and ToUnicode tables,
+  strokes, meshes, tiles and sampled functions are bound by the page's limits before memory is taken; a damaged
+  content stream keeps what was drawn before the damage; large lossless JPEG 2000 pictures are no longer left out; a
+  JPEG that ends inside a marker is kept and narrow chroma planes are upsampled as libjpeg does.
+- **Pictures:** BMP, GIF and TIFF pictures of one document decode to at most a billion pixels in total; TIFF strips
+  and tags and the points of an EMF or WMF record are bounded.
+- **HTML:** style sheets with many at-rules or long class lists stay fast; `<a href=" ">` and positions of
+  non-finite size no longer end the read with an error.
+- **Markdown:** many tables, long runs of blank lines in HTML blocks and long emphasis runs stay fast; the writer keeps
+  a lone carriage return, a table inside a cell, adjacent bold and italic runs and code with `|` or `\` in a cell
+  intact through a round trip.
+- **RTF:** link targets with a backslash and keywords with spaces survive a round trip.
+- **Mail merge:** `MergeDataSource.fromXml` finds a named row element in a file with a default namespace.
+- **Flat OPC:** part names with a colon are refused.
+- **MCP server:** `read_workbook` takes `max_characters` (20,000 by default); `merge_pdfs`, `extract_pdf_pages` and
+  `render_page` write only `.pdf` or `.png` files.
+
 ## 1.13.1
 
 The Swift port follows Reglet 1.13.1 (.NET).

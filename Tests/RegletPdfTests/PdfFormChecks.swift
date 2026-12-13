@@ -107,7 +107,9 @@ final class PdfFormChecks: XCTestCase {
         // Review: flattening every field keeps the signature (it is no field to draw); named, it is reported and kept.
         var flat: [UInt8] = []
         let all = try PdfForm.flatten(output, to: &flat)
-        XCTAssertTrue(try PdfSignatureReader.read(flat).count == 1 && all.warnings.isEmpty, "flattening keeps the signature: " + all.warnings.map(\.message).joined(separator: " | "))
+        XCTAssertTrue(try PdfSignatureReader.read(flat).count == 1 && all.warnings.count == 1
+                      && all.warnings[0].message.contains("report the signature as broken"),
+                      "flattening keeps the signature and says that it breaks: " + all.warnings.map(\.message).joined(separator: " | "))
         let signatureName = try XCTUnwrap(try PdfForm.read(output).fields.first { $0.kind == .signature }).name
         var ignored: [UInt8] = []
         let named = try PdfForm.flatten(output, to: &ignored, names: [signatureName])
@@ -115,7 +117,8 @@ final class PdfFormChecks: XCTestCase {
 
         // A form field updated after signing: the signature stays valid over its revision.
         var filled: [UInt8] = []
-        try PdfForm.fill(output, to: &filled, values: ["name": "Ada"])
+        let afterSigning = try PdfForm.fill(output, to: &filled, values: ["name": "Ada"])
+        XCTAssertTrue(afterSigning.warnings.contains { $0.message.contains("changes after the signature") }, "filling a signed form is reported")
         XCTAssertTrue(try XCTUnwrap(PdfSignatureReader.read(filled).first).isValid)
         XCTAssertEqual(try PdfForm.read(filled).fields.first { $0.name == "name" }?.value, "Ada")
     }
@@ -493,6 +496,98 @@ final class PdfFormChecks: XCTestCase {
             }
         }
         XCTAssertTrue(try PdfForm.fill(locked, to: &ignored, values: ["name": "x"], options: PdfFormFillOptions(password: "owner")).warnings.isEmpty, "the owner may fill")
+    }
+
+    func testFillsAuditCases() throws {
+        let pageObject = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R] >>"
+        let pages = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        func tail(_ original: [UInt8], _ result: [UInt8]) -> String { "\n" + String(decoding: result[original.count...].map { UInt16($0) }, as: UTF16.self) }
+        func fill(_ form: [UInt8], _ values: [String: String]) throws -> ([UInt8], WriteResult) {
+            var output: [UInt8] = []
+            let result = try PdfForm.fill(form, to: &output, values: values)
+            return (output, result)
+        }
+        func flatten(_ form: [UInt8]) throws -> ([UInt8], WriteResult) {
+            var output: [UInt8] = []
+            let result = try PdfForm.flatten(form, to: &output)
+            return (output, result)
+        }
+
+        // A trailer whose /Size is below the objects of the table: the new objects get numbers above all of them, not
+        // the page's.
+        let small = Array(String(decoding: handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>", pages, pageObject, "<< >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [100 700 300 720] >>"), as: UTF8.self)
+            .replacingOccurrences(of: "/Size 6", with: "/Size 3").utf8)
+        let (smallFilled, smallResult) = try fill(small, ["name": "Hello"])
+        let smallTail = tail(small, smallFilled)
+        XCTAssertTrue(smallResult.warnings.isEmpty && smallTail.contains("\n6 0 obj\n") && !smallTail.contains("\n3 0 obj\n")
+                      && !smallTail.contains("\n4 0 obj\n"), "a small /Size does not make the update replace objects")
+        XCTAssertEqual(try PdfForm.read(smallFilled).fields.first?.value, "Hello", "the form with a small /Size is filled")
+
+        // A check box whose on states are named like the words for true: the named state is set, not the first one.
+        let boxes = handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>", pages,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R 6 0 R] >>",
+            "<< /FT /Btn /T (choice) /V /Off /Kids [5 0 R 6 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 180 22 192] /AS /Off /AP << /N << /0 7 0 R /Off 7 0 R >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [30 180 42 192] /AS /Off /AP << /N << /1 7 0 R /Off 7 0 R >> >> >>",
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 12 12] /Length 0 >>\nstream\n\nendstream")
+        XCTAssertTrue(tail(boxes, try fill(boxes, ["choice": "1"]).0).contains("/V /1"), "the state \"1\" of a check box is that state")
+        XCTAssertTrue(tail(boxes, try fill(boxes, ["choice": "true"]).0).contains("/V /0"), "true is the first state of a check box")
+
+        // Two fields of one name: both get the value.
+        let twins = handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 4 0 R] >> >>", pages,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R 4 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [100 600 300 620] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [100 700 300 720] >>")
+        XCTAssertEqual(try PdfForm.read(try fill(twins, ["name": "Hello"]).0).fields.map(\.value), ["Hello", "Hello"], "fields of one name are all filled")
+
+        // One widget listed many times, among the kids and the annotations: one appearance, not one for each mention.
+        let times = 300
+        let repeated = Array(repeating: "5 0 R", count: times).joined(separator: " ")
+        let list = handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>", pages,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [\(repeated)] >>",
+            "<< /FT /Ch /T (list) /Opt [\((0..<times).map { "(o\($0))" }.joined(separator: " "))] /V (o1) /Kids [\(repeated)] >>",
+            "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [100 600 300 700] >>")
+        let listFilled = try fill(list, ["list": "o2"]).0
+        let listFlat = try flatten(list).0
+        XCTAssertTrue(listFilled.count < 10 * list.count && listFlat.count < 10 * list.count,
+                      "a repeated widget is drawn once (\(list.count) -> \(listFilled.count) and \(listFlat.count) bytes)")
+
+        // A long value in a very wide multiline field: wrapped in linear time (it took seconds).
+        let wide = handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>", pages, pageObject, "<< >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 4096 /T (note) /Rect [0 0 1000000000 50] /V (\(Array(repeating: "a", count: 40_000).joined(separator: " "))) >>")
+        let start = Date()
+        _ = try flatten(wide)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 4, "a long line is wrapped in linear time")
+        let wrapped = try fill(handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>", pages, pageObject, "<< >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 4096 /T (note) /DA (/Helv 10 Tf 0 g) /Rect [0 0 60 100] >>"), ["note": "aaaa bbbb cccc  dddd\neeee"]).0
+        let wrappedText = String(decoding: wrapped.map { UInt16($0) }, as: UTF16.self)
+        XCTAssertTrue(wrappedText.contains("(aaaa bbbb) Tj") && wrappedText.contains("(cccc  dddd) Tj") && wrappedText.contains("(eeee) Tj"),
+                      "a multiline value breaks at the spaces that fit")
+
+        // A certified file (/Perms /DocMDP): filling says that the values are changes after the signature.
+        let certified = handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> /Perms << /DocMDP 4 0 R >> >>", pages, pageObject, "<< /Type /Sig >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [100 700 300 720] >>")
+        let certifiedResult = try fill(certified, ["name": "Hello"]).1
+        XCTAssertTrue(certifiedResult.warnings.count == 1 && certifiedResult.warnings[0].message.contains("signed or certified"), "filling a certified form is reported")
+
+        // A signed signature field (/V): flattening the other fields changes the pages the signature covers.
+        let signed = handmade(
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 4 0 R] /SigFlags 3 >> >>", pages,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R 4 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [0 0 0 0] /V << /Type /Sig >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [100 700 300 720] >>")
+        let signedFlat = try flatten(signed).1
+        XCTAssertTrue(signedFlat.warnings.count == 1 && signedFlat.warnings[0].message.contains("report the signature as broken"), "flattening a signed form is reported")
+        let untouched = try fill(certified, ["other": "Hello"]).1
+        XCTAssertTrue(untouched.warnings.count == 1 && untouched.warnings[0].message.contains("no field is named"), "a certified form that stays as it is has no signature warning")
     }
 
     func testFillsReviewCases() throws {

@@ -4,7 +4,9 @@ import RegletCore
 import RegletDocx
 import RegletOdt
 import RegletPdf
+import RegletRtf
 import RegletHtml
+import RegletMarkdown
 import Reglet
 
 /// Port of the .NET `FacadeChecks` and `ReadmeExampleChecks` compatibility
@@ -31,12 +33,16 @@ final class FacadeChecks: XCTestCase {
 
     // MARK: - Format detection
 
+    /// The formats Reglet writes (DOC is read only).
+    private static let writable = DocumentFormat.allCases.filter { $0 != .doc }
+
     func testFormatFromPath() throws {
         XCTAssertEqual(try DocumentWriter.formatFromPath("REPORT.DOCX"), .docx)
         XCTAssertEqual(try DocumentWriter.formatFromPath("a.odt"), .odt)
         XCTAssertEqual(try DocumentWriter.formatFromPath("a.pdf"), .pdf)
         XCTAssertThrowsError(try DocumentWriter.formatFromPath("bericht"))
-        XCTAssertThrowsError(try DocumentWriter.formatFromPath("bericht.txt"))
+        XCTAssertEqual(try DocumentWriter.formatFromPath("bericht.doc"), .doc, "doc recognised (read only)")
+        XCTAssertThrowsError(try DocumentWriter.formatFromPath("bericht.wpd"))
         XCTAssertEqual(try DocumentReader.formatFromPath("x.docx"), .docx)
     }
 
@@ -58,7 +64,7 @@ final class FacadeChecks: XCTestCase {
 
     func testWritesToStream() throws {
         let document = try PortableDocumentBuilder().paragraph("Stream").build()
-        for format in DocumentFormat.allCases {
+        for format in Self.writable {
             let bytes = try writeBytes(document, format)
             XCTAssertGreaterThan(bytes.count, 0, "\(format) writes bytes")
         }
@@ -67,13 +73,13 @@ final class FacadeChecks: XCTestCase {
     func testReportsMetrics() throws {
         let document = try PortableDocumentBuilder().paragraph("Hallo").build()
 
-        for format in DocumentFormat.allCases {
+        for format in Self.writable {
             var output: [UInt8] = []
             var options = WriteOptions()
             options.collectMetrics = true
             let result: WriteResult
             switch format {
-            case .docx:
+            case .docx, .flatOpc:
                 result = try DocumentWriter.write(
                     document, to: &output, format: format, options: DocxWriteOptions(options: options))
             case .odt:
@@ -85,6 +91,17 @@ final class FacadeChecks: XCTestCase {
             case .html:
                 result = try DocumentWriter.write(
                     document, to: &output, format: format, options: HtmlWriteOptions(options: options))
+            case .markdown:
+                result = try DocumentWriter.write(
+                    document, to: &output, format: format, options: MarkdownWriteOptions(options: options))
+            case .text:
+                result = try DocumentWriter.write(
+                    document, to: &output, format: format, options: TextWriteOptions(options: options))
+            case .rtf:
+                result = try DocumentWriter.write(
+                    document, to: &output, format: format, options: RtfWriteOptions(options: options))
+            case .doc:
+                continue
             }
 
             guard let metrics = result.metrics else {
@@ -118,18 +135,18 @@ final class FacadeChecks: XCTestCase {
             .table { t in t.header("A", "B").row("1", "2") }
             .build()
 
-        let expected = Dictionary(uniqueKeysWithValues: try DocumentFormat.allCases.map {
+        let expected = Dictionary(uniqueKeysWithValues: try Self.writable.map {
             ($0, try writeBytes(document, $0))
         })
 
         let lock = NSLock()
         var mismatch = false
         DispatchQueue.concurrentPerform(iterations: 24) { index in
-            guard let bytes = try? self.writeBytes(document, DocumentFormat.allCases[index % 3]) else {
+            guard let bytes = try? self.writeBytes(document, Self.writable[index % 3]) else {
                 lock.lock(); mismatch = true; lock.unlock()
                 return
             }
-            if bytes != expected[DocumentFormat.allCases[index % 3]] {
+            if bytes != expected[Self.writable[index % 3]] {
                 lock.lock(); mismatch = true; lock.unlock()
             }
         }
@@ -159,7 +176,7 @@ final class FacadeChecks: XCTestCase {
             .paragraph("body")
             .build()
 
-        for format in DocumentFormat.allCases {
+        for format in Self.writable {
             let bytes = try writeBytes(document, format)
             let read = try DocumentReader.read(bytes, format: format)
             XCTAssertGreaterThanOrEqual(read.document.sections.count, 1)
@@ -201,7 +218,7 @@ final class FacadeChecks: XCTestCase {
         XCTAssertEqual(document.sections.count, 1)
         XCTAssertEqual(document.sections[0].blocks.count, 4)
 
-        for format in DocumentFormat.allCases {
+        for format in Self.writable {
             XCTAssertFalse(try writeBytes(document, format).isEmpty, "README example \(format)")
         }
     }

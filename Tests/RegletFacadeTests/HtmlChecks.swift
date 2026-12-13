@@ -221,6 +221,35 @@ final class HtmlChecks: XCTestCase {
             "many declarations on many elements", tooLarge: true)
     }
 
+    /// What the audit of the whole repository (in .NET) found.
+    func testKeepsAuditCases() throws {
+        func boldFirst(_ result: ReadResult) -> Bool? {
+            (blocks(result).compactMap { $0 as? Paragraph }.first?.inlines.first as? TextRun)?.bold
+        }
+        // At-rules without a block are skipped one by one without cutting out the text up to the next brace each time.
+        let start = Date()
+        let bold = try read("<style>" + String(repeating: "@a;", count: 50_000) + "p{font-weight:bold}</style><p>x")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2, "at-rules without a block are not quadratic")
+        XCTAssertEqual(boldFirst(bold), true, "the rule after at-rules without a block applies")
+        XCTAssertEqual(boldFirst(try read("<style>;@import url(x); ; @charset \"a\";p{font-weight:bold}</style><p>x")), true,
+                       "stray semicolons and at-rules before a rule are skipped")
+
+        // The work limit counts the classes of a compound: each is looked up for every element.
+        let compound = String(repeating: ".a", count: 2_500) + ".zz{color:red}\n"
+        let classes = "<style>" + String(repeating: compound, count: 100) + "</style>" + String(repeating: "<p class=a>x", count: 100)
+        XCTAssertTrue(try read(classes).warnings.contains { $0.message.contains("stylesheet is too large") }, "long class compounds count against the work limit")
+
+        // Values that the model refuses are left out instead of ending the read with an error.
+        XCTAssertEqual(blocks(try read("<p><a href=' '>x</a></p>")).compactMap { $0 as? Paragraph }.first.map(text), "x", "a link to nothing but a space stays text")
+        let huge = try read("<div style='position:relative;height:100pt'><div style='position:absolute;left:1e308pt;width:1e308pt;height:10pt;border:1pt solid red'>x</div></div>")
+        XCTAssertTrue(huge.warnings.contains { $0.message.contains("positioned area") }, "a positioned area of no finite width is left out")
+
+        // Warnings do not carry what the file says: many different values give one warning.
+        let messages = try read("<input type=t1><input type=t2><img src='data:image/x-a,x'><img src='data:image/x-b,x'><meta charset=x-c>").warnings.map(\.message)
+        XCTAssertTrue(messages.filter { $0.contains("form field") }.count == 1 && messages.filter { $0.contains("an image of a type") }.count == 1
+                      && !messages.contains { $0.contains("t1") || $0.contains("x-") }, "warnings name no values of the file: \(messages)")
+    }
+
     func testReadsMarginsAndTableLayout() throws {
         let b = blocks(try read("<h1 style=\"margin:0\">A</h1><h2 style=\"margin-top:0\">B</h2><p style=\"margin:2pt 0 4pt\">c</p><p style=\"margin:1em 0 0 18pt;font-size:10pt\">d</p><h3>E</h3>"))
         let none = try XCTUnwrap(b[0] as? Heading).style

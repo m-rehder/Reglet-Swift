@@ -56,6 +56,8 @@ final class MergeDataSourceChecks: XCTestCase {
         XCTAssertEqual(rows[1]["id"], "2", "an attribute is a field")
         let nested = try MergeDataSource.fromXml("<r><group><item a=\"x\"/></group><item a=\"y\"/></r>", rowElement: "item")
         XCTAssertEqual(nested.map { $0["a"] }, ["x", "y"], "a row name finds the elements at any depth")
+        let named = try MergeDataSource.fromXml(#"<data xmlns="urn:x"><group><row><Name>Ann</Name></row></group></data>"#, rowElement: "row")
+        XCTAssertTrue(named.count == 1 && named[0]["Name"] == "Ann", "a named row element in a default namespace is found")
         expectInvalid("a DTD is refused") { try MergeDataSource.fromXml("<!DOCTYPE r [<!ENTITY e \"x\">]><r><row>&e;</row></r>") }
     }
 

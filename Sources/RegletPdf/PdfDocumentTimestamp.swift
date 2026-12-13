@@ -52,7 +52,7 @@ public enum PdfDocumentTimestamp {
         writePageAnnotation(update, fieldObject, pageNumber, page, file)
         try writeAcroFormField(update, fieldObject, file)
 
-        var result = update.complete()
+        var result = try update.complete()
         let objectStart = try update.offsetOf(timestampObject) + "\(timestampObject) 0 obj\n".utf8.count
         // The gap is the whole contents string including "<" and ">", as in a signature.
         let start = objectStart + contentsStart - 1

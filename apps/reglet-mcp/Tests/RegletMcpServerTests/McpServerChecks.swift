@@ -41,20 +41,36 @@ final class McpServerChecks: XCTestCase {
 
     func testToolsCreateReadConvertFillAndValidate() throws {
         // Markdown in, every format out; the text comes back with its structure from DOCX and ODT.
-        for ext in ["docx", "odt", "pdf", "html"] {
+        for ext in ["docx", "xml", "odt", "pdf", "html", "md", "txt"] {
             let result = try tools.createDocument(outputPath: "report.\(ext)", markdown: Self.markdown, title: "Report", overwrite: false)
             XCTAssertTrue(result.hasPrefix("Wrote ") && FileManager.default.fileExists(atPath: file("report.\(ext)")), "\(ext): \(result)")
         }
-        for ext in ["docx", "odt"] {
+        for ext in ["docx", "odt", "xml"] {
             let text = try tools.readDocument(path: "report.\(ext)", maxCharacters: nil)
             for expected in ["# Status", "All good, on time and ok.", "- one", "| A | B |", "| 1 | 2 |", "Next page."] {
                 XCTAssertTrue(text.contains(expected), "\(ext) keeps '\(expected)':\n\(text)")
             }
-            let report = try tools.validateFile(path: "report.\(ext)")
-            XCTAssertTrue(report.contains(": valid,"), "created \(ext) is valid: \(report)")
+            // The validator reads packages, not Flat OPC (convert it with DocxFlatOpc.toDocx first).
+            if ext != "xml" {
+                let report = try tools.validateFile(path: "report.\(ext)")
+                XCTAssertTrue(report.contains(": valid,"), "created \(ext) is valid: \(report)")
+            }
         }
         XCTAssertTrue(try tools.readDocument(path: "report.docx", maxCharacters: 100).contains("[… cut at 100"), "long text is cut with a note")
         XCTAssertTrue(try tools.convertDocument(inputPath: "report.docx", outputPath: "converted.odt", overwrite: false).hasPrefix("Wrote "))
+        XCTAssertTrue(try tools.convertDocument(inputPath: "report.docx", outputPath: "converted.xps", overwrite: false).hasPrefix("Wrote "), "convert_document DOCX → XPS")
+
+        // HTML to PDF and its rendering go through the CSS layout: the page size of @page, a header from a margin box.
+        try ("<html lang='en'><head><style>@page { size: 200pt 200pt; margin: 20pt; @top-center { content: 'Page ' counter(page) } } "
+            + ".box { float: right; width: 50pt; height: 50pt; background: #c00 }</style></head><body><div class='box'></div><p>Hello CSS</p><img src='file:///etc/hosts'></body></html>")
+            .write(toFile: file("css.html"), atomically: true, encoding: .utf8)
+        let css = try tools.convertDocument(inputPath: "css.html", outputPath: "css.pdf", overwrite: false)
+        let cssPdf = [UInt8](try Data(contentsOf: URL(fileURLWithPath: file("css.pdf"))))
+        XCTAssertTrue(try css.contains("laid out with CSS") && PdfDocumentReader.readPageTexts(cssPdf).joined(separator: " ").contains("Page 1")
+            && css.contains("layout: HTML to PDF: an image that is not a data: URI is not loaded."), "convert_document HTML → PDF with the CSS layout: \(css)")
+        let cssPage = try tools.renderPage(inputPath: "css.html", outputPath: "css.png", page: 1, resolution: 72, overwrite: false)
+        XCTAssertTrue(cssPage.contains("200 × 200 pixels"), "render_page draws HTML with the CSS layout: \(cssPage)")
+        XCTAssertTrue(try tools.convertDocument(inputPath: "css.html", outputPath: "css.docx", overwrite: false).hasPrefix("Wrote "), "HTML to DOCX still reads into the model")
 
         _ = try tools.createDocument(outputPath: "template.docx", markdown: "Dear {{Name}},\n\nyour order {{Order}} ships today.", title: nil, overwrite: false)
         _ = try tools.fillTemplate(templatePath: "template.docx", outputPath: "letter.docx", values: ["Name": "Ms Jansen", "Order": "A-1001"], overwrite: false)
@@ -86,11 +102,40 @@ final class McpServerChecks: XCTestCase {
         let odsSums = try tools.validateFile(path: "sums.ods")
         XCTAssertTrue(odsSums.contains("ODS: valid"), odsSums)
 
+        // Long cells: read_workbook returns at most max_characters and says that it cut.
+        _ = try tools.createWorkbook(outputPath: "long.xlsx", sheets: [.init(name: "Long", rows: Array(repeating: Array(repeating: String(repeating: "A", count: 2000), count: 5), count: 30))],
+                                     header: true, overwrite: false)
+        let longSheet = try tools.readWorkbook(path: "long.xlsx", maxRows: nil)
+        XCTAssertTrue(longSheet.utf16.count < 20_100 && longSheet.hasSuffix("[… cut at 20000 characters]"), "read_workbook cuts long sheets with a note (\(longSheet.utf16.count) characters)")
+        XCTAssertTrue(try tools.readWorkbook(path: "long.xlsx", maxRows: nil, maxCharacters: 100).hasSuffix("[… cut at 100 characters]"), "read_workbook takes max_characters")
+
         _ = try tools.createDocument(outputPath: "report.pdf", markdown: Self.markdown, title: nil, overwrite: false)
+        assertToolError("must end in .pdf", "merge_pdfs writes .pdf only") { try tools.mergePdfs(inputPaths: ["report.pdf"], outputPath: "hook.sh", overwrite: false) }
+        assertToolError("must end in .pdf", "extract_pdf_pages writes a named .pdf only") { try tools.extractPdfPages(inputPath: "report.pdf", pages: "1", outputPath: ".pdf", overwrite: false) }
+        assertToolError("must end in .png", "render_page writes .png only") { try tools.renderPage(inputPath: "report.pdf", outputPath: ".gitignore", page: 1, resolution: 50, overwrite: true) }
         _ = try tools.mergePdfs(inputPaths: ["report.pdf", "report.pdf"], outputPath: "both.pdf", overwrite: false)
         let pages = try PdfDocumentReader.readPageTexts(Array(try Data(contentsOf: URL(fileURLWithPath: file("both.pdf"))))).count
         _ = try tools.extractPdfPages(inputPath: "both.pdf", pages: "2-\(pages)", outputPath: "rest.pdf", overwrite: false)
         XCTAssertEqual(try PdfDocumentReader.readPageTexts(Array(try Data(contentsOf: URL(fileURLWithPath: file("rest.pdf"))))).count, pages - 1)
+        let rendered = try tools.renderPage(inputPath: "report.pdf", outputPath: "page.png", page: 1, resolution: 50, overwrite: false)
+        let png = [UInt8](try Data(contentsOf: URL(fileURLWithPath: file("page.png"))))
+        XCTAssertTrue(rendered.hasPrefix("Wrote ") && Array(png[1...3]) == Array("PNG".utf8), "render_page writes a PNG: \(rendered)")
+        _ = try tools.createDocument(outputPath: "report.docx", markdown: Self.markdown, title: nil, overwrite: false)
+        let docxPage = try tools.renderPage(inputPath: "report.docx", outputPath: "docx.png", page: 1, resolution: 50, overwrite: false)
+        let docxPng = [UInt8](try Data(contentsOf: URL(fileURLWithPath: file("docx.png"))))
+        XCTAssertTrue(docxPage.hasPrefix("Wrote ") && Array(docxPng[1...3]) == Array("PNG".utf8), "render_page draws a DOCX page: \(docxPage)")
+        assertToolError("page number", "render_page refuses a DOCX page beyond the last") {
+            try tools.renderPage(inputPath: "report.docx", outputPath: "other.png", page: 99, resolution: 96, overwrite: false)
+        }
+        assertToolError("exists", "render_page does not overwrite silently") {
+            try tools.renderPage(inputPath: "report.pdf", outputPath: "page.png", page: 1, resolution: 96, overwrite: false)
+        }
+        assertToolError("page number", "render_page refuses a page beyond the last") {
+            try tools.renderPage(inputPath: "report.pdf", outputPath: "other.png", page: 99, resolution: 96, overwrite: false)
+        }
+        assertToolError("resolution", "render_page refuses a resolution out of range") {
+            try tools.renderPage(inputPath: "report.pdf", outputPath: "other.png", page: 1, resolution: 5000, overwrite: false)
+        }
         XCTAssertEqual(try DocumentTools.pageList("1-3,7,5"), [1, 2, 3, 7, 5], "page lists keep their order")
         for bad in ["0", "3-1", "x", "1-20000", ""] {
             assertToolError(bad.isEmpty ? "No pages" : "not a page", "'\(bad)' is not a page list") { try DocumentTools.pageList(bad) }
@@ -240,7 +285,7 @@ final class McpServerChecks: XCTestCase {
         let list = try send("tools/list", nil)
         let names = (((list["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []).compactMap { $0["name"] as? String }
         XCTAssertEqual(Set(names), ["create_document", "convert_document", "read_document", "fill_template", "validate_file", "read_workbook",
-                                    "create_workbook", "merge_pdfs", "extract_pdf_pages"])
+                                    "create_workbook", "merge_pdfs", "extract_pdf_pages", "render_page"])
         let call = try send("tools/call", ["name": "read_document", "arguments": ["path": "letter.docx"]])
         let content = ((call["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
         XCTAssertTrue(content?.contains("Ms Jansen") == true, "\(call)")

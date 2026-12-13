@@ -13,7 +13,12 @@ bundled font file. At runtime no Office programs, browsers or external processes
 - `Sources/RegletOdt`
 - `Sources/RegletDocx`
 - `Sources/RegletPdf`
+- `Sources/RegletImaging`
 - `Sources/RegletHtml`
+- `Sources/RegletMarkdown`
+- `Sources/RegletRtf`
+- `Sources/RegletDoc`
+- `Sources/RegletCss`
 - `Sources/RegletHyphenation`
 - `Sources/RegletXlsx`
 - `Sources/RegletOds`

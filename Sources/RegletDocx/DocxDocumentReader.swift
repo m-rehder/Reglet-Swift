@@ -59,6 +59,8 @@ public enum DocxDocumentReader {
     ) throws -> ReadResult {
         try ReaderGuard.run("DOCX") {
             var input = input
+            // A Flat OPC file (one XML file, ADR-0053) is read as the package it describes, which is also the source.
+            if DocxFlatOpc.isXml(input) { input = try DocxFlatOpc.toPackage(input) }
             // OF-E01: an encrypted DOCX is a compound file; the package inside it is the source.
             if DocxAgileEncryption.isEncrypted(input) {
                 guard let password, !password.isEmpty else {
@@ -200,9 +202,11 @@ public enum DocxDocumentReader {
     /// unmappable feature once).
     private final class Warnings {
         private(set) var items: [ReadWarning] = []
+        // Beside the list: searching it for each of many different warnings was quadratic.
+        private var seen = Set<String>()
 
         func warn(_ message: String) {
-            if !items.contains(where: { $0.message == message }) {
+            if seen.insert(message).inserted {
                 items.append(ReadWarning(message))
             }
         }
@@ -1298,17 +1302,21 @@ public enum DocxDocumentReader {
             if let imageData = element.descendants().first(where: { $0.name.localName == "imagedata" }),
                let previewId = imageData.attribute(r, "id") {
                 if let previewPath = resources.relationships[previewId],
-                   let previewType = InlineReader.mediaTypeOf(previewPath), previewType != .svg,
+                   let previewType = InlineReader.mediaTypeOf(previewPath), previewType == .png || previewType == .jpeg,
                    let previewEntry = resources.zip.allEntries.first(where: { $0.name == previewPath }) {
                     do {
                         let bytes = try resources.media.read(
                             resources.zip, previewEntry, limit: ResourceLimits.default.maxImageBytes)
-                        preview = bytes.isEmpty ? nil : try ImageBlock(bytes, mediaType: previewType)
+                        // A GIF, BMP or TIFF preview becomes PNG, an EMF or WMF one SVG; the bytes decide the type.
+                        if !bytes.isEmpty, let picture = ImageConversion.forReading(
+                            bytes, declared: previewType, format: "DOCX", name: previewPath, media: resources.media, warn: { warnings.warn($0) }) {
+                            preview = try ImageBlock(picture.data, mediaType: picture.type)
+                        }
                     } catch is DecodedSizeLimitExceeded {
                         warnings.warn("DOCX: the preview of the embedded object '\(label)' exceeds the size limit and is dropped.")
                     }
                 } else {
-                    warnings.warn("DOCX: the preview of the embedded object '\(label)' is not a PNG or JPEG and is dropped.")
+                    warnings.warn("DOCX: the preview of the embedded object '\(label)' is not a picture that can be read and is dropped.")
                 }
             }
 
@@ -1344,6 +1352,8 @@ public enum DocxDocumentReader {
             case "png": return .png
             case "jpg", "jpeg": return .jpeg
             case "svg": return .svg
+            // Converted when read (ADR-0053): rasters to PNG, metafiles to SVG; the bytes decide.
+            case "gif", "bmp", "dib", "tif", "tiff", "emf", "wmf": return .png
             default: return nil
             }
         }
@@ -1484,7 +1494,7 @@ public enum DocxDocumentReader {
             }
 
             guard let entry = resources.zip.allEntries.first(where: { $0.name == path }),
-                  let mediaType = InlineReader.mediaTypeOf(path) else {
+                  let declaredType = InlineReader.mediaTypeOf(path) else {
                 warnings.warn("DOCX: the image part '\(path)' cannot be mapped.")
                 return
             }
@@ -1493,9 +1503,9 @@ public enum DocxDocumentReader {
             // unbounded memory. An oversized image is left out instead of
             // failing the whole document; a corrupt entry propagates to the
             // guard as before.
-            let bytes: [UInt8]
+            let stored: [UInt8]
             do {
-                bytes = try resources.media.read(
+                stored = try resources.media.read(
                     resources.zip, entry, limit: ResourceLimits.default.maxImageBytes)
             } catch is DecodedSizeLimitExceeded {
                 warnings.warn(
@@ -1503,20 +1513,29 @@ public enum DocxDocumentReader {
                 return
             }
 
-            if bytes.isEmpty {
+            if stored.isEmpty {
                 warnings.warn("DOCX: the image part '\(path)' is empty.")
                 return
             }
 
+            // The bytes decide the type: BMP, GIF and TIFF become PNG, a picture under another name is taken as it is.
+            guard let picture = ImageConversion.forReading(
+                stored, declared: declaredType, format: "DOCX", name: path, media: resources.media, warn: { warnings.warn($0) }) else { return }
+            let (bytes, mediaType) = picture
+
             var fallback: ImageBlock?
-            if mediaType == .svg, let rasterEmbed, rasterEmbed != svgEmbed {
+            if mediaType == .svg, svgEmbed != nil, let rasterEmbed, rasterEmbed != svgEmbed {
                 if let fallbackPath = resources.relationships[rasterEmbed],
                    let fallbackEntry = resources.zip.allEntries.first(where: { $0.name == fallbackPath }),
                    let fallbackType = InlineReader.mediaTypeOf(fallbackPath), fallbackType != .svg {
                     do {
                         let fallbackBytes = try resources.media.read(
                             resources.zip, fallbackEntry, limit: ResourceLimits.default.maxImageBytes)
-                        if !fallbackBytes.isEmpty { fallback = try ImageBlock(fallbackBytes, mediaType: fallbackType) }
+                        if !fallbackBytes.isEmpty, let raster = ImageConversion.forReading(
+                            fallbackBytes, declared: fallbackType, format: "DOCX", name: fallbackPath, media: resources.media, warn: { warnings.warn($0) }),
+                           raster.type != .svg {
+                            fallback = try ImageBlock(raster.data, mediaType: raster.type)
+                        }
                     } catch is DecodedSizeLimitExceeded {
                         warnings.warn("DOCX: an SVG raster fallback exceeds the size limit and is not mapped.")
                     }
@@ -2331,89 +2350,5 @@ public enum DocxDocumentReader {
         let pageBorders: PageBorders?
         var headerDistance: Length?
         var footerDistance: Length?
-    }
-
-    /// Collects blocks and combines consecutive list items of the same numbering into one list;
-    /// the items of a deeper level become a nested list inside the last item of the level above.
-    private final class BlockCollector {
-        /// An open list: its items, its nesting position and its level in the numbering.
-        private final class OpenList {
-            let definition: NumberingDefinition
-            /// The nesting position (0 = outermost open list).
-            let level: Int
-            /// The level from `w:ilvl`, which selects the level of the numbering definition.
-            let sourceLevel: Int
-            /// The blocks of the items; they grow while the nested lists are read.
-            var items: [[Block]] = []
-
-            init(_ definition: NumberingDefinition, _ level: Int, _ sourceLevel: Int) {
-                self.definition = definition
-                self.level = level
-                self.sourceLevel = sourceLevel
-            }
-        }
-
-        private var blocks: [Block] = []
-        private var open: [OpenList] = []
-
-        func add(_ block: Block) throws {
-            try closeLevels(0)
-            blocks.append(block)
-        }
-
-        func addListItem(_ definition: NumberingDefinition, _ level: Int, _ item: ListItem) {
-            // A level deeper than the open ones has no parent: it becomes the next level.
-            let target = min(level, open.count)
-
-            // The levels below the item end here.
-            try! closeLevels(target + 1)
-
-            if open.count > target, open[target].definition.name == definition.name {
-                open[target].items.append(item.blocks)
-                return
-            }
-
-            // A different numbering at the level: the list of the level ends here.
-            try! closeLevels(target)
-            let list = OpenList(definition, target, level)
-            list.items.append(item.blocks)
-            open.append(list)
-        }
-
-        /// Closes an open list and returns the blocks collected so far; calling
-        /// it consumes the collector (a section boundary starts a new one).
-        func take() -> [Block] {
-            try! closeLevels(0)
-            let result = blocks
-            blocks = []
-            return result
-        }
-
-        func toList() -> [Block] {
-            try! closeLevels(0)
-            return blocks
-        }
-
-        /// Closes the levels from the given one on: their lists become nested lists inside the
-        /// last item of the level above, the outermost one a block of its own.
-        private func closeLevels(_ from: Int) throws {
-            while open.count > from {
-                let list = open.removeLast()
-                // w:ilvl selects the level; keep it as the minimum nesting depth.
-                let block = try ListBlock(
-                    numberingName: list.definition.name,
-                    items: list.items.map { ListItem(blocks: $0) },
-                    nestingLevel: min(max(list.sourceLevel + 1, 1), ListBlock.maxNestingLevel))
-
-                if list.level == 0 || open.isEmpty || open[open.count - 1].items.isEmpty {
-                    blocks.append(block)
-                    continue
-                }
-
-                // The nested list belongs to the last item of the list above.
-                let parent = open[open.count - 1]
-                parent.items[parent.items.count - 1].append(block)
-            }
-        }
     }
 }
