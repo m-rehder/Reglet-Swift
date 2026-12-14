@@ -1034,7 +1034,13 @@ extension CssChecks {
     /// a font (no "" key), so the footnote font must not be looked up at page start.
     func testClaimsPdfUA() throws {
         let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-        let options = HtmlPdfOptions(pdf: PdfWriteOptions(fonts: ["Times New Roman": RasterChecks().testTrueType()], pdfUA: true))
+        // XCTestCase on Linux has no init() (swift-corelibs-xctest), only init(name:testClosure:).
+        #if canImport(ObjectiveC)
+        let raster = RasterChecks()
+        #else
+        let raster = RasterChecks(name: "font", testClosure: { _ in })
+        #endif
+        let options = HtmlPdfOptions(pdf: PdfWriteOptions(fonts: ["Times New Roman": raster.testTrueType()], pdfUA: true))
         func warnings(_ result: WriteResult) -> [String] { result.warnings.map(\.message).filter { $0.hasPrefix("PDF/UA") } }
         func latin(_ pdf: [UInt8]) -> String { String(decoding: pdf, as: UTF8.self) }
 
