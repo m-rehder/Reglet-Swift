@@ -196,6 +196,9 @@ final class PdfStructureTree {
         order += 1
     }
 
+    /// Whether an image (a `Figure`) has no alternative text, which PDF/UA forbids.
+    var hasFigureWithoutAlt: Bool { elements.values.contains { $0.role == "Figure" && ($0.alt ?? "").isEmpty } }
+
     /// Writes structure elements, parent tree and root.
     func write() {
         for objectNumber in elementOrder {

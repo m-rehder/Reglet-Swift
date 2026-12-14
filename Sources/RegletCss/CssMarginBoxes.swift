@@ -18,7 +18,7 @@ final class CssMarginBoxes {
         var key: String { "\(name)\n\(context)\n\(declarations)\n\(text)" }
     }
 
-    private let setup: CssPage.Box
+    private let setup: CssPageSetup
     private let fonts: CssFonts
     private let warn: (String) -> Void
     private let isCancelled: () -> Bool
@@ -26,7 +26,7 @@ final class CssMarginBoxes {
     private var heights: [String: Double] = [:]
     private var laidOut: [String: [CssOperation]] = [:]
 
-    init(_ setup: CssPage.Box, _ fonts: CssFonts, warn: @escaping (String) -> Void, isCancelled: @escaping () -> Bool) {
+    init(_ setup: CssPageSetup, _ fonts: CssFonts, warn: @escaping (String) -> Void, isCancelled: @escaping () -> Bool) {
         self.setup = setup
         self.fonts = fonts
         self.warn = warn
@@ -34,13 +34,38 @@ final class CssMarginBoxes {
     }
 
     /// The drawings of the margin boxes of every page.
-    func draw(_ names: [String?]) throws -> [CssOperation] {
+    /// - Parameters:
+    ///   - names: The name of each page.
+    ///   - strings: The string-set assignments with their page and y on the paper.
+    ///   - pageBox: The paper and margins of each page.
+    func draw(_ names: [String?], _ strings: [(page: Int, y: Double, set: CssStringSet)], _ pageBox: (Int) -> CssPageBox) throws -> [CssOperation] {
         var result: [CssOperation] = []
         guard setup.rules.contains(where: { !$0.boxes.isEmpty }) else { return result }
-        let (width, height, top, right, bottom, left) = (setup.width, setup.height, setup.top, setup.right, setup.bottom, setup.left)
+        // Per page the assignments in document order; the entry value of a name is its last value on the pages before.
+        let byPage = Dictionary(grouping: strings, by: \.page)
+        var entry: [String: String] = [:]
         for page in 0..<names.count {
             if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
-            let boxes = self.boxes(page, names[page], names.count)
+            let paper = pageBox(page)
+            let (width, height, top, right, bottom, left) = (paper.width, paper.height, paper.top, paper.right, paper.bottom, paper.left)
+            let areaTop = top
+            let onPage = (byPage[page] ?? []).sorted { $0.set.order < $1.set.order }
+            var span: [String: (first: Int, last: Int)] = [:]
+            for (i, item) in onPage.enumerated() { span[item.set.name] = (span[item.set.name]?.first ?? i, i) }
+            let entered = entry
+            func string(_ name: String, _ policy: String) -> String {
+                let start = entered[name] ?? ""
+                guard let found = span[name] else { return start }
+                let first = onPage[found.first]
+                switch policy {
+                case "start": return first.y <= areaTop + 0.01 ? first.set.value : start
+                case "last": return onPage[found.last].set.value
+                case "first-except": return ""
+                default: return first.set.value
+                }
+            }
+            let boxes = self.boxes(page, names[page], names.count, string)
+            for item in onPage { entry[item.set.name] = item.set.value }
             if boxes.isEmpty { continue }
 
             var placed: [(box: Box, x: Double, y: Double, width: Double, height: Double)] = []
@@ -66,7 +91,7 @@ final class CssMarginBoxes {
             }
 
             for (box, x, y, w, h) in placed where w > 0 && h > 0 {
-                for var operation in try layOut(box, x, y, w, h) {
+                for var operation in try layOut(box, x, y, w, h, height) {
                     operation.page = page
                     result.append(operation)
                 }
@@ -76,7 +101,7 @@ final class CssMarginBoxes {
     }
 
     /// The generated margin boxes of a page: the declarations of the rules that apply, by specificity and then in document order.
-    private func boxes(_ page: Int, _ name: String?, _ pages: Int) -> [String: Box] {
+    private func boxes(_ page: Int, _ name: String?, _ pages: Int, _ strings: (String, String) -> String) -> [String: Box] {
         // A stable sort: equal specificities keep the document order.
         let rules = setup.rules.enumerated().filter { $0.element.matches(page, name) }
             .sorted { ($0.element.specificity, $0.offset) < ($1.element.specificity, $1.offset) }.map(\.element)
@@ -93,7 +118,7 @@ final class CssMarginBoxes {
         for box in order {
             let text = Self.cascade(declarations[box]!)
             let content = CssPage.declarations(text).last { $0.0 == "content" }?.1
-            if let content = self.content(content, page + 1, pages) {
+            if let content = self.content(content, page + 1, pages, strings) {
                 boxes[box] = Box(name: box, context: context, declarations: text, text: content)
             }
         }
@@ -116,9 +141,10 @@ final class CssMarginBoxes {
         return normal + important
     }
 
-    /// The text of a `content` value: strings, `counter(page)` and `counter(pages)` with a list style; nil when the box
-    /// is not generated (no value, `none`, `normal`).
-    func content(_ value: String?, _ page: Int, _ pages: Int) -> String? {
+    /// The text of a `content` value: strings, `counter(page)` and `counter(pages)` with a list style and
+    /// `string(name, first | start | last | first-except)` from `strings`; nil when the box is not generated (no value,
+    /// `none`, `normal`).
+    func content(_ value: String?, _ page: Int, _ pages: Int, _ strings: (String, String) -> String = { _, _ in "" }) -> String? {
         guard let value = value.map(CssValues.trim), !["", "none", "normal"].contains(value) else { return nil }
         let units = Array(value.utf16)
         var text: [UInt16] = []
@@ -142,8 +168,19 @@ final class CssMarginBoxes {
                     warn("HTML to PDF: counter(\(arguments[0])) in a margin box is not known and left out.")
                 }
                 i = close + 1
+            } else if units.count - i >= 7 && String(decoding: units[i..<(i + 7)], as: UTF16.self).lowercased() == "string(" {
+                let close = find(41, i) ?? units.count
+                let inner = String(decoding: units[(i + 7)..<close], as: UTF16.self)
+                let arguments = inner.split(separator: ",", omittingEmptySubsequences: false).map { CssValues.trim(String($0)) }
+                let policy = arguments.count > 1 ? arguments[1].lowercased() : "first"
+                if ["first", "start", "last", "first-except"].contains(policy) {
+                    text += strings(arguments[0], policy).utf16
+                } else {
+                    warn("HTML to PDF: string(\(inner)) in a margin box has an unknown keyword and is left out.")
+                }
+                i = close + 1
             } else {
-                // string(), attr(), counters() and the others: left out (shortcut: no running headers).
+                // attr(), counters() and the others: left out.
                 var end = units[i...].firstIndex { $0 == 32 || $0 == 34 || $0 == 39 } ?? units.count
                 if let open = find(40, i), open < end, let close = find(41, i), close >= end - 1 { end = close + 1 }
                 warn("HTML to PDF: \(String(decoding: units[i..<end], as: UTF16.self)) in the content of a margin box is not supported and left out.")
@@ -151,6 +188,87 @@ final class CssMarginBoxes {
             }
         }
         return String(decoding: text, as: UTF16.self)
+    }
+
+    /// The assignments of a `string-set` value (CSS GCPM §1.1): per name the strings, `content()` (the text of the
+    /// element, white space collapsed) and `attr()` joined. Other parts are reported and left out.
+    /// The longest value of a named string: a running header, not the text of a whole document drawn on every page.
+    private static let maxStringValue = 1000
+
+    static func stringSets(_ value: String, _ element: HtmlNode, _ warn: (String) -> Void) -> [(name: String, value: String)] {
+        var result: [(name: String, value: String)] = []
+        for assignment in topLevel(Array(value.utf16), 44) {
+            let parts = topLevel(assignment, 32)
+            guard let head = parts.first, CssPage.isName(String(decoding: head, as: UTF16.self).lowercased()) else {
+                warn("HTML to PDF: string-set: \(CssValues.trim(String(decoding: assignment, as: UTF16.self))) is not a valid assignment and left out.")
+                continue
+            }
+            var text: [UInt16] = []
+            for part in parts.dropFirst() {
+                if text.count >= Self.maxStringValue { break }
+                let string = String(decoding: part, as: UTF16.self)
+                let lower = string.lowercased().replacingOccurrences(of: " ", with: "")
+                if part[0] == 34 || part[0] == 39 {
+                    _ = Self.string(part, 0, &text)
+                } else if lower == "content()" || lower == "content(text)" {
+                    text += element.textContent().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").utf16
+                } else if lower.hasPrefix("attr("), lower.hasSuffix(")") {
+                    text += (element.attribute(CssValues.trim(String(decoding: part[5..<(part.count - 1)], as: UTF16.self))) ?? "").utf16
+                } else {
+                    // shortcut: content(before|after|marker|first-letter) and counters are not evaluated.
+                    warn("HTML to PDF: \(string) in string-set is not supported and left out.")
+                }
+            }
+            if text.count > Self.maxStringValue {
+                warn("HTML to PDF: the value of string-set \(String(decoding: head, as: UTF16.self)) is cut to \(Self.maxStringValue) characters.")
+                text.removeSubrange(Self.maxStringValue...)
+            }
+            result.append((String(decoding: head, as: UTF16.self), String(decoding: text, as: UTF16.self)))
+        }
+        return result
+    }
+
+    /// The parts of a value split at `separator` (a space splits at any white space) outside strings and parentheses,
+    /// trimmed, empty ones dropped.
+    private static func topLevel(_ value: [UInt16], _ separator: UInt16) -> [[UInt16]] {
+        func white(_ c: UInt16) -> Bool { c == 32 || c == 9 || c == 10 || c == 13 || c == 12 }
+        func trimmed(_ part: ArraySlice<UInt16>) -> [UInt16] {
+            var slice = part
+            while let first = slice.first, white(first) { slice = slice.dropFirst() }
+            while let last = slice.last, white(last) { slice = slice.dropLast() }
+            return Array(slice)
+        }
+        var parts: [[UInt16]] = []
+        var (start, depth) = (0, 0)
+        var quote: UInt16?
+        var i = 0
+        while i <= value.count {
+            let c = i < value.count ? value[i] : separator
+            if let open = quote {
+                if c == 92 {
+                    i += 1
+                } else if c == open {
+                    quote = nil
+                }
+                if i < value.count {
+                    i += 1
+                    continue
+                }
+            }
+            if (c == 34 || c == 39) && i < value.count {
+                quote = c
+            } else if c == 40 {
+                depth += 1
+            } else if c == 41 {
+                depth = max(0, depth - 1)
+            } else if (c == separator || (separator == 32 && white(c))) && depth == 0 || i == value.count {
+                let part = trimmed(value[start..<min(i, value.count)])
+                if !part.isEmpty { parts.append(part) }
+                start = i + 1
+            }
+            i += 1
+        }
+        return parts
     }
 
     /// A CSS string from its opening quote, its escapes resolved; returns the index after it.
@@ -276,14 +394,15 @@ final class CssMarginBoxes {
         return (block, block)
     }
 
-    private func newLayout(_ top: Double) -> CssLayout {
-        CssLayout(fonts, pageHeight: 1_000_000, top: top, paperHeight: setup.height, warn: warn, isCancelled: isCancelled)
+    private func newLayout(_ top: Double, _ paperHeight: Double) -> CssLayout {
+        CssLayout(fonts, pageBox: { _, _ in CssPageBox(width: 1, height: paperHeight, top: top, right: 0, bottom: paperHeight - top - 1_000_000, left: 0) },
+                  warn: warn, isCancelled: isCancelled)
     }
 
     /// The min-content and max-content widths of a margin box with its margins, borders and padding.
     private func intrinsic(_ box: Box) throws -> (min: Double, max: Double) {
         if let known = intrinsicWidths[box.key] { return known }
-        let widths = try newLayout(0).intrinsic(try build(box).box)
+        let widths = try newLayout(0, 0).intrinsic(try build(box).box)
         intrinsicWidths[box.key] = widths
         return widths
     }
@@ -292,15 +411,15 @@ final class CssMarginBoxes {
     private func height(_ box: Box, _ width: Double) throws -> Double {
         let key = "\(box.key)\n\(width)"
         if let known = heights[key] { return known }
-        let layout = newLayout(0)
+        let layout = newLayout(0, 0)
         try layout.layout(try build(box).root, left: 0, width: width)
         heights[key] = layout.height
         return layout.height
     }
 
     /// The drawings of a margin box in its place: its height filled, its content aligned by `vertical-align`.
-    private func layOut(_ box: Box, _ x: Double, _ y: Double, _ width: Double, _ height: Double) throws -> [CssOperation] {
-        let key = "\(box.key)\n\(x),\(y),\(width),\(height)"
+    private func layOut(_ box: Box, _ x: Double, _ y: Double, _ width: Double, _ height: Double, _ paperHeight: Double) throws -> [CssOperation] {
+        let key = "\(box.key)\n\(x),\(y),\(width),\(height),\(paperHeight)"
         if let known = laidOut[key] { return known }
         let keyword = CssPage.declarations(box.declarations).last { $0.0 == "vertical-align" }.map { CssValues.trim($0.1).lowercased() }
         let align = ["top", "middle", "bottom"].contains(keyword ?? "") ? keyword! : Self.defaults(box.name).verticalAlign
@@ -316,7 +435,7 @@ final class CssMarginBoxes {
         style.borderBox = false
         style.padding[0] = .points(style.padding[0].resolve(width) + offset)
         style.height = .points(max(0, inner - offset))
-        let layout = newLayout(y)
+        let layout = newLayout(y, paperHeight)
         try layout.layout(root, left: x, width: width)
         let operations = layout.operations.filter { $0.page == 0 }.map { operation in
             var wrapped = operation

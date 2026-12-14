@@ -756,10 +756,80 @@ extension CssChecks {
         // A named box that avoids breaks inside and moves to the next page keeps its name there.
         let moved = try texts(write("<style>\(margined) @page n { @top-center { content: 'named' } }</style><div style='height: 100pt'></div><div style='break-inside: avoid'><p style='page: n; height: 60pt'>x</p></div>").pdf)
         XCTAssertTrue(moved.count == 2 && moved[1].contains("named") && !moved[0].contains("named"), moved.joined(separator: " | "))
+    }
 
-        // A selector with size or margins is reported, not applied.
-        let (sized, result) = try write("<style>\(margined) @page :first { size: A4; margin: 0 }</style><p>x</p>")
-        XCTAssertTrue(try page(sized).image.width == 200 && result.warnings.contains { $0.message.contains("with a selector") }, "selector size reported")
+    func testSizesPages() throws {
+        let margined = Self.margined
+        let red = "background: #f00"
+        func redAt(_ pdf: [UInt8], _ number: Int, _ x: Int, _ y: Int) throws -> Bool { try page(pdf, number).isColor(x, y, 255, 0, 0) }
+        func wider(_ result: WriteResult) -> Bool { result.warnings.contains { $0.message.contains("wider or narrower") } }
+
+        // :first has its own paper and top margin; each page holds the height of its own page area (140pt, then 120pt each).
+        let (first, firstResult) = try write("<style>\(margined) @page :first { size: 300pt 200pt; margin-top: 20pt }</style><div style='height: 300pt; \(red)'></div>")
+        let one = try page(first)
+        let two = try page(first, 2)
+        XCTAssertTrue(one.image.width == 300 && one.image.height == 200 && two.image.width == 200, "paper per page")
+        XCTAssertTrue(try texts(first).count == 3 && redAt(first, 1, 45, 25) && !redAt(first, 1, 45, 15) && redAt(first, 1, 45, 155) && !redAt(first, 1, 45, 165)
+            && redAt(first, 2, 45, 45) && redAt(first, 2, 45, 155) && !redAt(first, 2, 45, 165) && redAt(first, 3, 45, 75) && !redAt(first, 3, 45, 85),
+            "page areas of their own height")
+        XCTAssertTrue(wider(firstResult), "another area width is reported")
+
+        // Mirrored margins: the flow keeps its width and moves to each page's left margin; nothing reported. The page
+        // background covers the whole paper all the same.
+        let (mirrored, mirroredResult) = try write("<style>\(margined) @page :right { margin: 40pt 20pt 40pt 60pt } @page :left { margin: 40pt 60pt 40pt 20pt }"
+            + " html { background: #00f } .bar { height: 10pt; \(red) }</style><div class='bar'></div><div class='bar' style='break-before: page'></div>")
+        XCTAssertTrue(try page(mirrored).isColor(5, 100, 0, 0, 255) && page(mirrored).isColor(195, 100, 0, 0, 255)
+            && page(mirrored, 2).isColor(5, 100, 0, 0, 255) && page(mirrored, 2).isColor(195, 100, 0, 0, 255), "background over the whole paper")
+        XCTAssertTrue(try redAt(mirrored, 1, 62, 45) && redAt(mirrored, 1, 178, 45) && !redAt(mirrored, 1, 58, 45) && !redAt(mirrored, 1, 182, 45), "right page: left margin 60pt")
+        XCTAssertTrue(try redAt(mirrored, 2, 22, 45) && redAt(mirrored, 2, 138, 45) && !redAt(mirrored, 2, 18, 45) && !redAt(mirrored, 2, 142, 45), "left page: left margin 20pt")
+        XCTAssertFalse(wider(mirroredResult), "same width, no warning")
+
+        // A named page has the paper of its rule, the page after it that of the rules without a name; the margin boxes follow the paper.
+        let named = try write("<style>\(margined) @page wide { size: 300pt 150pt } @page { @top-right-corner { content: ''; \(red) } } .w { page: wide }</style>"
+            + "<p>one</p><p class='w'>two</p><p>three</p>").pdf
+        XCTAssertTrue(try texts(named).count == 3 && page(named, 2).image.width == 300 && page(named, 2).image.height == 150 && page(named, 3).image.width == 200, "named paper")
+        XCTAssertTrue(try redAt(named, 1, 180, 20) && redAt(named, 2, 280, 20) && !redAt(named, 2, 180, 20) && redAt(named, 3, 180, 20), "margin boxes on each paper")
+
+        // A float that reaches onto the next page keeps that page's paper: the named page starts after it.
+        let floated = try write("<style>\(margined) @page wide { size: 300pt 150pt } .w { page: wide }</style>"
+            + "<div style='float: left; width: 10pt; height: 200pt; \(red)'></div><p>one</p><p class='w'>two</p>").pdf
+        let floatedTexts = try texts(floated)
+        XCTAssertTrue(try floatedTexts.count == 3 && page(floated, 2).image.width == 200 && redAt(floated, 2, 45, 45) && floatedTexts[2].contains("two")
+            && page(floated, 3).image.width == 300, floatedTexts.joined(separator: " | "))
+
+        // A named page of another width lays its content out in its own area; the page after it has the first width again.
+        let (wide, wideResult) = try write("<style>\(margined) @page wide { size: 300pt 200pt } .w { page: wide } .bar { height: 10pt; \(red) }</style>"
+            + "<div class='bar'></div><div class='w'><div class='bar'></div></div><div class='bar' style='break-before: page'></div>")
+        XCTAssertTrue(try texts(wide).count == 3 && redAt(wide, 1, 158, 45) && !redAt(wide, 1, 162, 45) && redAt(wide, 2, 258, 45) && !redAt(wide, 2, 262, 45)
+            && redAt(wide, 3, 158, 45) && !redAt(wide, 3, 162, 45), "each part in the width of its page")
+        XCTAssertFalse(wider(wideResult), "named width, no warning")
+
+        // A box around the split point comes in each part: its sides on every page, its top border on the first, its bottom border on the last.
+        let framed = try write("<style>\(margined) @page wide { size: 300pt 200pt } .w { page: wide; height: 20pt } section { border: 2pt solid #00f }</style>"
+            + "<section id='s'><p>one</p><div class='w'></div><p>three</p></section>").pdf
+        let framedPages = try (1...3).map { try page(framed, $0) }
+        func blueAt(_ number: Int, _ x: Int, _ y: Int) -> Bool { framedPages[number - 1].isColor(x, y, 0, 0, 255) }
+        func blueIn(_ number: Int, _ x: Int, _ from: Int, _ to: Int) -> Bool { (from..<to).contains { blueAt(number, x, $0) } }
+        XCTAssertTrue(try texts(framed).count == 3 && blueAt(1, 100, 41) && blueAt(1, 41, 60) && blueAt(1, 159, 60) && !blueIn(1, 100, 45, 160),
+                      "first part: top border, no bottom border")
+        XCTAssertTrue(blueAt(2, 41, 50) && blueAt(2, 259, 50) && !blueIn(2, 100, 40, 160), "middle part: sides in the wide area only")
+        XCTAssertTrue(blueAt(3, 41, 45) && blueAt(3, 159, 45) && !blueAt(3, 100, 41) && blueIn(3, 100, 45, 100) && !blueIn(3, 259, 40, 160), "last part: bottom border")
+
+        // An ancestor with its own page name: the wide part still takes the width of the wide page.
+        let (nested, nestedResult) = try write("<style>\(margined) @page wide { size: 300pt 200pt } .w { page: wide } .bar { height: 10pt; \(red) }</style>"
+            + "<div style='page: x'><div class='bar'></div><div class='w'><div class='bar'></div></div><div class='bar'></div></div>")
+        XCTAssertTrue(try texts(nested).count == 3 && redAt(nested, 2, 258, 45) && redAt(nested, 3, 158, 45) && !redAt(nested, 3, 162, 45) && !wider(nestedResult),
+                      "ancestor with a page name")
+
+        // A box split twice: its middle part starts at the top of its page too.
+        let twice = try write("<style>\(margined) @page wide { size: 300pt 200pt } .w { page: wide; height: 20pt } section { border: 2pt solid #00f } .m { margin-top: 20pt }</style>"
+            + "<section><p>a</p><div class='w'></div><p class='m'>b</p><div class='w'></div><p class='m'>c</p></section>").pdf
+        XCTAssertTrue(try texts(twice).count == 5 && page(twice, 3).isColor(41, 45, 0, 0, 255) && page(twice, 3).isColor(159, 45, 0, 0, 255), "middle part from the top of its page")
+
+        // A fixed box keeps its place to the top of each page's area.
+        let fixed = try write("<style>\(margined) @page :first { margin-top: 20pt } .f { position: fixed; top: 0; left: 0; width: 10pt; height: 10pt; \(red) }</style>"
+            + "<div class='f'></div><p>a</p><p style='break-before: page'>b</p>").pdf
+        XCTAssertTrue(try redAt(fixed, 1, 45, 25) && !redAt(fixed, 1, 45, 45) && redAt(fixed, 2, 45, 45) && !redAt(fixed, 2, 45, 25), "fixed box on pages with other margins")
     }
 
     func testResistsHostileMarginBoxes() throws {
@@ -903,6 +973,84 @@ extension CssChecks {
 
     private func occurrences(_ text: String, _ pattern: String) throws -> Int {
         try NSRegularExpression(pattern: pattern).numberOfMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+    }
+
+    /// Phase 11b: string-set on elements and string() in margin boxes (CSS GCPM §1).
+    func testRunsHeaders() throws {
+        let breakStyle = "style='break-before: page'"
+        func pages(_ css: String, _ body: String) throws -> [String] {
+            try texts(write("<style>\(Self.margined) h1, h2 { margin: 0; font-size: 10pt } \(css)</style>\(body)").pdf)
+        }
+
+        // content() of a heading; a page without an assignment takes the last value before it.
+        let chapters = try pages("h1 { string-set: chapter content() } @page { @top-center { content: 'H:' string(chapter) } }",
+                                 "<h1>Alpha</h1><p>a</p><p \(breakStyle)>b</p><h1 \(breakStyle)>Beta</h1>")
+        XCTAssertTrue(chapters.count == 3 && chapters[0].contains("H:Alpha") && chapters[1].contains("H:Alpha") && chapters[2].contains("H:Beta"),
+                      chapters.joined(separator: " | "))
+
+        // The four keywords: first, last, first-except and start (the first assignment only when it starts the page).
+        let policies = try pages("h2 { string-set: s content() } @page { @top-left { content: 'F:' string(s) } @top-right { content: 'L:' string(s, last) }"
+            + " @bottom-left { content: 'X:' string(s, first-except) } @bottom-right { content: 'S:' string(s, start) } }",
+            "<h2>One</h2><h2>Two</h2><p \(breakStyle)>b</p><p \(breakStyle)>c</p><h2>Three</h2>")
+        XCTAssertEqual(policies.count, 3, policies.joined(separator: " | "))
+        XCTAssertTrue(policies[0].contains("F:One") && policies[0].contains("L:Two") && !policies[0].contains("X:One") && !policies[0].contains("X:Two")
+            && policies[0].contains("S:One"), "page 1: " + policies[0])
+        XCTAssertTrue(policies[1].contains("F:Two") && policies[1].contains("X:Two") && policies[1].contains("S:Two"), "page 2: " + policies[1])
+        XCTAssertTrue(policies[2].contains("F:Three") && policies[2].contains("S:Two"), "page 3, not at its start: " + policies[2])
+
+        // Strings, attr() and content() joined; several names in one declaration; an inline element; document order of nested boxes.
+        let mixed = try pages("h1 { string-set: c 'Ch ' attr(data-n) ': ' content(), d 'D' } span { string-set: i content() } section { string-set: n 'Outer' } section h2 { string-set: n content() }"
+            + " @page { @top-left { content: string(c) '/' string(d) } @top-right { content: 'I:' string(i) } @bottom-left { content: 'N:' string(n) '+' string(n, last) } }",
+            "<h1 data-n='7'>Alpha</h1><p>x <span>Inl</span></p><section><h2>Inner</h2></section>")
+        XCTAssertTrue(mixed[0].contains("Ch 7: Alpha/D") && mixed[0].contains("I:Inl") && mixed[0].contains("N:Outer+Inner"), mixed[0])
+
+        // A box that moves to the next page takes its assignment along.
+        let moved = try pages("h2 { string-set: s content() } @page { @top-center { content: 'M:' string(s) } }",
+            "<div style='height: 100pt'></div><div style='break-inside: avoid'><h2>Moved</h2><div style='height: 50pt'></div></div>")
+        XCTAssertTrue(moved.count == 2 && !moved[0].contains("M:Moved") && moved[1].contains("M:Moved"), moved.joined(separator: " | "))
+
+        // start with the default margins of headings: the heading after a break, or first on the first page, starts its page.
+        let margined = try texts(write("<style>\(Self.margined) h1 { string-set: c content(); font-size: 10pt } @page { @top-center { content: 'S:' string(c, start) } }</style>"
+            + "<h1>A</h1><p>a</p><h1 \(breakStyle)>B</h1>").pdf)
+        XCTAssertTrue(margined.count == 2 && margined[0].contains("S:A") && margined[1].contains("S:B"), margined.joined(separator: " | "))
+
+        // A repeated table header does not assign again; a row's assignment goes with its first cell.
+        let rows = (1...30).map { "<tr><td class='s'>R\($0)</td></tr>" }.joined()
+        let table = try pages("th, td.s { string-set: c content() } tr.r { string-set: r 'Row ' content() } @page { @top-center { content: 'T:' string(c, last) '|' string(r) } }",
+            "<table><thead><tr><th>Head</th></tr></thead>\(rows)<tr class='r'><td>Z</td></tr></table>")
+        XCTAssertTrue(table.count > 2 && table.dropFirst().allSatisfy { !$0.contains("T:Head") } && table.last!.contains("|Row Z"), table.joined(separator: " | "))
+
+        // A hostile value is cut, not drawn whole on every page.
+        let huge = try write("<style>\(Self.margined) body { string-set: c \(String(repeating: "content() ", count: 10_000)) } @page { @top-center { content: string(c) } }</style><p>\(String(repeating: "x", count: 5000))</p>")
+        XCTAssertTrue(huge.result.warnings.contains { $0.message.contains("cut to 1000") }, "a long value is cut")
+
+        // What is not evaluated is reported.
+        let warnings = try write("<style>\(Self.margined) h1 { string-set: c content(before) } @page { @top-center { content: string(c, nonsense) } }</style><h1>x</h1>")
+            .result.warnings.map(\.message).joined(separator: " | ")
+        XCTAssertTrue(warnings.contains("content(before) in string-set") && warnings.contains("unknown keyword"), warnings)
+    }
+
+    /// Phase 11a: the PDF/UA claim of the PDF options reaches the CSS layout, with its checks. Only the CSS family has
+    /// a font (no "" key), so the footnote font must not be looked up at page start.
+    func testClaimsPdfUA() throws {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        let options = HtmlPdfOptions(pdf: PdfWriteOptions(fonts: ["Times New Roman": RasterChecks().testTrueType()], pdfUA: true))
+        func warnings(_ result: WriteResult) -> [String] { result.warnings.map(\.message).filter { $0.hasPrefix("PDF/UA") } }
+        func latin(_ pdf: [UInt8]) -> String { String(decoding: pdf, as: UTF8.self) }
+
+        let (pdf, result) = try write("<html lang='en'><template><title>T</title></template><svg><title>Icon</title></svg><math><title>M</title></math><title>Report</title><img alt='dot' src='\(png)'><img alt='' src='\(png)'>", options)
+        XCTAssertTrue(latin(pdf).contains("<pdfuaid:part>1</pdfuaid:part>"), "the CSS layout claims PDF/UA.")
+        XCTAssertTrue(latin(pdf).contains("(Report)"), "the title without <head> is the document title, not one of SVG, MathML or a template.")
+        XCTAssertEqual(warnings(result), [], "a title, language, alternative text and a decorative image give no warning.")
+        XCTAssertTrue(latin(try write("<body><img alt='x' src='\(png)'><title>Late</title></body>", options).pdf).contains("(Late)"), "a title in the body counts.")
+
+        // Without the fonts the standard fonts are drawn and the claim is left out.
+        let (standard, standardResult) = try write("<html lang='en'><title>T</title><p>Hello</p>", HtmlPdfOptions(pdf: PdfWriteOptions(pdfUA: true)))
+        XCTAssertTrue(!latin(standard).contains("pdfuaid") && warnings(standardResult).contains { $0.contains("does not claim PDF/UA") }, "standard fonts: no claim, a warning.")
+
+        let missing = warnings(try write("<img src='\(png)'>", options).result)
+        XCTAssertTrue(missing.contains { $0.contains("no title") } && missing.contains { $0.contains("no language") }
+            && missing.contains { $0.contains("alternative text") }, "a missing title, language and alt are reported: \(missing)")
     }
 
     func testTagsThePdf() throws {

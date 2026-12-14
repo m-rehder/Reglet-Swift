@@ -205,6 +205,8 @@ public enum PdfPageOperations {
         var infoObject: Int?
         var metadataObject: Int?
         var outputIntents: PdfValue?
+        // The copied pages lose the structure tree, so a PDF/UA claim of the metadata goes.
+        var dropsUaClaim = false
         if let source = metadataSource {
             if case let .reference(number)? = source.trailer["Info"] { infoObject = try job.copyReference(source, number) }
             if let sourceCatalog = try source.dictionary(source.trailer["Root"]),
@@ -216,6 +218,7 @@ public enum PdfPageOperations {
                 if part != nil { for document in documents where try PdfAIdentity.part(document.file) != part { samePart = false } }
                 if part == nil || samePart {
                     metadataObject = try job.copyReference(source, number)
+                    dropsUaClaim = try PdfAIdentity.claimsPdfUA(source)
                     if part != nil, let intents = sourceCatalog["OutputIntents"] { outputIntents = try job.remap(source, intents) }
                 }
             }
@@ -247,7 +250,11 @@ public enum PdfPageOperations {
                 entries["Parent"] = .reference(pagesObject)
                 remapped = .dictionary(PdfDictionary(entries))
             }
-            if case let .stream(stream) = remapped {
+            if case let .stream(stream) = remapped, dropsUaClaim, newNumber == metadataObject, case let .stream(original) = value {
+                // Written decoded, so a compressed XMP loses its claim too.
+                let entries = stream.dictionary.entries.filter { $0.key != "Filter" && $0.key != "DecodeParms" }
+                writer.writeStreamObject(newNumber, PdfAIdentity.withoutPdfUA(try file.decodeStream(original)), serializeDictionary(PdfDictionary(entries)))
+            } else if case let .stream(stream) = remapped {
                 writer.writeStreamObject(newNumber, stream.raw, serializeDictionary(stream.dictionary))
             } else {
                 writer.writeObject(newNumber) { writeValue($0, remapped) }

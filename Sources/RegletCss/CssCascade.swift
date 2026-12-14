@@ -396,6 +396,8 @@ enum CssCascade {
             if ["static", "relative", "absolute", "fixed", "sticky"].contains(keyword) { style.position = keyword }
         case "top", "right", "bottom", "left":
             if let inset = length(keyword), !inset.isNone { style.inset[side("-" + property)] = inset }
+        case "string-set":
+            style.stringSet = keyword == "none" ? nil : text
         case "page":
             if keyword == "auto" {
                 style.page = nil
@@ -448,6 +450,7 @@ enum CssCascade {
         case "z-index": style.zIndex = source.zIndex
         case "clear": style.clear = source.clear
         case "page": style.page = source.page
+        case "string-set": style.stringSet = source.stringSet
         case "overflow", "overflow-x", "overflow-y": style.overflow = source.overflow
         case "visibility": style.hidden = source.hidden
         case "text-transform": style.textTransform = source.textTransform

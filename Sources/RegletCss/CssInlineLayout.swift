@@ -16,6 +16,8 @@ enum CssAtomKind {
 
 /// The smallest piece of a line: a word, a space, an image, an anchor, an inside list bullet, a break, a float or an inline-block.
 final class CssAtom {
+    /// The `string-set` assignment of an anchor atom (its text is then the string's name).
+    var set: CssStringSet?
     let kind: CssAtomKind
     let style: CssStyle
     let span: CssSpan?
@@ -90,7 +92,9 @@ final class CssInlineLayout {
     private static let bulletSize = 0.35
 
     private let fonts: CssFonts
-    private let pageHeight: Double
+
+    /// The height of the page area being filled (set by the block layout).
+    var pageHeight: () -> Double = { 0 }
 
     /// The outer width and height of an inline-block on a line of the given width, and its baseline below its top (set by the block layout).
     var inlineBlockSize: ((CssBlock, Double) throws -> (width: Double, height: Double, ascent: Double))?
@@ -98,9 +102,8 @@ final class CssInlineLayout {
     /// The narrowest and widest outer width of a float or inline-block (set by the block layout).
     var outerIntrinsic: ((CssBlock) throws -> (min: Double, max: Double))?
 
-    init(_ fonts: CssFonts, _ pageHeight: Double) {
+    init(_ fonts: CssFonts) {
         self.fonts = fonts
-        self.pageHeight = pageHeight
     }
 
     /// Whether the content holds a float, which needs the lines broken one by one beside it.
@@ -327,10 +330,12 @@ final class CssInlineLayout {
                         bottom: blockHeight - blockAscent - style.baselineShift, box: box, containing: width))
                 }
                 afterSpace = false
-            case let .anchor(name, style, span):
-                atoms.append(CssAtom(.anchor, style, span: span, text: name))
+            case let .anchor(name, style, span, set):
+                let atom = CssAtom(.anchor, style, span: span, text: name)
+                atom.set = set
+                atoms.append(atom)
             case let .image(image, style, span):
-                let (imageWidth, imageHeight) = CssImageSize.resolve(image, style, width, pageHeight)
+                let (imageWidth, imageHeight) = CssImageSize.resolve(image, style, width, pageHeight())
                 atoms.append(CssAtom(
                     .image, style, span: span, width: imageWidth, top: imageHeight + style.baselineShift,
                     bottom: -style.baselineShift, image: image, imageHeight: imageHeight))

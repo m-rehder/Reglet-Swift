@@ -50,6 +50,11 @@ public struct PdfWriteOptions {
     public var pageTemplate: PageTemplate?
     /// Desired PDF/A conformance (phase R). Default: `.none`.
     public var pdfA: PdfAConformance
+    /// Claims PDF/UA-1 (ISO 14289-1) in the XMP metadata, which needs every font embedded: give the fonts in
+    /// `fontCollection` or `fonts`. Text in a standard font (Helvetica, Times, Courier), which cannot be embedded,
+    /// leaves the claim out with a warning. Warns about a missing title or language and images without alternative
+    /// text. Default: `false`.
+    public var pdfUA: Bool
     /// Optional attachments (phase R, R03). Require PDF/A-3 (or no PDF/A); with
     /// PDF/A-2 the writer raises an `invalidArgument` error.
     public var attachments: [PdfAttachment]?
@@ -88,6 +93,7 @@ public struct PdfWriteOptions {
         fontCollection: FontCollection? = nil,
         pageTemplate: PageTemplate? = nil,
         pdfA: PdfAConformance = .none,
+        pdfUA: Bool = false,
         attachments: [PdfAttachment]? = nil,
         iccProfile: [UInt8]? = nil,
         encryption: PdfEncryptionOptions? = nil,
@@ -102,6 +108,7 @@ public struct PdfWriteOptions {
         self.fontCollection = fontCollection
         self.pageTemplate = pageTemplate
         self.pdfA = pdfA
+        self.pdfUA = pdfUA
         self.attachments = attachments
         self.iccProfile = iccProfile
         self.encryption = encryption

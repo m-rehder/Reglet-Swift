@@ -59,34 +59,69 @@ public enum HtmlPdfWriter {
         return WriteResult(warnings: warnings.map(WriteWarning.init) + result.warnings, metrics: result.metrics)
     }
 
+    // The parts a box tree is split into for pages of another width at most; the pages after keep the width (reported).
+    private static let maxSplits = 100
+
     /// The laid out pages as a canvas.
     static func layout(_ html: String, _ options: HtmlPdfOptions, _ warn: @escaping (String) -> Void, _ isCancelled: @escaping () -> Bool) throws -> PdfCanvas {
         let root = normalize(try HtmlParser.parse(html))
         try HtmlStylesheet.apply(root, warn: { warn($0.replacingOccurrences(of: "HTML: ", with: "HTML to PDF: ")) }, isCancelled: isCancelled)
-        let box = CssPage.read(root, options.pageSize, options.margins, warn)
+        let setup = CssPage.read(root, options.pageSize, options.margins, warn)
 
         let canvas = try PdfCanvas(options: options.pdf)
         let fonts = CssFonts(canvas, options.pdf.fontCollection)
         let builder = CssBoxBuilder(warn: warn, isCancelled: isCancelled)
         let boxes = try builder.build(root)
-        let layout = CssLayout(fonts, pageHeight: box.height - box.top - box.bottom, top: box.top, paperHeight: box.height,
-                               warn: warn, isCancelled: isCancelled)
-        try layout.layout(boxes, left: box.left, width: box.width - box.left - box.right)
+        // The flow has the width of the first page's area, placed at each page's left margin. A named page of another area
+        // width starts a part of the box tree laid out again in that width (step 11c); other pages of another width (a
+        // :left page narrower than a :right one) keep the width of the part they are in.
+        let first = setup.box(0, CssLayout.startName(boxes))
+        var layout = CssLayout(fonts, pageBox: setup.box, warn: warn, isCancelled: isCancelled)
+        try layout.layout(boxes, left: first.left, width: first.areaWidth)
+        var splits: [(box: CssBlock, name: String?)] = []
+        var width = first.areaWidth
+        for (box, name, areaWidth) in layout.nameChanges where abs(areaWidth - width) > 0.01 && splits.count < maxSplits {
+            splits.append((box, name))
+            width = areaWidth
+        }
+        if !splits.isEmpty {
+            layout = CssLayout(fonts, pageBox: setup.box, warn: warn, isCancelled: isCancelled)
+            try layout.layout(CssSegments.split(boxes, splits), left: first.left, width: first.areaWidth)
+        }
         if let background = builder.rootStyle?.background ?? builder.bodyStyle?.background {
-            layout.paintCanvas(background, paperWidth: box.width)
+            layout.paintCanvas(background)
         }
 
         // The language of the document (the tagged PDF's /Lang) from <html lang>.
         let language = root.children.first { $0.name == "html" }?.attribute("lang").map(CssValues.trim)
         canvas.metadata = DocumentMetadata(title: title(root), language: language?.isEmpty == false ? language : nil)
-        let size = try PageSize(width: Length(points: box.width), height: Length(points: box.height))
-        let pages = (0..<layout.pageCount).map { _ in canvas.addPage(size) }
-        let marginBoxes = try CssMarginBoxes(box, fonts, warn: warn, isCancelled: isCancelled).draw(layout.namesOfPages())
-        for operation in layout.operations + marginBoxes { operation.draw(pages[operation.page]) }
+        var pages: [PdfCanvasPage] = []
+        var shifts: [Double] = []
+        for i in 0..<layout.pageCount {
+            let paper = layout.pageBox(i)
+            let flow = layout.flow(i)
+            pages.append(canvas.addPage(try PageSize(width: Length(points: paper.width), height: Length(points: paper.height))))
+            shifts.append(paper.left - flow.left)
+            if abs(paper.areaWidth - flow.width) > 0.01 {
+                warn("HTML to PDF: a page whose area is wider or narrower than the page its content starts on is laid out at the width of that page.")
+            }
+        }
+        for operation in layout.operations {
+            let (page, shift) = (pages[operation.page], shifts[operation.page])
+            if shift == 0 {
+                operation.draw(page)
+            } else {
+                page.layoutBeginTranslation(dx: shift, dy: 0)
+                operation.draw(page)
+                page.layoutEndTranslation()
+            }
+        }
+        let marginBoxes = try CssMarginBoxes(setup, fonts, warn: warn, isCancelled: isCancelled).draw(layout.namesOfPages(), layout.strings, layout.pageBox)
+        for operation in marginBoxes { operation.draw(pages[operation.page]) }
 
         // As in a browser, a link to an id goes to the first element that has it.
         var named = Set<String>()
-        for (page, name, y) in layout.bookmarks where named.insert(name).inserted {
+        for (page, name, y) in layout.destinations where named.insert(name).inserted {
             pages[page].layoutBookmark(name, y: y)
         }
         return canvas
@@ -136,8 +171,9 @@ public enum HtmlPdfWriter {
                 let title = node.textContent().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
                 return title.isEmpty ? nil : title
             }
-            if node.name == "body" { continue }
-            for child in node.children where !child.isText { stack.append(child) }
+            // The first title in tree order, also one the parser put into the body; titles of SVG, MathML and templates are no document title.
+            if node.name == "svg" || node.name == "math" || node.name == "template" { continue }
+            for child in node.children.reversed() where !child.isText { stack.append(child) }
         }
         return nil
     }

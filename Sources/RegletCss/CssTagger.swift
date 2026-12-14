@@ -93,7 +93,7 @@ final class CssTagger {
 
     private static func span(_ inline: CssInline) -> CssSpan?? {
         switch inline {
-        case let .text(_, _, span), let .lineBreak(_, span), let .anchor(_, _, span), let .image(_, _, span),
+        case let .text(_, _, span), let .lineBreak(_, span), let .anchor(_, _, span, _), let .image(_, _, span),
              let .floating(_, _, span), let .inlineBlock(_, _, span), let .outOfFlow(_, _, span):
             return span
         }

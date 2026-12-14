@@ -88,7 +88,7 @@ public enum PdfRewriter {
                 }
                 if let metadata, oldNumber == xmpOldNumber {
                     writer.writeStreamObject(
-                        newNumber, PdfDocumentBuilder.buildXmp(metadata, try PdfAIdentity.conformance(file)),
+                        newNumber, PdfDocumentBuilder.buildXmp(metadata, try PdfAIdentity.conformance(file), try PdfAIdentity.claimsPdfUA(file)),
                         "/Type /Metadata /Subtype /XML")
                     continue
                 }

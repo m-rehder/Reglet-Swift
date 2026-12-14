@@ -22,8 +22,20 @@ final class CssBlock {
     var tag: PdfTag?
     /// For each of its inlines: the element its content is tagged with (nil for an artifact) and its place in the document.
     var inlineTags: [(tag: PdfTag?, key: Int64)] = []
+    /// Its `string-set` assignments, recorded where the box starts; nil without any.
+    var strings: [CssStringSet]?
+    /// The second part of a box split over a change of page width (step 11c): without a top edge, it still keeps its
+    /// children's margins inside.
+    var continued = false
 
     init(_ style: CssStyle) { self.style = style }
+}
+
+/// A `string-set` assignment (CSS GCPM §1.1): the string's name, its value and its place in document order.
+struct CssStringSet {
+    let name: String
+    let value: String
+    let order: Int
 }
 
 /// A table: its captions, columns and row groups, in the order of the source (CSS 2.1 §17.2).
@@ -97,8 +109,8 @@ final class CssSpan {
 enum CssInline {
     case text(String, CssStyle, CssSpan?)
     case lineBreak(CssStyle, CssSpan?)
-    /// A named destination inside the text (an inline element with an `id`).
-    case anchor(String, CssStyle, CssSpan?)
+    /// A named destination inside the text (an inline element with an `id`), or a `string-set` assignment when its set is given.
+    case anchor(String, CssStyle, CssSpan?, CssStringSet?)
     case image(CssImage, CssStyle, CssSpan?)
     /// A float, standing in the inline content where it appears (CSS 2.1 §9.5.1 places it from that line).
     case floating(CssBlock, CssStyle, CssSpan?)
@@ -158,12 +170,24 @@ final class CssBoxBuilder {
         if boxes & 1023 == 0 && isCancelled() { throw RegletError.write("The write operation was cancelled.") }
     }
 
+    private var assignments = 0
+
+    /// The `string-set` assignments of an element in document order, nil without any.
+    private func strings(_ element: HtmlNode, _ style: CssStyle) -> [CssStringSet]? {
+        guard let value = style.stringSet else { return nil }
+        return CssMarginBoxes.stringSets(value, element, warn).map { set in
+            defer { assignments += 1 }
+            return CssStringSet(name: set.name, value: set.value, order: assignments)
+        }
+    }
+
     private func buildBlock(_ element: HtmlNode, _ style: CssStyle, _ depth: Int, _ marker: CssMarker?) throws -> CssBlock {
         try count()
         let block = CssBlock(style)
         block.id = element.attribute("id")
         block.element = element.name
         block.marker = marker
+        block.strings = strings(element, style)
         var inlines: [CssInline] = []
         var ordinal = element.name == "ol" ? (Self.integer(element.attribute("start")).map { $0 - 1 } ?? 0) : 0
         for child in element.children {
@@ -246,6 +270,7 @@ final class CssBoxBuilder {
                     box.image = image
                     box.id = node.attribute("id")
                     box.element = "img"
+                    box.strings = strings(node, style)
                     block.children.append(box)
                 }
             } else if let alt = node.attribute("alt"), !alt.isEmpty {
@@ -288,9 +313,12 @@ final class CssBoxBuilder {
         let link = name == "a" ? Self.link(node.attribute("href")) : nil
         let inner = CssSpan(style, link, span)
         if let id = node.attribute("id"), !id.isEmpty {
-            inlines.append(.anchor(id, style, inner))
+            inlines.append(.anchor(id, style, inner, nil))
         } else if name == "a", let anchor = node.attribute("name"), !anchor.isEmpty {
-            inlines.append(.anchor(anchor, style, inner))
+            inlines.append(.anchor(anchor, style, inner, nil))
+        }
+        for set in strings(node, style) ?? [] {
+            inlines.append(.anchor(set.name, style, inner, set))
         }
         for child in node.children {
             ordinal = try walk(child, style, inner, block, &inlines, depth + 1, ordinal)
@@ -307,6 +335,7 @@ final class CssBoxBuilder {
             box.image = image
             box.id = node.attribute("id")
             box.element = "img"
+            box.strings = strings(node, style)
             return box
         }
         if style.display == .table {
@@ -336,6 +365,7 @@ final class CssBoxBuilder {
         box.table = table
         box.id = element.attribute("id")
         box.element = element.name
+        box.strings = strings(element, style)
         var implicitGroup: CssRowGroup?
         var openRow: CssRow?
         let cells = CellRun(self, depth)
@@ -431,6 +461,8 @@ final class CssBoxBuilder {
     private func buildGroup(_ element: HtmlNode, _ style: CssStyle, _ depth: Int) throws -> CssRowGroup {
         try count()
         let group = CssRowGroup(style, style.display)
+        // shortcut: a row group's assignments are not taken; put them on its first row.
+        if style.stringSet != nil { warn("HTML to PDF: string-set on a row group is not applied.") }
         var openRow: CssRow?
         let cells = CellRun(self, depth)
         for child in Self.parts(element) {
@@ -459,6 +491,7 @@ final class CssBoxBuilder {
     private func buildRow(_ element: HtmlNode, _ style: CssStyle, _ depth: Int) throws -> CssRow {
         try count()
         let row = CssRow(style)
+        let rowStrings = strings(element, style)
         let cells = CellRun(self, depth)
         for child in Self.parts(element) {
             if child.isText {
@@ -476,6 +509,8 @@ final class CssBoxBuilder {
             }
         }
         try cells.close()
+        // A row's assignments go with its first cell, where the row starts.
+        if let rowStrings, let first = row.cells.first?.block { first.strings = rowStrings + (first.strings ?? []) }
         return row
     }
 

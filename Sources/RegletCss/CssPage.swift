@@ -17,6 +17,8 @@ struct CssPageRule {
     var context = ""
     /// The declarations of its margin boxes by name (`top-center` and the others).
     var boxes: [String: String] = [:]
+    /// Its `size` and `margin` declarations in order.
+    var pageBox: [(String, String)] = []
 
     /// The specificity of §3.4: a page name over pseudo-classes, :first and :blank over :left and :right.
     var specificity: Int { (name == nil ? 0 : 100) + (first ? 10 : 0) + (blank ? 10 : 0) + (side != 0 ? 1 : 0) }
@@ -27,18 +29,87 @@ struct CssPageRule {
     }
 }
 
-/// The page box (CSS Paged Media), as .NET `CssPage`: `size` and `margin` of the `@page` rules without a selector in
-/// the document's style sheets for print (step 10a), and every rule with its selector and margin boxes (step 10e).
-enum CssPage {
-    struct Box {
-        var width: Double
-        var height: Double
-        var top: Double
-        var right: Double
-        var bottom: Double
-        var left: Double
-        var rules: [CssPageRule] = []
+/// The paper of a page and its margins in points, as .NET `CssPageBox`.
+struct CssPageBox: Equatable {
+    var width: Double
+    var height: Double
+    var top: Double
+    var right: Double
+    var bottom: Double
+    var left: Double
+
+    var areaWidth: Double { width - left - right }
+    var areaHeight: Double { height - top - bottom }
+}
+
+/// The paper and margins of the options, and the `@page` rules in document order, as .NET `CssPageSetup`.
+final class CssPageSetup {
+    let rules: [CssPageRule]
+    private let initial: CssPageBox
+    private struct Key: Hashable { let first: Bool, right: Bool, name: String? }
+    private var boxes: [Key: CssPageBox] = [:]
+
+    init(_ initial: CssPageBox, _ rules: [CssPageRule]) {
+        self.initial = initial
+        self.rules = rules
     }
+
+    /// The paper and margins of the page at `index` named `name`: `size` and `margin` of the rules that apply, by
+    /// specificity and then in document order (§3.4); the page area keeps at least an inch in each direction.
+    func box(_ index: Int, _ name: String?) -> CssPageBox {
+        let key = Key(first: index == 0, right: index % 2 == 0, name: name)
+        if let known = boxes[key] { return known }
+        var (width, height) = (initial.width, initial.height)
+        var sides = [initial.top, initial.right, initial.bottom, initial.left]
+        // Margins are kept as written and resolved against the width the page ends with.
+        var words: [String?] = [nil, nil, nil, nil]
+        let applying = rules.enumerated().filter { !$0.element.pageBox.isEmpty && $0.element.matches(index, name) }
+            .sorted { ($0.element.specificity, $0.offset) < ($1.element.specificity, $1.offset) }.map(\.element)
+        for rule in applying {
+            for (property, value) in rule.pageBox {
+                let parts = CssValues.words(value.lowercased())
+                switch property {
+                case "size":
+                    (width, height) = CssPage.size(parts, width, height)
+                case "margin" where (1...4).contains(parts.count) && parts.allSatisfy({ CssPage.length($0, 0) != nil }):
+                    switch parts.count {
+                    case 1: words = [parts[0], parts[0], parts[0], parts[0]]
+                    case 2: words = [parts[0], parts[1], parts[0], parts[1]]
+                    case 3: words = [parts[0], parts[1], parts[2], parts[1]]
+                    default: words = parts
+                    }
+                case "margin-top", "margin-right", "margin-bottom", "margin-left":
+                    if parts.count == 1, CssPage.length(parts[0], 0) != nil {
+                        words[["margin-top": 0, "margin-right": 1, "margin-bottom": 2][property] ?? 3] = parts[0]
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        width = min(max(width, 72), 14_400)
+        height = min(max(height, 72), 14_400)
+        for i in 0..<4 {
+            if let word = words[i] { sides[i] = CssPage.length(word, width)! }
+        }
+        if sides[1] + sides[3] > width - 72 {
+            sides[1] = (width - 72) / 2
+            sides[3] = sides[1]
+        }
+        if sides[0] + sides[2] > height - 72 {
+            sides[0] = (height - 72) / 2
+            sides[2] = sides[0]
+        }
+        let box = CssPageBox(width: width, height: height, top: sides[0], right: sides[1], bottom: sides[2], left: sides[3])
+        boxes[key] = box
+        return box
+    }
+}
+
+/// The page box (CSS Paged Media), as .NET `CssPage`: the `@page` rules of the document's style sheets for print with
+/// their selectors, `size` and `margin` (steps 10a and 11c) and margin boxes (step 10e).
+enum CssPage {
 
     /// The names of the sixteen margin boxes (§5.2).
     static let marginBoxes: [String] = [
@@ -71,15 +142,8 @@ enum CssPage {
         return result
     }
 
-    private static func isPageBox(_ property: String) -> Bool {
-        ["size", "marks", "bleed", "page-orientation"].contains(property) || property.hasPrefix("margin")
-    }
-
-    /// The paper and its margins: `size` and `margins` unless an `@page` rule without a selector sets them.
-    static func read(_ root: HtmlNode, _ size: PageSize, _ margins: PageMargins, _ warn: (String) -> Void) -> Box {
-        var width = size.width.points
-        var height = size.height.points
-        var sides = [margins.top.points, margins.right.points, margins.bottom.points, margins.left.points]
+    /// The `@page` rules, the paper and margins of the pages coming from them and from `size` and `margins`.
+    static func read(_ root: HtmlNode, _ size: PageSize, _ margins: PageMargins, _ warn: (String) -> Void) -> CssPageSetup {
         var rules: [CssPageRule] = []
         for (selectors, body, boxes) in self.rules(root, warn) {
             let declarations = self.declarations(body)
@@ -91,64 +155,26 @@ enum CssPage {
             if declarations.contains(where: { $0.0.hasPrefix("background") }) {
                 warn("HTML to PDF: the background of @page is not drawn.")
             }
+            let pageBox = declarations.filter { $0.0 == "size" || $0.0.hasPrefix("margin") }
             for selector in selectors {
                 var rule = selector
                 rule.context = context
                 rule.boxes = boxes
+                rule.pageBox = pageBox
                 rules.append(rule)
             }
-            if selectors.contains(where: { $0.name != nil || $0.first || $0.side != 0 || $0.blank }) {
-                // shortcut: every page has the size and margins of the rules without a selector, the flow keeps one page area.
-                if declarations.contains(where: { isPageBox($0.0) }) {
-                    warn("HTML to PDF: size and margins of an @page rule with a selector are not applied; every page takes those of @page.")
-                }
-                continue
-            }
-            for (property, value) in declarations {
-                let words = CssValues.words(value.lowercased())
-                switch property {
-                case "size":
-                    (width, height) = self.size(words, width, height)
-                case "margin" where (1...4).contains(words.count):
-                    let lengths = words.map { length($0, width) }
-                    guard lengths.allSatisfy({ $0 != nil }) else { break }
-                    let v = lengths.map { $0! }
-                    switch v.count {
-                    case 1: sides = [v[0], v[0], v[0], v[0]]
-                    case 2: sides = [v[0], v[1], v[0], v[1]]
-                    case 3: sides = [v[0], v[1], v[2], v[1]]
-                    default: sides = v
-                    }
-                case "margin-top", "margin-right", "margin-bottom", "margin-left":
-                    if words.count == 1, let margin = length(words[0], width) {
-                        sides[["margin-top": 0, "margin-right": 1, "margin-bottom": 2][property] ?? 3] = margin
-                    }
-                default:
-                    break
-                }
-            }
         }
-
-        // The page area keeps at least an inch in each direction.
-        width = min(max(width, 72), 14_400)
-        height = min(max(height, 72), 14_400)
-        if sides[1] + sides[3] > width - 72 {
-            sides[1] = (width - 72) / 2
-            sides[3] = sides[1]
-        }
-        if sides[0] + sides[2] > height - 72 {
-            sides[0] = (height - 72) / 2
-            sides[2] = sides[0]
-        }
-        return Box(width: width, height: height, top: sides[0], right: sides[1], bottom: sides[2], left: sides[3], rules: rules)
+        let initial = CssPageBox(width: size.width.points, height: size.height.points, top: margins.top.points,
+                                 right: margins.right.points, bottom: margins.bottom.points, left: margins.left.points)
+        return CssPageSetup(initial, rules)
     }
 
-    private static func length(_ word: String, _ reference: Double) -> Double? {
+    static func length(_ word: String, _ reference: Double) -> Double? {
         guard let length = CssValues.length(word, 12, 12), !length.isAuto, !length.isNone, length.value >= 0 else { return nil }
         return length.resolve(reference)
     }
 
-    private static func size(_ words: [String], _ width: Double, _ height: Double) -> (Double, Double) {
+    static func size(_ words: [String], _ width: Double, _ height: Double) -> (Double, Double) {
         var words = words
         var (width, height) = (width, height)
         let landscape = remove(&words, "landscape")

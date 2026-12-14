@@ -27,7 +27,7 @@ final class CssSlot {
 }
 
 /// The block layout of step 10a (CSS 2.1 §8, §9.4.1, §10.3.3, §10.6.3, §13.3), as .NET `CssLayout`: boxes stacked in
-/// one flow whose y runs through the pages, each page holding `pageHeight` of it. Margins collapse (siblings, parent and
+/// one flow whose y runs through the pages, each page holding the height of its page area (step 11c: per page, from its `@page` rules). Margins collapse (siblings, parent and
 /// first or last child, empty boxes); a margin that reaches over a page break is cut there; forced breaks,
 /// `break-inside: avoid`, orphans and widows move content to the next page. Backgrounds and borders are drawn on every
 /// page a box covers, its top border on the first and its bottom border on the last.
@@ -41,9 +41,10 @@ final class CssLayout {
 
     private let fonts: CssFonts
     private let inline: CssInlineLayout
-    private let pageHeight: Double
-    private let top: Double
-    private let paperHeight: Double
+    private let pageBoxOf: (Int, String?) -> CssPageBox
+    // The pages laid out so far: where each starts in the flow and its paper. Only added, or the last one replaced when
+    // a named box starts it (the pages after it are then dropped and come again with the new name).
+    private var pages: [(start: Double, box: CssPageBox)] = []
     private let warn: (String) -> Void
     private let isCancelled: () -> Bool
     // CSS 2.1 Appendix E without positioned boxes: the page background, then the backgrounds and borders of all blocks
@@ -51,7 +52,17 @@ final class CssLayout {
     private var canvas: [CssOperation] = []
     private var backgrounds: [CssSlot] = []
     private var content: [CssOperation] = []
-    private(set) var bookmarks: [(page: Int, name: String, y: Double)] = []
+    // Named places: the destinations of ids (set nil) and the string-set assignments (CSS GCPM §1.1), in layout order.
+    private var bookmarks: [(page: Int, name: String, y: Double, set: CssStringSet?)] = []
+
+    /// The named destinations of ids: page, name and y on the paper.
+    var destinations: [(page: Int, name: String, y: Double)] { bookmarks.filter { $0.set == nil }.map { ($0.page, $0.name, $0.y) } }
+
+    /// The string-set assignments with their page and y on the paper.
+    var strings: [(page: Int, y: Double, set: CssStringSet)] { bookmarks.compactMap { place in place.set.map { (place.page, place.y, $0) } } }
+
+    /// The paper and margins of a laid out page.
+    func pageBox(_ page: Int) -> CssPageBox { pageAt(page).box }
     private var waiting: [Frame] = []
     private var y = 0.0
     private var positive = 0.0
@@ -100,13 +111,17 @@ final class CssLayout {
         let pageNames: Int
         let lastName: (page: Int, name: String?)
         let flowName: String?
+        let currentPage: Int
+        let current: (start: Double, box: CssPageBox)
+        let nameChanges: Int
     }
 
     private func save() -> Snapshot {
         Snapshot(
             backgrounds: backgrounds.count, content: content.count, bookmarks: bookmarks.count, page: lastPage, markers: markers,
             inside: insideMarker, floats: floats.boxes.count, container: containers.last, pending: containers.last?.pending.count ?? 0,
-            fixed: fixedBoxes.pending.count, pageNames: pageNames.count, lastName: pageNames.last ?? (0, nil), flowName: flowName)
+            fixed: fixedBoxes.pending.count, pageNames: pageNames.count, lastName: pageNames.last ?? (0, nil), flowName: flowName,
+            currentPage: page(y), current: pageAt(page(y)), nameChanges: nameChanges.count)
     }
 
     private func restore(_ snapshot: Snapshot) {
@@ -125,19 +140,22 @@ final class CssLayout {
         pageNames.removeSubrange(snapshot.pageNames...)
         if snapshot.pageNames > 0 { pageNames[pageNames.count - 1] = snapshot.lastName }
         flowName = snapshot.flowName
+        nameChanges.removeSubrange(snapshot.nameChanges...)
+        // Only the page being filled can have been named since; the pages after it come again with the restored name.
+        if snapshot.currentPage < pages.count {
+            pages.removeSubrange((snapshot.currentPage + 1)...)
+            pages[snapshot.currentPage] = snapshot.current
+        }
     }
 
     /// - Parameters:
-    ///   - pageHeight: The height of the page area (the paper less its top and bottom margins).
-    ///   - top: The top margin of the page.
-    ///   - paperHeight: The height of the paper.
-    init(_ fonts: CssFonts, pageHeight: Double, top: Double, paperHeight: Double, warn: @escaping (String) -> Void, isCancelled: @escaping () -> Bool) {
+    ///   - pageBox: The paper and margins of the page at an index with a name.
+    init(_ fonts: CssFonts, pageBox: @escaping (Int, String?) -> CssPageBox, warn: @escaping (String) -> Void, isCancelled: @escaping () -> Bool) {
         self.fonts = fonts
-        inline = CssInlineLayout(fonts, pageHeight)
+        inline = CssInlineLayout(fonts)
         sizing = CssTableSizing(inline)
-        self.pageHeight = pageHeight
-        self.top = top
-        self.paperHeight = paperHeight
+        pageBoxOf = pageBox
+        pages = [(0, pageBox(0, nil))]
         self.warn = warn
         self.isCancelled = isCancelled
     }
@@ -154,6 +172,7 @@ final class CssLayout {
     func intrinsic(_ box: CssBlock) throws -> (min: Double, max: Double) {
         inline.inlineBlockSize = { [unowned self] box, lineWidth in try self.inlineBlockSize(box, lineWidth) }
         inline.outerIntrinsic = { [unowned self] box in try self.outerIntrinsic(box) }
+        inline.pageHeight = { [unowned self] in self.pageHeight(self.page(self.y)) }
         return try outerIntrinsic(box)
     }
 
@@ -180,7 +199,7 @@ final class CssLayout {
 
     /// The page name a box starts with (css-page-3 §7.1): its own, else that of its first child in the flow (a top caption
     /// of a table), so a wrapper with padding around a named first child does not stay behind on the page before.
-    private static func startName(_ box: CssBlock) -> String? {
+    static func startName(_ box: CssBlock) -> String? {
         var current: CssBlock? = box
         while let block = current {
             if let name = block.style.page { return name }
@@ -195,52 +214,152 @@ final class CssLayout {
 
     /// A box in the flow whose page name differs from that of the pages being filled starts a page of that name: `name`
     /// is the name the box starts with, `own` that of the box itself, which the boxes in it take unless they have their own.
-    private func namePage(_ name: String?, _ own: String?) {
+    private func namePage(_ box: CssBlock, _ name: String?, _ own: String?) {
         pageName = own
         if name == flowName { return }
+        // A float or absolute box from before may already reach onto the next page: the named page starts after it.
         forcedBreak()
+        skipDrawnPages()
         flowName = name
         let page = self.page(y)
+        nameChanges.append((box, name, pageBoxOf(page, name).areaWidth))
         if let last = pageNames.last, last.page >= page {
             pageNames[pageNames.count - 1] = (page, name)
         } else {
             pageNames.append((page, name))
         }
+
+        // The page takes the paper of its name; the pages after it, looked at ahead, come again.
+        if ensurePage(page) < pages.count {
+            pages.removeSubrange((page + 1)...)
+            pages[page] = (pages[page].start, pageBoxOf(page, name))
+        }
     }
 
     /// Lays out the root box in a page area of width `width` starting at `left`.
-    func layout(_ root: CssBlock, left: Double, width: Double) throws {
+    func layout(_ root: CssBlock, left: Double, width: Double) throws { try layout([(root, nil)], left: left, width: width) }
+
+    /// Lays out the parts of a split box tree one after the other in one flow (step 11c): the first in a page area of
+    /// width `width` starting at `left`, each other one on a new page of its name in the area of that page.
+    func layout(_ parts: [(root: CssBlock, name: String?)], left: Double, width: Double) throws {
         inline.inlineBlockSize = { [unowned self] box, lineWidth in try self.inlineBlockSize(box, lineWidth) }
         inline.outerIntrinsic = { [unowned self] box in try self.outerIntrinsic(box) }
+        inline.pageHeight = { [unowned self] in self.pageHeight(self.page(self.y)) }
         pageLeft = left
         pageWidth = width
+        flows.append((0, left, width))
         let initial = pushContainer()
-        try block(root, left, width)
-        _ = try resolve()
+        var (left, width) = (left, width)
+        for (i, part) in parts.enumerated() {
+            if i > 0 {
+                // The page the part starts on, named as its first box names it.
+                forcedBreak()
+                skipDrawnPages()
+                let page = self.page(y)
+                let box = pageBoxOf(page, part.name)
+                (left, width) = (box.left, box.areaWidth)
+                flows.append((page, left, width))
+            }
+            try block(part.root, left, width)
+            _ = try resolve()
+        }
 
         // The page holds the floats that reach below the content.
         y = max(y, floatBottom("both"))
         try use(endPage(y))
 
         // Boxes positioned against the first page, then those fixed on every page.
-        try popContainer(initial, (left, 0, width, pageHeight))
+        // shortcut: absolute boxes without a positioned ancestor take the first page's area also in a later part of a split
+        // tree, off by the difference of the left margins there; a containing block per part when it matters.
+        try popContainer(initial, (pageLeft, 0, pageWidth, pageHeight(0)))
         try layoutFixed()
     }
 
-    private func page(_ y: Double) -> Int { max(0, Int(((y + Self.epsilon) / pageHeight).rounded(.down))) }
+    // The flow's area from a page on: its left edge and width (step 11c, one entry per part of a split tree).
+    private var flows: [(page: Int, left: Double, width: Double)] = []
+
+    /// The left edge and width of the flow on a page.
+    func flow(_ page: Int) -> (left: Double, width: Double) {
+        let flow = flows.last { $0.page <= page }!
+        return (flow.left, flow.width)
+    }
+
+    /// The boxes that started a page of another name, with the name and the area width of that page, in layout order.
+    private(set) var nameChanges: [(box: CssBlock, name: String?, width: Double)] = []
+
+    /// Moves a page start past the pages already drawn on (a float or absolute box reaching onto them).
+    private func skipDrawnPages() {
+        while y > Self.epsilon && page(y) <= lastPage { y = nextPageStart(y) }
+    }
+
+    /// The named destination of a box with an id and its string-set assignments, where the box starts. An assignment of a
+    /// box that starts its page stands at the top of the page area; those of a repeated table header are not taken again.
+    private func anchor(_ box: CssBlock, _ top: Double, _ startsPage: Bool? = nil) throws {
+        let id = box.id.flatMap { $0.isEmpty ? nil : $0 }
+        guard id != nil || box.strings != nil else { return }
+        let page = page(top)
+        try use(page)
+        if let id { bookmarks.append((page, id, paperY(top, page), nil)) }
+        if repeating == 0 {
+            let y = startsPage ?? atPageStart(top) ? pageBox(page).top : paperY(top, page)
+            for set in box.strings ?? [] { bookmarks.append((page, set.name, y, set)) }
+        }
+    }
+
+    /// The index of a page, its pages before it laid out (with the name of the pages being filled) when they are not yet.
+    /// Beyond the page limit no page is kept: those after it repeat the last one, and placing anything there fails (`use`).
+    @discardableResult
+    private func ensurePage(_ page: Int) -> Int {
+        while pages.count <= page && pages.count <= ResourceLimits.default.maxPages {
+            let last = pages[pages.count - 1]
+            pages.append((last.start + last.box.areaHeight, pageBoxOf(pages.count, flowName)))
+        }
+        return page
+    }
+
+    private func pageAt(_ page: Int) -> (start: Double, box: CssPageBox) {
+        if ensurePage(page) < pages.count { return pages[page] }
+        let last = pages[pages.count - 1]
+        return (last.start + Double(page - pages.count + 1) * last.box.areaHeight, last.box)
+    }
+
+    private func pageStart(_ page: Int) -> Double { pageAt(page).start }
+
+    private func pageHeight(_ page: Int) -> Double { pageAt(page).box.areaHeight }
+
+    /// The page a flow position is on: the last one starting at or before it.
+    private func page(_ y: Double) -> Int {
+        guard y + Self.epsilon >= 0 else { return 0 }
+        while pages.count <= ResourceLimits.default.maxPages, pages[pages.count - 1].start + pages[pages.count - 1].box.areaHeight <= y + Self.epsilon {
+            ensurePage(pages.count)
+        }
+        let last = pages[pages.count - 1]
+        if last.start + last.box.areaHeight <= y + Self.epsilon {
+            return pages.count - 1 + Int(min(Double(Int.max / 2), ((y + Self.epsilon - last.start) / last.box.areaHeight).rounded(.down)))
+        }
+        var (low, high) = (0, pages.count - 1)
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if pages[middle].start <= y + Self.epsilon { low = middle } else { high = middle - 1 }
+        }
+        return low
+    }
 
     /// The page an end position belongs to: one that falls on a page break ends the page before it.
-    private func endPage(_ y: Double) -> Int { max(0, Int(((y - Self.epsilon) / pageHeight).rounded(.up)) - 1) }
+    private func endPage(_ y: Double) -> Int { page(y - 2 * Self.epsilon) }
 
-    private func atPageStart(_ y: Double) -> Bool { y - Double(page(y)) * pageHeight < Self.epsilon }
+    private func atPageStart(_ y: Double) -> Bool { y - pageStart(page(y)) < Self.epsilon }
 
-    private func nextPageStart(_ y: Double) -> Double { Double(page(y) + 1) * pageHeight }
+    private func nextPageStart(_ y: Double) -> Double { pageStart(page(y) + 1) }
+
+    /// Whether a height fits on the page after the one a flow position is on (where it moves to).
+    private func fitsNextPage(_ height: Double, _ y: Double) -> Bool { height <= pageHeight(page(y) + 1) }
 
     /// The height on the paper (from its top) of a flow position on its page.
-    private func paperY(_ y: Double, _ page: Int) -> Double { top + (y - Double(page) * pageHeight) }
+    private func paperY(_ y: Double, _ page: Int) -> Double { pageBox(page).top + (y - pageStart(page)) }
 
     /// The PDF y (from the bottom of the paper) of a flow position on its page.
-    private func pdfY(_ y: Double, _ page: Int) -> Double { paperHeight - paperY(y, page) }
+    private func pdfY(_ y: Double, _ page: Int) -> Double { pageBox(page).height - paperY(y, page) }
 
     private func use(_ page: Int) throws {
         guard page > lastPage else { return }
@@ -285,7 +404,7 @@ final class CssLayout {
     private func resolve() throws -> [Frame] {
         let before = y
         var after = before + positive + negative
-        let pageStart = Double(page(before)) * pageHeight
+        let pageStart = self.pageStart(page(before))
         if after < pageStart {
             after = pageStart
         } else if page(after) > page(before) && !atPageStart(after) {
@@ -337,20 +456,21 @@ final class CssLayout {
         let paddingLeft = style.padding[3].resolve(containingWidth), paddingRight = style.padding[1].resolve(containingWidth)
         let paddingTop = style.padding[0].resolve(containingWidth), paddingBottom = style.padding[2].resolve(containingWidth)
         let (frame, marginLeft, contentWidth, imageHeight) = Self.horizontal(
-            box, containingWidth, pageHeight - borderTop - borderBottom - paddingTop - paddingBottom,
+            box, containingWidth, pageHeight(page(y)) - borderTop - borderBottom - paddingTop - paddingBottom,
             borderLeft + borderRight + paddingLeft + paddingRight)
         let borderBoxLeft = containingLeft + marginLeft
         let contentLeft = borderBoxLeft + borderLeft + paddingLeft
         let borderBoxWidth = contentWidth + borderLeft + borderRight + paddingLeft + paddingRight
 
         // Vertical start: the top margin collapses with the margins before it unless a border or padding stands between.
+        let flowBefore = y
         margin(style.margin[0].resolve(containingWidth))
-        let hasTopEdge = borderTop > 0 || paddingTop > 0 || box.image != nil
+        let hasTopEdge = borderTop > 0 || paddingTop > 0 || box.image != nil || box.continued
         if box.image != nil {
             // A replaced box does not break: it moves to the next page whole.
             _ = try resolve()
             let total = borderTop + paddingTop + imageHeight + paddingBottom + borderBottom
-            if total <= pageHeight && page(y) != endPage(y + total) && !atPageStart(y) { y = nextPageStart(y) }
+            if fitsNextPage(total, y) && page(y) != endPage(y + total) && !atPageStart(y) { y = nextPageStart(y) }
             frame.top = y
         } else if style.avoidBreakInside || hasTopEdge {
             // shortcut: a box that avoids breaks inside resolves its top margin first, so its first child's margin no longer collapses through it.
@@ -378,7 +498,7 @@ final class CssLayout {
         try boxContent(box, contentLeft, contentWidth, imageHeight, topEdge)
         var bottom = try close(box, frame, hasTopEdge, borderTop + paddingTop, borderBottom + paddingBottom, containingWidth)
 
-        if style.avoidBreakInside, let top = frame.top, page(top) != endPage(bottom), bottom - top <= pageHeight, !atPageStart(top) {
+        if style.avoidBreakInside, let top = frame.top, page(top) != endPage(bottom), fitsNextPage(bottom - top, top), !atPageStart(top) {
             // Laid out again from the top of the next page.
             restore(start)
             y = nextPageStart(top)
@@ -401,9 +521,9 @@ final class CssLayout {
             }
         }
 
-        if let id = box.id, !id.isEmpty, let anchorTop = frame.top {
-            try use(page(anchorTop))
-            bookmarks.append((page(anchorTop), id, paperY(anchorTop, page(anchorTop))))
+        if let anchorTop = frame.top {
+            // Nothing but margins before it on its page: it starts the page (for string(name, start)).
+            try anchor(box, anchorTop, atPageStart(flowBefore) || page(anchorTop) > page(flowBefore))
         }
 
         paddingBox = (borderBoxLeft + borderLeft, frame.top! + borderTop, borderBoxWidth - borderLeft - borderRight, bottom - borderBottom)
@@ -561,7 +681,7 @@ final class CssLayout {
         var i = 0
         while i < lines.count {
             let height = lines[i].height
-            let moves = height <= pageHeight && page(y) != endPage(y + height) && !atPageStart(y)
+            let moves = fitsNextPage(height, y) && page(y) != endPage(y + height) && !atPageStart(y)
 
             // A line that starts a page exactly where the one before ended is a break as well.
             let falls = !moves && i > firstOnPage && atPageStart(y) && page(y) > page(positions[i - 1])
@@ -639,8 +759,8 @@ final class CssLayout {
 
         for atom in line.atoms {
             switch atom.kind {
-            case .anchor:
-                bookmarks.append((page, atom.text, paperHeight - pdfBaseline - line.top))
+            case .anchor where atom.set == nil || repeating == 0:
+                bookmarks.append((page, atom.text, pageBox(page).height - pdfBaseline - line.top, atom.set))
             case .image where !atom.style.hidden:
                 try drawImage(page, atom.image!, atom.x, pdfBaseline + atom.style.baselineShift, atom.width, atom.imageHeight, atom.tag)
             case .bullet where !atom.style.hidden:
@@ -768,8 +888,8 @@ final class CssLayout {
         let last = max(first, endPage(bottom))
         for page in first...last {
             try use(page)
-            let sliceTop = max(top, Double(page) * pageHeight)
-            let sliceBottom = min(bottom, Double(page + 1) * pageHeight)
+            let sliceTop = max(top, pageStart(page))
+            let sliceBottom = min(bottom, pageStart(page + 1))
             let (pdfTop, pdfBottom) = (pdfY(sliceTop, page), pdfY(sliceBottom, page))
             let radius = first == last ? style.borderRadius : 0
             let (drawTop, drawBottom) = (page == first, page == last)
@@ -834,10 +954,12 @@ final class CssLayout {
     }
 
     /// The background of the root or body element covers every page (CSS 2.1 §14.2, as a PDF converter prints backgrounds).
-    func paintCanvas(_ background: Color, paperWidth: Double) {
-        let paperHeight = self.paperHeight
+    func paintCanvas(_ background: Color) {
         for page in 0...lastPage {
-            canvas.append(CssOperation(page: page) { $0.layoutFill(x: 0, y: 0, width: paperWidth, height: paperHeight, color: background) })
+            // The whole paper, against the move of the page's drawings to its left margin.
+            let paper = pageBox(page)
+            let x = flow(page).left - paper.left
+            canvas.append(CssOperation(page: page) { $0.layoutFill(x: x, y: 0, width: paper.width, height: paper.height, color: background) })
         }
     }
 }
@@ -911,6 +1033,7 @@ extension CssLayout {
         let tableLeft = containingLeft + marginLeft
 
         // A table's margins collapse with its siblings', never with its content.
+        let flowBefore = y
         if !restarted {
             margin(style.margin[0].resolve(containingWidth))
             _ = try resolve()
@@ -921,7 +1044,7 @@ extension CssLayout {
         // A table whose first row moves to the next page, or that avoids breaks inside and fits on a page, starts there
         // again whole: its captions, top border and background go along.
         let placed = try tableBody(box, outer, tableLeft, width, columns, containingWidth, outerTop, mayRestart: !atPageStart(outerTop))
-        if !placed || (style.avoidBreakInside && page(outerTop) != endPage(y) && y - outerTop <= pageHeight && !atPageStart(outerTop)) {
+        if !placed || (style.avoidBreakInside && page(outerTop) != endPage(y) && fitsNextPage(y - outerTop, outerTop) && !atPageStart(outerTop)) {
             restore(state)
             outerTop = nextPageStart(outerTop)
             y = outerTop
@@ -938,10 +1061,7 @@ extension CssLayout {
 
         try use(endPage(y))
         paddingBox = (tableLeft, outerTop, width, y)
-        if let id = box.id, !id.isEmpty {
-            try use(page(outerTop))
-            bookmarks.append((page(outerTop), id, paperY(outerTop, page(outerTop))))
-        }
+        try anchor(box, outerTop, atPageStart(flowBefore) || atPageStart(outerTop) || page(outerTop) > page(flowBefore))
         margin(style.margin[2].resolve(containingWidth))
         if style.breakAfter == .page && cellDepth == 0 { breakPending = true }
     }
@@ -1013,7 +1133,7 @@ extension CssLayout {
         var headerEnd = Double.nan
         var r = 0
 
-        func repeats() -> Bool { grid.headerRows > 0 && headerHeight <= pageHeight / 4 }
+        func repeats() -> Bool { grid.headerRows > 0 && headerHeight <= pageHeight(page(outerTop)) / 4 }
 
         func repeatHeader() throws {
             let top = y
@@ -1049,8 +1169,8 @@ extension CssLayout {
             let edges = cellEdges.count
             var top = y
             var bottom = try block(r, end, top)
-            if page(top) != endPage(bottom) && bottom - top <= pageHeight && !atPageStart(top) && top != headerEnd {
-                if mayRestart && !bodyStarted && bottom - outerTop <= pageHeight { return false }
+            if page(top) != endPage(bottom) && fitsNextPage(bottom - top, top) && !atPageStart(top) && top != headerEnd {
+                if mayRestart && !bodyStarted && fitsNextPage(bottom - outerTop, outerTop) { return false }
                 restore(start)
                 cellEdges.removeSubrange(edges...)
                 frame.pending.cells.removeAll()
@@ -1154,10 +1274,7 @@ extension CssLayout {
     private func layoutCell(_ block: CssBlock, _ left: Double, _ width: Double, _ top: Double) throws -> Double {
         let height = try contained(block, left, width, top)
         y = top + height
-        if let id = block.id, !id.isEmpty {
-            try use(page(top))
-            bookmarks.append((page(top), id, paperY(top, page(top))))
-        }
+        try anchor(block, top)
         return height
     }
 
@@ -1182,8 +1299,8 @@ extension CssLayout {
         let first = page(top)
         for page in first...max(first, endPage(bottom)) {
             try use(page)
-            let pdfTop = pdfY(max(top, Double(page) * pageHeight), page)
-            let pdfBottom = pdfY(min(bottom, Double(page + 1) * pageHeight), page)
+            let pdfTop = pdfY(max(top, pageStart(page)), page)
+            let pdfBottom = pdfY(min(bottom, pageStart(page + 1)), page)
             slot.operations.append(CssOperation(page: page) { $0.layoutFill(x: left, y: pdfBottom, width: width, height: pdfTop - pdfBottom, color: color) })
         }
     }
@@ -1211,8 +1328,8 @@ extension CssLayout {
                 let first = page(top)
                 for page in first...max(first, endPage(bottom)) {
                     try use(page)
-                    let pdfTop = pdfY(max(top, Double(page) * pageHeight), page)
-                    let pdfBottom = pdfY(min(bottom, Double(page + 1) * pageHeight), page)
+                    let pdfTop = pdfY(max(top, pageStart(page)), page)
+                    let pdfBottom = pdfY(min(bottom, pageStart(page + 1)), page)
                     slot.operations.append(CssOperation(page: page) { Self.side($0, border, true, x - w / 2, pdfBottom, w, pdfTop - pdfBottom, horizontal: false) })
                 }
             }
@@ -1328,7 +1445,7 @@ extension CssLayout {
         let style = box.style
         let edges = Self.edgesOf(style, containingWidth)
         if let image = box.image {
-            return CssImageSize.resolve(image, style, containingWidth, pageHeight).width + edges.horizontal + edges.margins
+            return CssImageSize.resolve(image, style, containingWidth, pageHeight(page(y))).width + edges.horizontal + edges.margins
         }
         if !style.width.isAuto && !style.width.isNone {
             return style.width.resolve(containingWidth) + (style.borderBox ? 0 : edges.horizontal) + edges.margins
@@ -1395,7 +1512,7 @@ extension CssLayout {
     /// The content height of a float or inline-block at a content width: a picture's, its CSS height, or its measured content.
     private func contentHeight(_ box: CssBlock, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges) throws -> Double {
         let style = box.style
-        if let image = box.image { return CssImageSize.resolve(image, style, containingWidth, pageHeight).height }
+        if let image = box.image { return CssImageSize.resolve(image, style, containingWidth, pageHeight(page(y))).height }
         let inside = style.borderBox ? edges.vertical : 0
         var height = style.height.kind == .points ? style.height.value - inside : try measureContent(box, contentWidth).height
         if style.minHeight.kind == .points { height = max(height, style.minHeight.value - inside) }
@@ -1436,7 +1553,7 @@ extension CssLayout {
         let contentLeft = left + edges.marginLeft + edges.left
         var height: Double
         if let image = box.image {
-            height = CssImageSize.resolve(image, style, containingWidth, pageHeight).height
+            height = CssImageSize.resolve(image, style, containingWidth, pageHeight(page(y))).height
             let page = page(contentTop)
             if !style.hidden { try drawImage(page, image, contentLeft, pdfY(contentTop + height, page), contentWidth, height, box.tag) }
         } else {
@@ -1463,10 +1580,7 @@ extension CssLayout {
             if let container { try popContainer(container, padding) }
         }
         try paint(slot, style, left + edges.marginLeft, top + edges.marginTop, contentWidth + edges.horizontal, contentTop + height + edges.bottom)
-        if let id = box.id, !id.isEmpty {
-            try use(page(top))
-            bookmarks.append((page(top), id, paperY(top, page(top))))
-        }
+        try anchor(box, top)
         return height + edges.vertical + edges.marginTop + edges.marginBottom
     }
 
@@ -1475,7 +1589,7 @@ extension CssLayout {
     private func placeFloat(_ box: CssBlock, _ top: Double, _ left: Double, _ width: Double) throws {
         let style = box.style
         let edges = Self.edgesOf(style, width)
-        let contentWidth = try box.image.map { CssImageSize.resolve($0, style, width, pageHeight).width } ?? shrinkWidth(box, width, edges)
+        let contentWidth = try box.image.map { CssImageSize.resolve($0, style, width, pageHeight(page(y))).width } ?? shrinkWidth(box, width, edges)
         let outerWidth = contentWidth + edges.horizontal + edges.margins
         var outerHeight = try contentHeight(box, contentWidth, width, edges) + edges.vertical + edges.marginTop + edges.marginBottom
         let onLeft = style.float == "left"
@@ -1484,7 +1598,7 @@ extension CssLayout {
         if style.clear != "none" { y = max(y, floatBottom(style.clear)) }
         var x: Double
         while true {
-            if outerHeight <= pageHeight && page(y) != endPage(y + outerHeight) && !atPageStart(y) {
+            if fitsNextPage(outerHeight, y) && page(y) != endPage(y + outerHeight) && !atPageStart(y) {
                 y = nextPageStart(y)
                 continue
             }
@@ -1596,7 +1710,7 @@ extension CssLayout {
                 line.top = 0
                 line.bottom = 0
             }
-            if line.height <= pageHeight && page(y) != endPage(y + line.height) && !atPageStart(y) {
+            if fitsNextPage(line.height, y) && page(y) != endPage(y + line.height) && !atPageStart(y) {
                 index = save
                 y = nextPageStart(y)
                 // The first line moved to the next page; the boxes that start with it move along.
@@ -1711,7 +1825,7 @@ extension CssLayout {
     private func block(_ box: CssBlock, _ containingLeft: Double, _ containingWidth: Double) throws {
         let outerName = pageName
         defer { pageName = outerName }
-        if cellDepth == 0 && measuring == 0 { namePage(Self.startName(box) ?? pageName, box.style.page ?? pageName) }
+        if cellDepth == 0 && measuring == 0 { namePage(box, Self.startName(box) ?? pageName, box.style.page ?? pageName) }
         try positionedBlock(box, containingLeft, containingWidth)
     }
 
@@ -1776,7 +1890,7 @@ extension CssLayout {
         let (top, right, bottom, left) = (style.inset[0], style.inset[1], style.inset[2], style.inset[3])
         let contentWidth: Double
         if let image = box.image {
-            contentWidth = CssImageSize.resolve(image, style, block.width, pageHeight).width
+            contentWidth = CssImageSize.resolve(image, style, block.width, pageHeight(page(y))).width
         } else if style.width.isAuto && !left.isAuto && !right.isAuto {
             contentWidth = max(0, block.width - left.resolve(block.width) - right.resolve(block.width) - edges.horizontal - edges.margins)
         } else {
@@ -1838,7 +1952,7 @@ extension CssLayout {
         while i < fixedBoxes.pending.count {
             let (box, x, y, stack) = fixedBoxes.pending[i]
             i += 1
-            try layoutAbsolute(box, (pageLeft, 0, pageWidth, pageHeight), x, y - Double(page(y)) * pageHeight, stack, 0)
+            try layoutAbsolute(box, (pageLeft, 0, pageWidth, pageHeight(0)), x, y - pageStart(page(y)), stack, 0)
         }
         lastPage = last
         var copies = 0
@@ -1846,17 +1960,23 @@ extension CssLayout {
             var result: [CssOperation] = []
             for operation in operations where operation.page == 0 {
                 result.append(operation)
-                // The copies are pagination artifacts: the box's content is tagged once, on the first page.
+                // The copies are pagination artifacts: the box's content is tagged once, on the first page. On a page with
+                // other paper they keep their place to the top of the page area.
                 let draw = operation.draw
-                var artifact = operation
-                artifact.draw = { page in
-                    page.layoutBeginArtifact()
-                    draw(page)
-                    page.layoutEndArtifact()
-                }
+                let areaTop = pageBox(0).height - pageBox(0).top
                 var page = 1
                 while page <= last && copies < Self.maxFixedCopies {
-                    var copied = artifact
+                    let shift = pageBox(page).height - pageBox(page).top - areaTop
+                    // Laid out against the first page's area; the page moves its drawings from its own flow's left edge.
+                    let shiftX = flow(page).left - pageLeft
+                    var copied = operation
+                    copied.draw = { page in
+                        page.layoutBeginArtifact()
+                        if shift != 0 || shiftX != 0 { page.layoutBeginTranslation(dx: shiftX, dy: shift) }
+                        draw(page)
+                        if shift != 0 || shiftX != 0 { page.layoutEndTranslation() }
+                        page.layoutEndArtifact()
+                    }
                     copied.page = page
                     result.append(copied)
                     page += 1
@@ -1923,8 +2043,8 @@ extension CssLayout {
             // The clip's padding box on this page, moved with its own box.
             let clipArea = clips[c]
             let page = operation.page
-            let top = max(clipArea.box.top, Double(page) * pageHeight)
-            let bottom = min(clipArea.box.bottom, Double(page + 1) * pageHeight)
+            let top = max(clipArea.box.top, pageStart(page))
+            let bottom = min(clipArea.box.bottom, pageStart(page + 1))
             let rect = (left: clipArea.box.left + dx[clipArea.stack], bottom: pdfY(max(top, bottom), page) - dy[clipArea.stack],
                         right: clipArea.box.left + clipArea.box.width + dx[clipArea.stack], top: pdfY(top, page) - dy[clipArea.stack])
             if let known = area {

@@ -909,6 +909,8 @@ final class PdfPageRenderer {
     private func footnoteLinesPerNote(_ count: Int) -> Int { max(1, maxFootnoteLines / count) }
 
     private func reservePendingFootnotes() {
+        // Without pending notes the footnote font is not needed (PDF/A and PDF/UA may have no default font).
+        guard hasPendingFootnotes else { return }
         var remaining = max(0, maxFootnoteLines - Int((footnoteHeight / footnoteLineHeight).rounded(.toNearestOrEven)))
         while remaining > 0 && hasPendingFootnotes {
             let note = pendingFootnotes[pendingFootnoteIndex]
@@ -1052,8 +1054,6 @@ final class PdfPageRenderer {
         contentBottom = bottom
         cursorY = contentTop
         bandLowest = contentTop
-        // The reference reserves the footnote font while preparing every page.
-        _ = footnoteLineHeight
         reservePendingFootnotes()
     }
 

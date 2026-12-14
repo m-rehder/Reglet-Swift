@@ -104,6 +104,8 @@ final class CssStyle {
     var clear = "none"
     /// The `page` of a box (CSS Paged Media §7.1): the name of the pages it goes on, lower case; nil for auto.
     var page: String?
+    /// The `string-set` value of the box as written (CSS GCPM §1.1); nil for none. Not inherited.
+    var stringSet: String?
     /// The keyword of `overflow`: anything but visible makes the box a block formatting context.
     var overflow = "visible"
     /// `display: flow-root`: a block that is a block formatting context.
@@ -123,6 +125,66 @@ final class CssStyle {
     var displayAsBlock: String?
 
     var bold: Bool { fontWeight >= 600 }
+
+    /// A copy of every property (a box split over a change of page width, step 11c), as .NET `CssStyle.Copy`.
+    func copy() -> CssStyle {
+        let copy = CssStyle()
+        copy.fontFamily = fontFamily
+        copy.fontSize = fontSize
+        copy.fontWeight = fontWeight
+        copy.italic = italic
+        copy.color = color
+        copy.lineHeightFactor = lineHeightFactor
+        copy.lineHeightPoints = lineHeightPoints
+        copy.textAlign = textAlign
+        copy.textIndent = textIndent
+        copy.textTransform = textTransform
+        copy.whiteSpace = whiteSpace
+        copy.listStyleType = listStyleType
+        copy.listStyleInside = listStyleInside
+        copy.letterSpacing = letterSpacing
+        copy.wordSpacing = wordSpacing
+        copy.hidden = hidden
+        copy.orphans = orphans
+        copy.widows = widows
+        copy.decorations = decorations
+        copy.borderCollapse = borderCollapse
+        copy.borderSpacingX = borderSpacingX
+        copy.borderSpacingY = borderSpacingY
+        copy.emptyCellsHidden = emptyCellsHidden
+        copy.captionBottom = captionBottom
+        copy.display = display
+        copy.margin = margin
+        copy.padding = padding
+        copy.border = border
+        copy.borderRadius = borderRadius
+        copy.background = background
+        copy.width = width
+        copy.height = height
+        copy.minWidth = minWidth
+        copy.maxWidth = maxWidth
+        copy.minHeight = minHeight
+        copy.maxHeight = maxHeight
+        copy.borderBox = borderBox
+        copy.baselineShift = baselineShift
+        copy.breakBefore = breakBefore
+        copy.breakAfter = breakAfter
+        copy.avoidBreakInside = avoidBreakInside
+        copy.float = float
+        copy.position = position
+        copy.inset = inset
+        copy.zIndex = zIndex
+        copy.clear = clear
+        copy.page = page
+        copy.stringSet = stringSet
+        copy.overflow = overflow
+        copy.flowRoot = flowRoot
+        copy.inlineTable = inlineTable
+        copy.verticalAlign = verticalAlign
+        copy.fixedTableLayout = fixedTableLayout
+        copy.displayAsBlock = displayAsBlock
+        return copy
+    }
 
     /// The style a child starts from: the inherited properties of this one, the others at their initial values.
     func inherit() -> CssStyle {

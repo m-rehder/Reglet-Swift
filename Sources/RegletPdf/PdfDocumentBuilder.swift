@@ -321,6 +321,22 @@ enum PdfDocumentBuilder {
         for message in Set(pageHandler.collectedWarnings.map(\.message)).sorted() {
             try handler.report(message)
         }
+        // PDF/UA wants every font embedded; the standard fonts cannot be (phase 11d): such a file does not claim it.
+        let claimsUA = options.pdfUA && !standardFonts.used
+        if options.pdfUA && standardFonts.used {
+            try handler.report("PDF/UA: text is drawn with a standard font (Helvetica, Times or Courier), which is not embedded, so the file does not claim PDF/UA; provide the fonts in PdfWriteOptions.fontCollection or PdfWriteOptions.fonts.")
+        }
+        if options.pdfUA {
+            if (document.metadata.title ?? "").isEmpty {
+                try handler.report("PDF/UA: the document has no title; set DocumentMetadata.title.")
+            }
+            if (document.metadata.language ?? "").isEmpty {
+                try handler.report("PDF/UA: the document has no language; set DocumentMetadata.language.")
+            }
+            if structure.hasFigureWithoutAlt {
+                try handler.report("PDF/UA: an image has no alternative text.")
+            }
+        }
 
         structure.write()
         outline.write()
@@ -449,7 +465,7 @@ enum PdfDocumentBuilder {
         }
 
         file.writeObject(infoObject) { tokens in Self.writeInfo(tokens, document.metadata) }
-        writeXmpMetadata(file, metadataObject, document.metadata, options.pdfA)
+        writeXmpMetadata(file, metadataObject, document.metadata, options.pdfA, claimsUA)
 
         // The embedded fonts are written last: only now the drawn glyphs are known.
         try embeddedFonts.finish()
@@ -588,13 +604,29 @@ enum PdfDocumentBuilder {
 
     private static func writeXmpMetadata(
         _ file: PdfFileWriter, _ objectNumber: Int,
-        _ metadata: DocumentMetadata, _ pdfA: PdfAConformance
+        _ metadata: DocumentMetadata, _ pdfA: PdfAConformance, _ pdfUA: Bool
     ) {
         file.writeStreamObject(
-            objectNumber, buildXmp(metadata, pdfA), "/Type /Metadata /Subtype /XML")
+            objectNumber, buildXmp(metadata, pdfA, pdfUA), "/Type /Metadata /Subtype /XML")
     }
 
-    static func buildXmp(_ metadata: DocumentMetadata, _ pdfA: PdfAConformance = .none) -> [UInt8] {
+    /// The PDF/A extension schema that describes the `pdfuaid` namespace (ISO 14289-1, 5).
+    private static let pdfUaExtensionSchema =
+        "<rdf:Description rdf:about=\"\" xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\" xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\" xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">\n"
+        + "<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType=\"Resource\">\n"
+        + "<pdfaSchema:schema>PDF/UA Universal Accessibility Schema</pdfaSchema:schema>\n"
+        + "<pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>\n"
+        + "<pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>\n"
+        + "<pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType=\"Resource\">\n"
+        + "<pdfaProperty:name>part</pdfaProperty:name>\n"
+        + "<pdfaProperty:valueType>Integer</pdfaProperty:valueType>\n"
+        + "<pdfaProperty:category>internal</pdfaProperty:category>\n"
+        + "<pdfaProperty:description>Indicates, which part of ISO 14289 standard is followed</pdfaProperty:description>\n"
+        + "</rdf:li></rdf:Seq></pdfaSchema:property>\n"
+        + "</rdf:li></rdf:Bag></pdfaExtension:schemas>\n"
+        + "</rdf:Description>\n"
+
+    static func buildXmp(_ metadata: DocumentMetadata, _ pdfA: PdfAConformance = .none, _ pdfUA: Bool = false) -> [UInt8] {
         var builder = ""
         builder += "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n"
         builder += "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n"
@@ -603,11 +635,17 @@ enum PdfDocumentBuilder {
         if pdfA != .none {
             builder += " xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\""
         }
+        if pdfUA {
+            builder += " xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\""
+        }
         builder += ">\n"
         builder += "<pdf:Producer>Reglet</pdf:Producer>\n"
         if pdfA != .none {
             builder += "<pdfaid:part>\(pdfA == .pdfA3b ? "3" : "2")</pdfaid:part>\n"
             builder += "<pdfaid:conformance>B</pdfaid:conformance>\n"
+        }
+        if pdfUA {
+            builder += "<pdfuaid:part>1</pdfuaid:part>\n"
         }
         if let title = metadata.title, !title.isEmpty {
             builder += "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">\(escapeXml(title))</rdf:li></rdf:Alt></dc:title>\n"
@@ -621,7 +659,12 @@ enum PdfDocumentBuilder {
         if let language = metadata.language, !language.isEmpty {
             builder += "<dc:language><rdf:Bag><rdf:li>\(escapeXml(language))</rdf:li></rdf:Bag></dc:language>\n"
         }
-        builder += "</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n"
+        builder += "</rdf:Description>\n"
+        if pdfUA && pdfA != .none {
+            // PDF/A-2 and -3 accept only predefined XMP schemas or described ones; pdfuaid is not predefined.
+            builder += pdfUaExtensionSchema
+        }
+        builder += "</rdf:RDF>\n</x:xmpmeta>\n"
         builder += "<?xpacket end=\"w\"?>"
         return Array(builder.utf8)
     }

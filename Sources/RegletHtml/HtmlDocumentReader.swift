@@ -157,6 +157,7 @@ package final class HtmlConverter {
                 let t = HtmlStyles.trim(collapse(node.textContent()))
                 return t.isEmpty ? nil : t
             }
+            if node.name == "svg" || node.name == "math" || node.name == "template" { continue }
             for child in node.children.reversed() { stack.append(child) }
         }
         return nil

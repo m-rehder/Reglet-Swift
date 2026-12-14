@@ -130,7 +130,88 @@ final class PdfAChecks: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0, "veraPDF reports deviations.")
     }
 
+    /// Phase 11a: PDF/UA-1 is claimed only on request, needs embedded fonts and warns about gaps.
+    func testClaimsPdfUAOnRequest() throws {
+        func latin(_ pdf: [UInt8]) -> String { String(decoding: pdf, as: UTF8.self) }
+        XCTAssertFalse(latin(try write(.none, attachments: nil)).contains("pdfuaid"), "no PDF/UA claim by default.")
+
+        var warnings: [String] = []
+        let ua = try uaDocument(PdfWriteOptions(pdfUA: true), title: "Report", &warnings)
+        XCTAssertTrue(latin(ua).contains("<pdfuaid:part>1</pdfuaid:part>"))
+        XCTAssertFalse(latin(ua).contains("pdfaExtension"), "without PDF/A no extension schema.")
+        XCTAssertEqual(warnings, [], "a titled document without images has no warnings.")
+
+        // With PDF/A the pdfuaid schema must be described (PDF/A-2, 6.6.2.3).
+        let both = latin(try uaDocument(PdfWriteOptions(pdfA: .pdfA2b, pdfUA: true), title: "Report", &warnings))
+        XCTAssertTrue(both.contains("<pdfaid:part>2</pdfaid:part>"))
+        XCTAssertTrue(both.contains("<pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>"))
+
+        _ = try uaDocument(PdfWriteOptions(pdfUA: true), title: nil, &warnings, image: true)
+        XCTAssertTrue(warnings.contains { $0.contains("no title") }, "a missing title is reported.")
+        XCTAssertTrue(warnings.contains { $0.contains("alternative text") }, "an image without alternative text is reported.")
+
+        // Standard fonts cannot be embedded: the file is written without the claim and says so; PDF/A still refuses them.
+        let document = try PortableDocumentBuilder().metadata(title: "Report", language: "en").paragraph("Hallo").build()
+        var output: [UInt8] = []
+        let standard = try PdfDocumentWriter.write(document, to: &output, options: PdfWriteOptions(pdfUA: true))
+        XCTAssertTrue(!latin(output).contains("pdfuaid") && standard.warnings.contains { $0.message.contains("does not claim PDF/UA") }, "standard fonts: no claim, a warning.")
+        output = []
+        XCTAssertThrowsError(try PdfDocumentWriter.write(document, to: &output, options: PdfWriteOptions(pdfA: .pdfA2b, pdfUA: true)))
+
+        // A metadata edit keeps the claim; copied pages lose the structure tree and with it the claim.
+        XCTAssertTrue(latin(try PdfRewriter.rewrite(ua, metadata: DocumentMetadata(title: "New"))).contains("<pdfuaid:part>1</pdfuaid:part>"))
+        for copied in [try PdfPageOperations.extract(ua, fromPage: 1, toPage: 1), try PdfPageOperations.merge([ua, ua])] {
+            XCTAssertTrue(!latin(copied).contains("pdfuaid:part") && latin(copied).contains("<x:xmpmeta"), "copied pages keep the XMP without the PDF/UA claim.")
+        }
+
+        // A compressed XMP (other producers) is decoded to find and drop the claim; plain "<x:xmpmeta" shows it was decoded.
+        let compressed = try withCompressedXmp(ua)
+        let merged = latin(try PdfPageOperations.merge([compressed]))
+        XCTAssertTrue(!merged.contains("pdfuaid:part") && merged.contains("<x:xmpmeta"), "a compressed XMP loses the claim when pages are copied.")
+        XCTAssertTrue(latin(try PdfRewriter.rewrite(compressed, metadata: DocumentMetadata(title: "New"))).contains("<pdfuaid:part>1</pdfuaid:part>"), "a rewrite finds the claim in a compressed XMP.")
+    }
+
     // MARK: - Helpers
+
+    private func uaDocument(_ options: PdfWriteOptions, title: String?, _ warnings: inout [String], image: Bool = false) throws -> [UInt8] {
+        var builder = PortableDocumentBuilder().metadata(title: title, language: "en").paragraph("Hallo")
+        if image {
+            builder = try builder.image(Array(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!), mediaType: .png)
+        }
+        var options = options
+        options.fonts = ["": PdfHalloFont.build()]
+        var output: [UInt8] = []
+        let result = try PdfDocumentWriter.write(try builder.build(), to: &output, options: options)
+        warnings = result.warnings.map(\.message)
+        return output
+    }
+
+    /// The PDF with its XMP replaced, in an incremental update, by a Flate-compressed copy.
+    private func withCompressedXmp(_ pdf: [UInt8]) throws -> [UInt8] {
+        let text = String(decoding: pdf, as: UTF8.self)
+        func first(_ pattern: String, in string: String) -> [String] {
+            let expression = try! NSRegularExpression(pattern: pattern)
+            let match = expression.matches(in: string, range: NSRange(string.startIndex..., in: string)).last!
+            return (0..<match.numberOfRanges).map { String(string[Range(match.range(at: $0), in: string)!]) }
+        }
+        let header = first(#"(\d+) 0 obj\n<< /Length (\d+) /Type /Metadata /Subtype /XML >>\nstream\n"#, in: text)
+        let start = pdf.firstRange(of: Array(header[0].utf8))!.upperBound
+        let xmp = Array(pdf[start..<(start + Int(header[2])!)])
+        let packed = try PdfStreamCompressor.compress(xmp)
+        let size = first(#"/Size (\d+)"#, in: text)[1]
+        let root = first(#"/Root (\d+ 0 R)"#, in: text)[1]
+        let previous = first(#"startxref\s+(\d+)"#, in: text)[1]
+        var output = pdf
+        output += Array("\n".utf8)
+        let offset = output.count
+        output += Array("\(header[1]) 0 obj\n<< /Length \(packed.count) /Type /Metadata /Subtype /XML /Filter /FlateDecode >>\nstream\n".utf8)
+        output += packed
+        output += Array("\nendstream\nendobj\n".utf8)
+        let xref = output.count
+        let paddedOffset = String(repeating: "0", count: max(0, 10 - String(offset).count)) + String(offset)
+        output += Array("xref\n\(header[1]) 1\n\(paddedOffset) 00000 n \ntrailer\n<< /Size \(size) /Root \(root) /Prev \(previous) >>\nstartxref\n\(xref)\n%%EOF\n".utf8)
+        return output
+    }
 
     private func write(_ conformance: PdfAConformance, attachments: [PdfAttachment]?) throws -> [UInt8] {
         let document = try PortableDocumentBuilder().paragraph("Hallo").build()

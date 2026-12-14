@@ -112,8 +112,12 @@ final class PdfStandardFontManager {
         self.resources = resources
     }
 
+    /// Whether a standard font has been drawn with (it is not embedded).
+    private(set) var used = false
+
     /// Returns the resource name (e.g. `F1`) for a default font.
     func getFont(_ baseFont: String) -> String {
+        used = true
         let key = "standardfont:" + baseFont
         let objectNumber = file.registry.getOrAdd(key) {
             let number = file.reserveObject()
