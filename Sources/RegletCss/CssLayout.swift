@@ -1589,7 +1589,7 @@ extension CssLayout {
     private func placeFloat(_ box: CssBlock, _ top: Double, _ left: Double, _ width: Double) throws {
         let style = box.style
         let edges = Self.edgesOf(style, width)
-        let contentWidth = try box.image.map { CssImageSize.resolve($0, style, width, pageHeight(page(y))).width } ?? shrinkWidth(box, width, edges)
+        let contentWidth = try box.image.map { CssImageSize.resolve($0, style, width, pageHeight(page(self.y))).width } ?? shrinkWidth(box, width, edges)
         let outerWidth = contentWidth + edges.horizontal + edges.margins
         var outerHeight = try contentHeight(box, contentWidth, width, edges) + edges.vertical + edges.marginTop + edges.marginBottom
         let onLeft = style.float == "left"
