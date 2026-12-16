@@ -58,7 +58,7 @@ package enum ParagraphStyleResolver {
         Property(\.textBackground), Property(\.highlight), Property(\.fontFamily),
         Property(\.fontSize), Property(\.textBorder), Property(\.kerning),
         Property(\.characterSpacing), Property(\.horizontalScaling), Property(\.position),
-        Property(\.markFontFamily), Property(\.markFontSize),
+        Property(\.markFontFamily), Property(\.markFontSize), Property(\.markBold),
     ]
 
     /// The effective paragraph style after a possible edit of the named style. `inheritedBase` is

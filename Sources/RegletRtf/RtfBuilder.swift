@@ -28,6 +28,7 @@ final class RtfBuilder {
     private var colorIndex: [Color: Int] = [:]
     private var authors = ["Unknown"]
     private var styleIndex: [String: Int] = [:]
+    private var characterStyleIndex: [String: Int] = [:]
     private var lists: [NumberingDefinition] = []
     private var listIndex: [String: Int] = [:]
     private let counters = ListCounters()
@@ -83,6 +84,12 @@ final class RtfBuilder {
             }
         }
 
+        // Character styles are numbered after the paragraph styles (one number space in RTF).
+        let nextStyle = styleIndex.values.max()! + 1
+        for style in document.characterStyles where characterStyleIndex[style.name] == nil {
+            characterStyleIndex[style.name] = nextStyle + characterStyleIndex.count
+        }
+
         let body = try self.body()
         let styles = try styleSheet()
         let listTables = listTable()
@@ -114,6 +121,14 @@ final class RtfBuilder {
             + "\\margl\(Self.twips(first.margins.left))\\margr\(Self.twips(first.margins.right))"
             + "\\margt\(Self.twips(first.margins.top))\\margb\(Self.twips(first.margins.bottom))"
             + "\\deftab720\\widowctrl\\ftnbj\\aenddoc\\fet2"
+        if !document.defaults.addParagraphSpacing {
+            // The gap between two paragraphs is the larger of their spaces, as Word lays out a DOCX without
+            // w:doNotUseHTMLParagraphAutoSpacing (and writes this word for it); without it Word adds them up.
+            rtf += "\\htmautsp"
+        }
+        // The tab after a list number goes to the item's hanging indent, as Word lays out a DOCX (and writes this word
+        // for it); without it Word takes the next tab stop, a right-aligned one at the end of a contents line included.
+        rtf += "\\noindnmbrts"
         if evenAndOdd { rtf += "\\facingp" }
         if let language = language() { rtf += "\\deflang\(language)" }
         rtf += "\n" + body + "}\n"
@@ -182,6 +197,12 @@ final class RtfBuilder {
             runProperties(&sheet, RunFormatResolver.resolve(TextRun(text: ""), paragraphStyle: style, characterStyle: nil))
             sheet += "\\sbasedon0\\snext0 \(Self.name(name));}\n"
         }
+        // In the order of the document's character styles (.NET's dictionary keeps the order they were added in).
+        var written = Set<String>()
+        for style in document.characterStyles where written.insert(style.name).inserted {
+            guard let number = characterStyleIndex[style.name] else { continue }
+            sheet += "{\\*\\cs\(number)\\additive" + characterStyleProperties(style) + " " + Self.name(style.name) + ";}\n"
+        }
         return sheet + "}\n"
     }
 
@@ -202,17 +223,19 @@ final class RtfBuilder {
                     case .lowerRoman: format = 2
                     case .upperLetter: format = 3
                     case .lowerLetter: format = 4
+                    case .decimalZero: format = 22
                     default: format = 0
                     }
                 }
                 table += "{\\listlevel\\levelnfc\(format)\\levelnfcn\(format)\\leveljc0\\leveljcn0\\levelfollow\(Self.follow(spec.suffix))"
                     + "\\levelstartat\(bullet ? 1 : spec.start)"
+                if !bullet && spec.legalNumbering { table += "\\levellegal1" }
                 table += bullet
-                    ? "{\\leveltext\\'01" + Self.escape(Self.bulletText(level)) + ";}{\\levelnumbers;}"
-                    : "{\\leveltext\\'02\\'" + String(format: "%02x", level) + ".;}{\\levelnumbers\\'01;}"
+                    ? "{\\leveltext\\'01" + Self.escape(spec.label ?? Self.bulletText(level)) + ";}{\\levelnumbers;}"
+                    : Self.levelText(spec.label ?? ListNumbers.defaultPattern(level))
                 if spec.numberBold { table += "\\b" }
                 if let color = spec.numberColor { table += "\\cf\(colorIndex(color))" }
-                table += "\\fi-360\\li\((level + 1) * 720)}"
+                table += "\\fi\(Self.twips(points: ListIndents.firstLine(spec)))\\li\(Self.twips(points: ListIndents.left(spec, level)))}"
             }
             table += "\\listid\(index + 1)}"
         }
@@ -263,6 +286,13 @@ final class RtfBuilder {
             + "\\footery\(Self.twips(section.footerDistance ?? Typography.headerFooterDistance))"
         if section.orientation == .landscape { out += "\\lndscpsxn" }
         if let start = section.pageNumberStart { out += "\\pgnrestart\\pgnstarts\(start)" }
+        switch section.pageNumberFormat {
+        case .lowerRoman?: out += "\\pgnlcrm"
+        case .upperRoman?: out += "\\pgnucrm"
+        case .lowerLetter?: out += "\\pgnlcltr"
+        case .upperLetter?: out += "\\pgnucltr"
+        default: break
+        }
         if let columns = section.textColumns, columns > 1 { out += "\\cols\(columns)" }
         if let numbering = section.lineNumbering {
             out += "\\linemod\(numbering.countBy)\\linex\(Self.twips(numbering.distance))\\linestarts\(numbering.start)"
@@ -344,7 +374,18 @@ final class RtfBuilder {
                 style.fontSize = Typography.headingSize(.level1)
                 try paragraph(style, [TextRun(text: title)], compact: false, nil)
             }
-            try paragraph(.default, [try Field(instruction: "TOC \\o \"1-\(contents.maxLevel)\" \\h \\z \\u", result: "")], compact: false, nil)
+            let tocCode = "TOC \\o \"1-\(contents.maxLevel)\" \\h \\z \\u"
+            if let entries = contents.entries, !entries.isEmpty {
+                // The entries the source showed are the field's result, as Word writes it: the field opens in the
+                // first entry and closes after the last.
+                for (index, entry) in entries.enumerated() {
+                    try paragraph(effectiveStyle(of: entry), entry.inlines, compact: spacing.isCompact(entry), nil,
+                                  before: index == 0 ? "{\\field{\\*\\fldinst " + Self.escape(tocCode) + "}{\\fldrslt " : nil,
+                                  after: index == entries.count - 1 ? "}}" : nil)
+                }
+                break
+            }
+            try paragraph(.default, [try Field(instruction: tocCode, result: "")], compact: false, nil)
             try notice("a table of contents is written as a field without entries; Word fills it when the fields are updated.")
         case is PageBreak:
             try flushBreak()
@@ -391,8 +432,10 @@ final class RtfBuilder {
     }
 
     /// A paragraph; `marker` holds the list (table index, level) and marker text of a list item's first paragraph.
-    private func paragraph(_ style: ParagraphStyle, _ inlines: [Inline], compact: Bool, _ marker: Marker?, outline: Int? = nil) throws {
+    private func paragraph(_ style: ParagraphStyle, _ inlines: [Inline], compact: Bool, _ marker: Marker?, outline: Int? = nil,
+                           before: String? = nil, after: String? = nil) throws {
         afterTable = false
+        let start = out.utf8.count
         out += "\\pard\\plain"
         if tableDepth > 0 {
             out += "\\intbl"
@@ -401,12 +444,21 @@ final class RtfBuilder {
         if let name = style.styleName, !name.isEmpty, let index = styleIndex[name] { out += "\\s\(index)" }
         if let outline { out += "\\outlinelevel\(outline)" }
         paragraphProperties(&out, style, compact: compact)
-        if let marker { out += "\\ls\(marker.list)\\ilvl\(marker.level)" }
+        if let marker {
+            // A list paragraph states even a zero indent, as Word does: without it a reader may take the level's.
+            if (style.leftIndent?.points ?? 0) == 0 { out += "\\li0" }
+            if (style.firstLineIndent?.points ?? 0) == 0 { out += "\\fi0" }
+            out += "\\ls\(marker.list)\\ilvl\(marker.level)"
+        }
 
-        // The paragraph mark takes the paragraph's run formatting (its size sets the height of an empty line).
-        let mark = RunFormatResolver.resolve(TextRun(text: ""), paragraphStyle: style, characterStyle: nil)
+        // The paragraph mark takes the paragraph's run formatting under its own font (its size sets the height of an
+        // empty line); a list's number has the mark's formatting, as in Word.
+        let mark = RunFormatResolver.resolve(
+            try TextRun(text: "", bold: style.markBold, fontFamily: style.markFontFamily, fontSize: style.markFontSize),
+            paragraphStyle: style, characterStyle: nil)
         runProperties(&out, mark)
         out += " "
+        let properties = String(out.utf8.dropFirst(start))!
         if let marker {
             // The marker as text for readers without list tables; RTF readers that know them skip \listtext.
             out += "{\\listtext\\pard\\plain"
@@ -425,7 +477,14 @@ final class RtfBuilder {
             out += pending + " "
             pendingBreak = nil
         }
+        // (before and after: the start and end of a field whose result runs over several paragraphs)
+        if let before { out += before }
         try self.inlines(inlines, style)
+        if let after {
+            // The field's group began in an earlier paragraph: closing it restores that paragraph's formatting, so
+            // this one's is stated again before its mark, as Word writes it.
+            out += after + properties
+        }
 
         // A tracked change without an end ends with its paragraph.
         openRevisions.removeAll { !revisions.endedIds.contains($0.id) }
@@ -492,6 +551,22 @@ final class RtfBuilder {
         }
         // RTF limits a border to 75 twips (3.75 pt).
         output += "\\brdrw\(min(max(Self.twips(border.width), 1), 75))\\brdrcf\(colorIndex(border.color))"
+    }
+
+    /// The formatting a character style sets (font and size only when it sets them).
+    private func characterStyleProperties(_ style: CharacterStyle) -> String {
+        var text = ""
+        runProperties(&text, RunFormatResolver.resolve(TextRun(text: ""), paragraphStyle: nil, characterStyle: style))
+        // runProperties begins with \fN\fsN: a style that sets neither leaves them to the run.
+        let units = Array(text.utf8)
+        var fontEnd = 0
+        while !(units[fontEnd] == 0x5C && units[fontEnd + 1] == 0x66 && units[fontEnd + 2] == 0x73) { fontEnd += 1 }
+        var sizeEnd = fontEnd + 3
+        while sizeEnd < units.count, units[sizeEnd] >= 0x30, units[sizeEnd] <= 0x39 { sizeEnd += 1 }
+        func part(_ range: Range<Int>) -> String { String(decoding: units[range], as: UTF8.self) }
+        return (RunFormatResolver.fontName(style.fontFamily) == nil ? "" : part(0..<fontEnd))
+            + (style.fontSize == nil ? "" : part(fontEnd..<sizeEnd))
+            + part(sizeEnd..<units.count)
     }
 
     private func runProperties(_ output: inout String, _ run: TextRun) {
@@ -562,7 +637,11 @@ final class RtfBuilder {
                 let instruction = target.hasPrefix("#")
                     ? "HYPERLINK \\l \"" + Self.fieldText(String(target.dropFirst())) + "\""
                     : "HYPERLINK \"" + Self.fieldText(target) + "\""
-                out += "{\\field{\\*\\fldinst \(Self.escape(instruction))}{\\fldrslt "
+                // A link to a bookmark carries an empty data field, as Word writes it: without one, Word rebuilds
+                // the field while it reads the file, and a page reference inside it (a table of contents entry)
+                // is calculated before there are pages and shows 1.
+                out += "{\\field{\\*\\fldinst \(Self.escape(instruction))" + (target.hasPrefix("#") ? "{\\*\\datafield }" : "")
+                    + "}{\\fldrslt "
                 try inlines(link.inlines, style)
                 out += "}}"
             case let bookmark as Bookmark:
@@ -579,13 +658,13 @@ final class RtfBuilder {
             case is PageCountField:
                 try field("NUMPAGES", "1", style)
             case let date as DateField:
-                try field("DATE", Self.date(date.value), style)
+                try field(DatePicture.instruction(date), DatePicture.format(date.value ?? Date(), date.format), style)
             case let property as DocPropertyField:
                 try field("DOCPROPERTY " + Self.fieldArgument(property.name), document.metadata.customProperties?[property.name], style)
             case let variable as DocVariableField:
                 try field("DOCVARIABLE " + Self.fieldArgument(variable.name), document.metadata.variables?[variable.name], style)
             case let pageRef as PageRefField:
-                try field("PAGEREF " + Self.fieldArgument(pageRef.bookmarkName) + " \\h", "1", style)
+                try field("PAGEREF " + Self.fieldArgument(pageRef.bookmarkName) + " \\h", pageRef.result ?? "1", style)
             case let field as Field:
                 try self.field(field.instruction.trimmingCharacters(in: .whitespacesAndNewlines), field.result, style)
             case let entry as IndexEntry:
@@ -616,8 +695,13 @@ final class RtfBuilder {
         if raw.text.isEmpty { return }
         let run = RunFormatResolver.resolve(
             raw, paragraphStyle: style, characterStyle: RunFormatResolver.find(document.characterStyles, raw.characterStyleName))
-        // \plain: a run states its own formatting and inherits nothing switched on at the paragraph mark.
+        // \plain: a run states its own formatting and inherits nothing switched on at the paragraph mark. Its
+        // character style is named as well (Word, for one, does not show the Hyperlink style of a table of
+        // contents entry, but does show the same formatting given directly).
         out += "{\\plain"
+        if let characterStyle = raw.characterStyleName, let number = characterStyleIndex[characterStyle] {
+            out += "\\cs\(number)"
+        }
         runProperties(&out, run)
         revision()
         out += " " + Self.escape(run.text) + "}"
@@ -742,12 +826,6 @@ final class RtfBuilder {
         return calendar
     }()
 
-    /// A date field's result: its value's day in UTC, without a value today's local date (as .NET writes it).
-    private static func date(_ value: Date?) -> String {
-        let parts = (value == nil ? Calendar(identifier: .gregorian) : utc).dateComponents([.year, .month, .day], from: value ?? Date())
-        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
-    }
-
     /// The packed date and time of Word's binary format (DTTM), which RTF uses for revisions and comments.
     private static func dttm(_ value: Date) -> Int64 {
         let parts = utc.dateComponents([.year, .month, .day, .hour, .minute, .weekday], from: value)
@@ -815,31 +893,67 @@ final class RtfBuilder {
                 for block in item.blocks {
                     if !marked, let paragraph = block as? Paragraph {
                         let marker = Marker(list: index, level: ilvl, text: counters.next(definition, ilvl, bullet: Self.bulletText(ilvl)), spec: spec)
-                        try self.paragraph(Self.listStyle(effectiveStyle(of: paragraph), ilvl, hanging: true), paragraph.inlines,
+                        try self.paragraph(try Self.listStyle(effectiveStyle(of: paragraph), spec, ilvl, hanging: true), paragraph.inlines,
                                            compact: spacing.isCompact(paragraph), marker)
                         marked = true
                     } else if let continuation = block as? Paragraph {
                         // Further paragraphs of the item line up with its text.
-                        try paragraph(Self.listStyle(effectiveStyle(of: continuation), ilvl, hanging: false), continuation.inlines,
+                        try paragraph(try Self.listStyle(effectiveStyle(of: continuation), spec, ilvl, hanging: false), continuation.inlines,
                                       compact: spacing.isCompact(continuation), nil)
                     } else {
                         try self.block(block, available)
                     }
                 }
-                if !marked {
+                // An item that only holds nested lists (as Word writes deeper ODT levels) has no number of its own, as in
+                // DOCX and PDF: an empty numbered paragraph would count and shift the later numbers.
+                if !marked && !(!item.blocks.isEmpty && item.blocks.allSatisfy({ $0 is ListBlock })) {
                     let marker = Marker(list: index, level: ilvl, text: counters.next(definition, ilvl, bullet: Self.bulletText(ilvl)), spec: spec)
-                    try paragraph(Self.listStyle(.default, ilvl, hanging: true), [], compact: true, marker)
+                    try paragraph(try Self.listStyle(.default, spec, ilvl, hanging: true), [], compact: true, marker)
                 }
             }
         }
         listLevel = parent
     }
 
-    private static func listStyle(_ style: ParagraphStyle, _ level: Int, hanging: Bool) -> ParagraphStyle {
+    /// The indents of an item's paragraph at its level (`ListIndents`): the numbered one takes the level's first-line
+    /// indent unless it has its own; further paragraphs line up with the item's text.
+    private static func listStyle(_ style: ParagraphStyle, _ spec: NumberingLevel, _ level: Int, hanging: Bool) throws -> ParagraphStyle {
         var result = style
-        result.leftIndent = try? Length(points: (style.leftIndent?.points ?? 0) + Double(level + 1) * 36)
-        if hanging { result.firstLineIndent = style.firstLineIndent ?? (try? Length(points: -18)) }
+        result.leftIndent = try Length(points: ListIndents.itemLeft(spec, level, style))
+        if hanging { result.firstLineIndent = try Length(points: ListIndents.itemFirstLine(spec, style)) }
         return result
+    }
+
+    /// A numbered level's \leveltext and \levelnumbers: the pattern's %1 to %9 become the characters 0 to 8, and
+    /// \levelnumbers gives where each stands (the length character being 0).
+    private static func levelText(_ pattern: String) -> String {
+        // UTF-16 units, as .NET indexes the string.
+        let units = Array(pattern.utf16)
+        var text = ""
+        var numbers = ""
+        var length = 0
+        var literal: [UInt16] = []
+        func flush() {
+            // Escaped together, so a surrogate pair stays one character.
+            text += escape(String(decoding: literal, as: UTF16.self))
+            literal.removeAll()
+        }
+        var index = 0
+        while index < units.count && length < 255 {
+            let unit = units[index]
+            length += 1
+            if unit == 0x25, index + 1 < units.count, units[index + 1] >= 0x31, units[index + 1] <= 0x39 {
+                index += 1
+                flush()
+                text += "\\'" + String(format: "%02x", Int(units[index] - 0x31))
+                numbers += "\\'" + String(format: "%02x", length)
+            } else {
+                literal.append(unit)
+            }
+            index += 1
+        }
+        flush()
+        return "{\\leveltext\\'" + String(format: "%02x", length) + text + ";}{\\levelnumbers" + numbers + ";}"
     }
 
     private static func bulletText(_ level: Int) -> String {

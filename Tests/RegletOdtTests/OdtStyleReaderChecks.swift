@@ -123,7 +123,8 @@ final class OdtStyleReaderChecks: XCTestCase {
         XCTAssertEqual(direct.borders, ParagraphBorders.none, "border none clears the inherited border")
         XCTAssertEqual(direct.lineSpacing?.rule, .exactly, "a length is an exact height")
         XCTAssertEqual(direct.bold, true, "the run formatting of the parent style")
-        XCTAssertNil(direct.styleName, "an automatic style is not kept as a reference")
+        // PR #3 (.NET NamedStyleOf): an automatic style stands for the named style it is made from.
+        XCTAssertEqual(direct.styleName, "Basis", "an automatic style keeps its named parent as the reference")
         let tab = try XCTUnwrap(direct.tabStops?.first)
         XCTAssertEqual(tab.position.points, (try Length(centimeters: 3)).points, accuracy: 1e-9,
                        "ODF counts from the indent, the model from the margin")

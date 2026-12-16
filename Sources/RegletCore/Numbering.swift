@@ -11,8 +11,29 @@ public struct NumberingLevel: Hashable, Sendable {
     public let numberColor: Color?
     /// The number or bullet is written in bold.
     public let numberBold: Bool
-    /// What follows the marker before the text. DOCX and ODT keep it; the PDF always starts the text at the item indent.
+    /// What follows the marker before the text: a tab (default), a space or nothing. DOCX (`w:suff`), RTF
+    /// (`\levelfollow`) and ODT (`text:label-followed-by`) keep it; the PDF starts the text after a tab at the item
+    /// indent, else right after the marker.
     public let suffix: ListSuffix
+    /// The marker's text. For a numbered level a pattern in which `%1` to `%9` stand for the current numbers of levels
+    /// 1 to 9, each in its own level's format: `"%1.%2"`, `"(%3)"`, `"Section %1.%2"`, `"ARTICLE %1."`. For a bullet
+    /// level the bullet character. Nil (default) means the level's number with a dot (`"%N."`), or the writer's own
+    /// bullet. DOCX (`w:lvlText`) and RTF (`\leveltext`) keep any pattern; ODT keeps the text before and after the
+    /// numbers and how many levels are shown.
+    public package(set) var label: String?
+    /// The numbers of the levels above this one in `label` are written as Arabic numerals, whatever their own format;
+    /// this level's own number keeps its format, as Word shows it (Word's legal numbering, `w:isLgl`: "Section 1.01"
+    /// under "ARTICLE I", the 01 being this level's zero-padded number). False (default) uses each level's format.
+    public package(set) var legalNumbering: Bool
+    /// Where the text of an item at this level starts, from the left edge of the text area (Word's `w:ind` of the
+    /// level, RTF's `\li` of `\listlevel`, ODT's `fo:margin-left` of the level). Nil (default) means 0.5 inch per level
+    /// (36 pt for the first level, 72 pt for the second …). The paragraph of an item adds its own
+    /// `ParagraphStyle.leftIndent` to it.
+    public package(set) var leftIndent: Length?
+    /// Where the first line of an item starts, the marker with it, relative to `leftIndent`: negative hangs the marker
+    /// to the left of the text (Word's hanging indent). Nil (default) means −18 pt. The paragraph of an item can set its
+    /// own `ParagraphStyle.firstLineIndent`, which wins over this.
+    public package(set) var firstLineIndent: Length?
 
     /// Creates a level.
     /// - Throws: `RegletError.invalidArgument` if the start value is less than 1.
@@ -22,7 +43,11 @@ public struct NumberingLevel: Hashable, Sendable {
         start: Int = 1,
         numberColor: Color? = nil,
         numberBold: Bool = false,
-        suffix: ListSuffix = .tab
+        suffix: ListSuffix = .tab,
+        label: String? = nil,
+        legalNumbering: Bool = false,
+        leftIndent: Length? = nil,
+        firstLineIndent: Length? = nil
     ) throws {
         guard start >= 1 else {
             throw RegletError.invalidArgument("Start value must be at least 1.")
@@ -33,6 +58,17 @@ public struct NumberingLevel: Hashable, Sendable {
         self.numberColor = numberColor
         self.numberBold = numberBold
         self.suffix = suffix
+        self.label = label
+        self.legalNumbering = legalNumbering
+        self.leftIndent = leftIndent
+        self.firstLineIndent = firstLineIndent
+    }
+
+    /// A copy with changes (the C# `with` expression).
+    package func copy(_ change: (inout NumberingLevel) -> Void) -> NumberingLevel {
+        var result = self
+        change(&result)
+        return result
     }
 }
 

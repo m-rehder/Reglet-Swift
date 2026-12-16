@@ -28,7 +28,8 @@ package enum AlignmentTabs {
                 lineNumbering: section.lineNumbering, startType: section.startType,
                 pageBorders: section.pageBorders,
                 headerDistance: section.headerDistance, footerDistance: section.footerDistance,
-                headerPushesBody: section.headerPushesBody)
+                headerPushesBody: section.headerPushesBody,
+                pageNumberFormat: section.pageNumberFormat)
         }
         return try changed ? document.with(sections: sections) : document
     }

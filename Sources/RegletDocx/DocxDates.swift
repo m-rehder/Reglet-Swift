@@ -14,11 +14,4 @@ enum DocxDates {
             format: "%04d-%02d-%02dT%02d:%02d:%02dZ",
             parts.year!, parts.month!, parts.day!, parts.hour!, parts.minute!, parts.second!)
     }
-
-    static func utcDate(_ date: Date) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
-    }
 }

@@ -5,11 +5,6 @@ import RegletCore
 /// paragraphs with breaks and alignment, headings, lists, tables and page
 /// breaks.
 final class PdfBlockRenderer {
-    /// Indent per list level in points.
-    /// The text of a list level is indented 36 pt per level and the marker hangs 18 pt before it,
-    /// as in DOCX (`w:ind left = level * 720, hanging 360`) and ODT.
-    static let listIndent = 36.0
-    static let listHanging = 18.0
     /// Baseline shift superscript, relative to the font size.
     static let superscriptShiftFactor = 0.33
     /// Baseline shift subscript, relative to the font size.
@@ -677,7 +672,7 @@ final class PdfBlockRenderer {
                 } else if let link = inline as? Hyperlink {
                     append(link.inlines)
                 } else if let date = inline as? DateField {
-                    text += Self.formatDate(date.value ?? Date())
+                    text += DatePicture.format(date.value ?? Date(), date.format)
                 }
             }
         }
@@ -727,21 +722,11 @@ final class PdfBlockRenderer {
             case let hyperlink as Hyperlink:
                 appendInlines(&builder, hyperlink.inlines)
             case let date as DateField:
-                builder += Self.formatDate(date.value ?? Date())
+                builder += DatePicture.format(date.value ?? Date(), date.format)
             default:
                 break
             }
         }
-    }
-
-    /// Formats a date as `yyyy-MM-dd` in UTC. Created per call because
-    /// `DateFormatter` is not thread-safe; the writers are documented as safe
-    /// for parallel use.
-    static func formatDate(_ date: Date) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
     }
 
     // MARK: - Paragraphs
@@ -814,7 +799,12 @@ final class PdfBlockRenderer {
                 let markerFont = page.fontCatalog.getFont(nil, marker.bold, false)
                 let markerEnd = markerStart + markerFont.measure(marker.text, defaults.fontSize.points)
                 let minGap = defaults.fontSize.points * Self.minTabGapEm
-                if markerEnd + minGap > leftEdge + firstLineOffset {
+                if marker.suffix == .nothing {
+                    // The text follows the marker directly (Space: after the width of a space).
+                    firstLineOffset = markerEnd - leftEdge
+                } else if marker.suffix == .space {
+                    firstLineOffset = markerEnd + markerFont.measure(" ", defaults.fontSize.points) - leftEdge
+                } else if markerEnd + minGap > leftEdge + firstLineOffset {
                     firstLineOffset = nextTab(nil, page.left, markerEnd, minGap).0 - leftEdge
                 }
             }
@@ -1095,36 +1085,59 @@ final class PdfBlockRenderer {
 
     func renderList(_ list: ListBlock, _ parentLevel: Int) throws {
         let level = max(list.nestingLevel, parentLevel + 1)
-        let markerX = page.left + Double(level) * Self.listIndent - Self.listHanging
-        let contentIndent = Double(level) * Self.listIndent
         let scope = spacing.enterList(list)
         defer { _ = scope }
 
         let spec = try numbering.level(list, level)
 
+        // The text starts at the level's indent (ListIndents), the marker at its first-line indent.
+        let levelIndex = min(max(level, 1), NumberingDefinition.maxLevels) - 1
+        let contentIndent = ListIndents.left(spec, levelIndex)
+
         // OF-B02: a list continues the numbering of the same definition and level (the model
         // shares one definition per list style); a fresh definition starts at its level start.
         func counter(_ level: Int) -> String { "\(level)\u{0}\(list.numberingName)" }
         var number = spec.kind == .number ? listNumbers[counter(level)] ?? spec.start - 1 : 0
+        let definition = try numbering.definition(list)
         for item in list.items {
-            number += 1
-
-            // A new item restarts the deeper levels, as Word and LibreOffice count them.
-            for deeper in (level + 1)..<(NumberingDefinition.maxLevels + 1) {
-                listNumbers[counter(deeper)] = nil
+            // An item that only holds a nested list (as Word writes deeper ODT levels) has no number or marker of its
+            // own: its lists are drawn at their own level, as DOCX writes them.
+            if !item.blocks.isEmpty, item.blocks.allSatisfy({ $0 is ListBlock }) {
+                for nested in item.blocks { try renderBlock(nested, contentIndent, level, nil) }
+                continue
             }
 
+            number += 1
+
+            // A new item restarts the deeper levels, as Word and LibreOffice count them; its own number is known to the
+            // lists inside it (a label such as "%1.%2" shows it).
+            for deeper in stride(from: level + 1, through: NumberingDefinition.maxLevels, by: 1) {
+                listNumbers[counter(deeper)] = nil
+            }
+            if spec.kind == .number { listNumbers[counter(level)] = number }
+
+            // The marker stands where the item's first line starts: the paragraph's own indents over the level's.
+            let firstStyle = (item.blocks.first as? Paragraph).map(styleOf) ?? ParagraphStyle.default
+            let markerX = page.left + ListIndents.itemLeft(spec, levelIndex, firstStyle) + ListIndents.itemFirstLine(spec, firstStyle)
+            let current = number
             var marker: ListMarker? = ListMarker(
                 text: spec.kind == .number
-                    ? ListNumbers.format(number, spec.format) + "." : bullet(level),
-                x: markerX, color: spec.numberColor, bold: spec.numberBold)
+                    ? ListNumbers.label(definition, levelIndex) { at in
+                        at == levelIndex ? current : self.listNumbers[counter(at + 1)] ?? definition.levels[at].start
+                    }
+                    : bulletOf(spec, level),
+                x: markerX, color: spec.numberColor,
+                bold: spec.numberBold || (firstStyle.markBold ?? firstStyle.bold) == true,
+                suffix: spec.suffix)
 
             for (index, block) in item.blocks.enumerated() {
                 let next = index + 1 < item.blocks.count ? item.blocks[index + 1] : nil
                 switch block {
                 case let paragraph as Paragraph:
+                    // (the numbered paragraph's first line starts with its marker, which stands at its first-line indent)
                     try renderParagraph(
-                        styleOf(paragraph), paragraph.inlines, nil, contentIndent, marker,
+                        marker == nil ? styleOf(paragraph) : styleOf(paragraph).with(firstLineIndent: nil),
+                        paragraph.inlines, nil, contentIndent, marker,
                         compact: spacing.isCompact(paragraph))
                 case let heading as Heading:
                     try renderHeading(heading, contentIndent, marker, firstLineHeight(next))
@@ -1149,6 +1162,12 @@ final class PdfBlockRenderer {
         }
     }
 
+    /// A bullet level's own character when the font can draw it, else the default bullet of the level.
+    func bulletOf(_ spec: NumberingLevel, _ level: Int) -> String {
+        if let own = spec.label, page.fontCatalog.getFont(nil, false, false).canEncode(own) { return own }
+        return bullet(level)
+    }
+
     /// The bullet of a level (three characters in rotation, as in DOCX and ODT); a font that
     /// cannot encode it falls back to "•".
     func bullet(_ level: Int) -> String {
@@ -1169,4 +1188,5 @@ struct ListMarker {
     let x: Double
     var color: Color? = nil
     var bold = false
+    var suffix = ListSuffix.tab
 }

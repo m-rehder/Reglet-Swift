@@ -107,6 +107,7 @@ public enum DocxDocumentReader {
         resources.headingStyles = try readHeadingStyles(zip)
         resources.tableStyles = readTableStyles(stylesPart)
         resources.paragraphDefaults = paragraphDefaults
+        resources.defaultParagraphStyleId = defaultStyleId(stylesPart, "paragraph", paragraphLinks)
         resources.paragraphStyleFormatsWithDefaults =
             DocxStyleReading.withParagraphDefaults(paragraphDefaults, paragraphFormats)
         resources.paragraphRunFormats = paragraphRunFormats
@@ -129,10 +130,13 @@ public enum DocxDocumentReader {
         }
         return try PortableDocument(
             metadata, sections: sections,
-            defaults: try DocxStyleReading.readDocumentDefaults(stylesPart),
+            defaults: try DocxStyleReading.readDocumentDefaults(stylesPart)
+                .with(addParagraphSpacing: addsParagraphSpacing(try readXml(zip, DocxConstants.settingsPart))),
             styles: namedStyles,
             characterStyles: characterStyles,
-            numbering: numberingOrder,
+            // Level indents that are both the defaults are left unset in the model (nil means the default; our writer
+            // always states them). The items were read against the levels as written (itemStyle).
+            numbering: try numberingOrder.map(withoutDefaultIndents),
             sourcePackage: sourcePackage,
             sourceHasUnmodelledContent: !warnings.items.isEmpty,
             sourceUnmodelledWarnings: warnings.items.map(\.message))
@@ -160,6 +164,9 @@ public enum DocxDocumentReader {
         var tableStyles: [String: TableStyle] = [:]
         /// `w:pPrDefault/w:pPr` without the writer's own defaults.
         var paragraphDefaults: XmlElement?
+        /// The id of the default paragraph style (`w:default="1"`, usually Normal): a paragraph without `w:pStyle` has
+        /// its formatting, as in Word.
+        var defaultParagraphStyleId: String?
         /// Paragraph style id → `w:pPr` resolved over `w:basedOn`, on top of the defaults.
         var paragraphStyleFormatsWithDefaults: [String: XmlElement?] = [:]
         /// Paragraph style id → `w:rPr` resolved over `w:basedOn`.
@@ -213,6 +220,29 @@ public enum DocxDocumentReader {
     }
 
     // MARK: - Styles / relationships / metadata
+
+    /// Whether the document's settings say the spaces between paragraphs add up (`w:doNotUseHTMLParagraphAutoSpacing`
+    /// in `w:compat`); without it Word uses the larger of the two.
+    private static func addsParagraphSpacing(_ settings: XmlElement?) -> Bool {
+        guard let setting = settings?.firstElement(w, "compat")?.firstElement(w, "doNotUseHTMLParagraphAutoSpacing") else {
+            return false
+        }
+        return ["1", "true", "on", nil].contains(setting.attribute(w, "val"))
+    }
+
+    /// The id of the default style of one kind (`w:default="1"`, ISO/IEC 29500-1 17.7.4.17), or nil when the document
+    /// marks none or the marked style is not among `links`. Several marked: the first one.
+    private static func defaultStyleId(
+        _ styles: XmlElement?, _ type: String, _ links: [String: DocxStyleReading.StyleLink]
+    ) -> String? {
+        for style in styles?.elements(w, "style") ?? [] {
+            if style.attribute(w, "type") == type, ["1", "true", "on"].contains(style.attribute(w, "default") ?? ""),
+               let id = style.attribute(w, "styleId"), !id.isEmpty, links[id] != nil {
+                return id
+            }
+        }
+        return nil
+    }
 
     /// Heading levels of the paragraph styles. Localized Word documents use
     /// style ids like "berschrift1" or "Titre1"; the level therefore comes from
@@ -564,9 +594,12 @@ public enum DocxDocumentReader {
         var pendingSectionProps: SectionProps?
 
         let bodyElements = body.elements
-        for (position, child) in bodyElements.enumerated() {
+        // Only the last element before the body's sectPr can be the closing paragraph.
+        let closing = bodyElements.lastIndex { $0.name != wSectPr }
+            .flatMap { isBodyClosingParagraph(bodyElements, $0) ? bodyElements[$0] : nil }
+        for child in withTablesOfContents(bodyElements) {
             if isCancelled() { throw RegletError.write("The read operation was cancelled.") }
-            if isBodyClosingParagraph(bodyElements, position) { continue }
+            if child === closing { continue }
 
             if child.name == wSectPr {
                 pendingSectionProps = parseSectionProperties(child)
@@ -612,10 +645,12 @@ public enum DocxDocumentReader {
             firstFooter: try readBand(p.firstFooterReference, numbering, resources, warnings, keepEmpty: true),
             evenHeader: try readBand(p.evenHeaderReference, numbering, resources, warnings),
             evenFooter: try readBand(p.evenFooterReference, numbering, resources, warnings),
+            pageNumberStart: p.pageNumberStart,
             textColumns: p.textColumns,
             startType: p.startType,
             pageBorders: p.pageBorders,
-            headerDistance: p.headerDistance, footerDistance: p.footerDistance)
+            headerDistance: p.headerDistance, footerDistance: p.footerDistance,
+            pageNumberFormat: p.pageNumberFormat)
     }
 
     /// Reads a header/footer part referenced by a sectPr relationship.
@@ -669,14 +704,213 @@ public enum DocxDocumentReader {
             try blocks.add(readTable(element, numbering, resources, warnings))
         } else if element.name == wSdt,
                   let content = element.firstElement(w, "sdtContent") {
-            for child in content.elements {
+            for child in withTablesOfContents(content.elements) {
                 try parseBodyElement(child, blocks, numbering, resources, warnings)
             }
+        } else if element.name == tocGroup {
+            try readTableOfContents(element, blocks, numbering, resources, warnings)
         } else if element.name == wCustomXml {
             for child in element.elements {
                 try parseBodyElement(child, blocks, numbering, resources, warnings)
             }
         }
+    }
+
+    /// The element that holds the paragraphs of a table of contents field (`withTablesOfContents`).
+    private static let tocGroup = XmlName(namespace: "urn:reglet:docx-reader", localName: "table-of-contents")
+
+    /// The elements with the paragraphs of a `TOC` field that runs over several paragraphs (as Word writes one: it
+    /// begins in the first entry and ends in the last) held together in one `tocGroup` element, so they become one
+    /// `TableOfContents` with its entries. A field that ends in its own paragraph, or one with a section break or
+    /// something other than paragraphs inside, stays as it is.
+    private static func withTablesOfContents(_ list: [XmlElement]) -> [XmlElement] {
+        let closes = tocCloses(list)
+        var result: [XmlElement] = []
+        var index = 0
+        while index < list.count {
+            let end = closes[index]
+            if end > 0 {
+                let group = XmlElement(name: tocGroup)
+                for element in list[index...end] { group.appendChild(element) }
+                result.append(group)
+                index = end + 1
+                continue
+            }
+            result.append(list[index])
+            index += 1
+        }
+        return result
+    }
+
+    /// For each paragraph that opens a `TOC` field, the index of the paragraph that closes it (the first after it
+    /// where the fields begun since are all ended and one more), when that comes before a section break or anything
+    /// other than a paragraph; otherwise -1. One pass: each paragraph's field count is taken once, and the open TOC
+    /// fields wait in a heap by the depth that closes them (a file can hold many that never close).
+    private static func tocCloses(_ list: [XmlElement]) -> [Int] {
+        var closes = [Int](repeating: -1, count: list.count)
+        var open = TocHeap() // index, by the depth that closes it (deepest first)
+        var depth = 0 // fields begun less ended, over the paragraphs so far
+        for (index, element) in list.enumerated() {
+            if element.name != wP || element.firstElement(w, "pPr")?.firstElement(w, "sectPr") != nil {
+                open = TocHeap()
+                depth = 0
+                continue
+            }
+
+            depth += fieldDepthChange(element)
+            while let top = open.top, depth <= top.close {
+                open.pop()
+                closes[top.index] = index
+            }
+
+            if openTocBegin(element) != nil {
+                // Closed where the depth after this paragraph falls by one.
+                open.push(index: index, close: depth - 1)
+            }
+        }
+        return closes
+    }
+
+    /// A max-heap of open TOC fields by the depth that closes them.
+    private struct TocHeap {
+        private var items: [(index: Int, close: Int)] = []
+
+        var top: (index: Int, close: Int)? { items.first }
+
+        mutating func push(index: Int, close: Int) {
+            items.append((index, close))
+            var child = items.count - 1
+            while child > 0 {
+                let parent = (child - 1) / 2
+                guard items[child].close > items[parent].close else { break }
+                items.swapAt(child, parent)
+                child = parent
+            }
+        }
+
+        mutating func pop() {
+            items.swapAt(0, items.count - 1)
+            items.removeLast()
+            var parent = 0
+            while true {
+                let left = 2 * parent + 1, right = left + 1
+                var largest = parent
+                if left < items.count, items[left].close > items[largest].close { largest = left }
+                if right < items.count, items[right].close > items[largest].close { largest = right }
+                if largest == parent { break }
+                items.swapAt(parent, largest)
+                parent = largest
+            }
+        }
+    }
+
+    /// The fldChar elements of a paragraph in document order, each with the element that holds it.
+    private static func fieldChars(_ element: XmlElement, _ result: inout [(char: XmlElement, parent: XmlElement)]) {
+        for child in element.elements {
+            if child.name == wFldChar { result.append((child, element)) } else { fieldChars(child, &result) }
+        }
+    }
+
+    /// The run (a child of the paragraph) that begins a `TOC` field the paragraph leaves open, when that is the only
+    /// field it leaves open; otherwise nil.
+    private static func openTocBegin(_ paragraph: XmlElement) -> XmlElement? {
+        var open: [(run: XmlElement, code: String)] = []
+        func walk(_ element: XmlElement) {
+            for child in element.elements {
+                if child.name == wFldChar {
+                    switch child.attribute(w, "fldCharType") {
+                    case "begin": open.append((element, ""))
+                    case "end" where !open.isEmpty: open.removeLast()
+                    default: break
+                    }
+                } else if child.name == wInstrText, !open.isEmpty {
+                    open[open.count - 1].code += child.text
+                }
+                walk(child)
+            }
+        }
+        walk(paragraph)
+        guard open.count == 1, open[0].run.name == wR,
+              paragraph.elements.contains(where: { $0 === open[0].run }),
+              open[0].code.drop(while: \.isWhitespace).uppercased().hasPrefix("TOC") else { return nil }
+        return open[0].run
+    }
+
+    /// The fields a paragraph begins less the fields it ends.
+    private static func fieldDepthChange(_ paragraph: XmlElement) -> Int {
+        var chars: [(char: XmlElement, parent: XmlElement)] = []
+        fieldChars(paragraph, &chars)
+        return chars.reduce(0) { total, entry in
+            switch entry.char.attribute(w, "fldCharType") {
+            case "begin": return total + 1
+            case "end": return total - 1
+            default: return total
+            }
+        }
+    }
+
+    /// A `TOC` field over several paragraphs: its entries as the document shows them, without the field's begin, code
+    /// and separator (first paragraph) and its end (last paragraph), each read as a paragraph.
+    private static func readTableOfContents(
+        _ group: XmlElement,
+        _ blocks: BlockCollector,
+        _ numbering: [String: NumberingDefinition],
+        _ resources: DocxResources,
+        _ warnings: Warnings
+    ) throws {
+        let paragraphs = group.elements.map { $0.copy() }
+        let first = paragraphs[0]
+        let runs = first.elements(w, "r")
+        let beginRun = openTocBegin(first)
+        let begin = runs.firstIndex { $0 === beginRun } ?? 0
+        let separate = runs[begin...].firstIndex { $0.firstElement(w, "fldChar")?.attribute(w, "fldCharType") == "separate" }
+        let fieldRuns = runs[begin..<(separate.map { $0 + 1 } ?? runs.count)]
+        let code = fieldRuns.prefix(separate.map { $0 - begin } ?? fieldRuns.count)
+            .map { $0.elements(w, "instrText").map(\.text).joined() }.joined()
+        for run in fieldRuns { first.removeChild(run) }
+
+        // The field's end: the last end in the last paragraph.
+        var chars: [(char: XmlElement, parent: XmlElement)] = []
+        fieldChars(paragraphs[paragraphs.count - 1], &chars)
+        if let end = chars.last(where: { $0.char.attribute(w, "fldCharType") == "end" }) {
+            removeDescendant(end.parent, from: paragraphs[paragraphs.count - 1])
+        }
+
+        let collected = BlockCollector()
+        for paragraph in paragraphs {
+            try parseParagraph(paragraph, collected, numbering, resources, warnings)
+        }
+
+        let read = collected.toList()
+        if separate == nil || read.contains(where: { !($0 is Paragraph) }) {
+            // Not entries a table of contents can hold (no result, or a list or heading inside): the paragraphs as
+            // they are, without the field.
+            for block in read { try blocks.add(block) }
+            return
+        }
+
+        let entries = read.compactMap { $0 as? Paragraph }.filter { !$0.inlines.isEmpty }
+        try blocks.add(TableOfContents(maxLevel: tocLevels(code), entries: entries.isEmpty ? nil : entries))
+    }
+
+    /// Removes `target` from the tree under `root` (from the element that holds it).
+    private static func removeDescendant(_ target: XmlElement, from root: XmlElement) {
+        for child in root.elements {
+            if child === target {
+                root.removeChild(child)
+                return
+            }
+            removeDescendant(target, from: child)
+        }
+    }
+
+    /// The deepest level of a TOC field code's `\o "1-3"` switch (1–6), or 3.
+    private static func tocLevels(_ code: String) -> Int {
+        guard let expression = try? NSRegularExpression(pattern: #"\\o\s*"?\s*\d+\s*-\s*(\d+)"#),
+              let match = expression.firstMatch(in: code, range: NSRange(code.startIndex..., in: code)),
+              let range = Range(match.range(at: 1), in: code),
+              code[range].allSatisfy({ $0.isASCII && $0.isNumber }), let level = Int(code[range]) else { return 3 }
+        return min(max(level, 1), 6)
     }
 
     /// Parses a paragraph and appends it to `blocks`: list paragraphs become
@@ -691,7 +925,8 @@ public enum DocxDocumentReader {
         _ warnings: Warnings
     ) throws {
         let pPr = p.firstElement(w, "pPr")
-        let styleName = pPr?.firstElement(w, "pStyle")?.attribute(w, "val")
+        // A paragraph without w:pStyle has the default paragraph style (usually Normal), as one that names it.
+        let styleName = pPr?.firstElement(w, "pStyle")?.attribute(w, "val") ?? resources.defaultParagraphStyleId
         // The formatting of the referenced style counts for the paragraph; its own properties win.
         let effective = DocxStyleReading.effectiveParagraphProperties(pPr, resources.inherited(styleName))
         // ADR-0010: the run formatting of the paragraph style stays on the style, the runs carry
@@ -718,9 +953,11 @@ public enum DocxDocumentReader {
         if let numPr = effective?.firstElement(w, "numPr"),
            let list = readListKind(numPr, numbering, warnings) {
             let inlines = merge(segments, warnings)
-            // A list item keeps the run formatting of its paragraph style; the list provides the
-            // indent, so the paragraph formatting of the style is not applied.
-            let itemStyle = runFormat?.applyTo(.default) ?? .default
+            // A list item keeps the formatting of its paragraph (style and own) with the run formatting of its style;
+            // its indent is the one Word lays it out with, stated against the level's (itemStyle).
+            let index = min(list.level, NumberingDefinition.maxLevels - 1)
+            var itemStyle = try self.itemStyle(pPr, styleName, effective, list.definition.levels[index], index, resources)
+            itemStyle = runFormat?.applyTo(itemStyle) ?? itemStyle
             blocks.addListItem(
                 list.definition, list.level,
                 inlines.isEmpty
@@ -731,7 +968,16 @@ public enum DocxDocumentReader {
 
         if let level = headingLevel(styleName, pPr, resources) {
             let read = try DocxStyleReading.readParagraphStyle(effective)
-            let style = runFormat?.applyTo(read) ?? read
+            var style = runFormat?.applyTo(read) ?? read
+            if let styleName, resources.headingStyles[styleName] != nil {
+                // The document defines its heading style: what it leaves unset is off or zero, as in Word, not the
+                // writers' heading defaults (bold, space before, kept with the next paragraph).
+                style = style.copy {
+                    $0.bold = $0.bold ?? false
+                    $0.spaceBefore = $0.spaceBefore ?? .zero
+                    $0.keepWithNext = $0.keepWithNext ?? false
+                }
+            }
             try blocks.add(Heading(
                 HeadingLevel(rawValue: level)!, inlines: merge(segments, warnings),
                 style: style.with(styleName: styleName)))
@@ -770,6 +1016,47 @@ public enum DocxDocumentReader {
                 try blocks.add(PageBreak())
             }
         }
+    }
+
+    /// The paragraph formatting of a list item. Its indent is the one Word lays the paragraph out with: the
+    /// paragraph's own `w:ind` over the numbering level's over the paragraph style's, attribute by attribute (ISO/IEC
+    /// 29500-1, 17.9.23). The model states it against the level's indent (`ListIndents`): the left indent as what the
+    /// item adds to the level's, the first-line indent only when it differs from the level's. Spacing that the style's
+    /// `w:contextualSpacing` takes away between list paragraphs is left to the writers' list spacing; a zero stays.
+    private static func itemStyle(
+        _ pPr: XmlElement?, _ styleName: String?, _ effective: XmlElement?, _ level: NumberingLevel, _ index: Int,
+        _ resources: DocxResources
+    ) throws -> ParagraphStyle {
+        var style = try DocxStyleReading.readParagraphStyle(effective)
+        let (styleLeft, styleFirst) = indentOf(resources.inherited(styleName)?.firstElement(w, "ind"))
+        let (ownLeft, ownFirst) = indentOf(pPr?.firstElement(w, "ind"))
+        let left = ownLeft ?? level.leftIndent?.points ?? styleLeft ?? 0
+        let first = ownFirst ?? level.firstLineIndent?.points ?? styleFirst ?? 0
+        let added = left - ListIndents.left(level, index)
+        style = style.copy {
+            $0.leftIndent = abs(added) < 0.01 ? nil : .unchecked(added)
+            $0.firstLineIndent = abs(first - ListIndents.firstLine(level)) < 0.01 ? nil : .unchecked(first)
+        }
+
+        if let contextual = effective?.firstElement(w, "contextualSpacing"), DocxStyleReading.isOn(contextual) {
+            // A zero stays: there is nothing for the contextual spacing to take away, and unset would let a writer put
+            // its default spacing there.
+            style = style.copy {
+                $0.spaceBefore = $0.spaceBefore?.points == 0 ? $0.spaceBefore : nil
+                $0.spaceAfter = $0.spaceAfter?.points == 0 ? $0.spaceAfter : nil
+            }
+        }
+        return style
+    }
+
+    /// The left indent and the first-line indent (negative: hanging) a `w:ind` sets, in points; nil for one it does
+    /// not set. A hanging indent wins over a first-line one (ISO/IEC 29500-1, 17.3.1.12).
+    private static func indentOf(_ ind: XmlElement?) -> (left: Double?, firstLine: Double?) {
+        guard let ind else { return (nil, nil) }
+        let left = DocxStyleReading.tryPoints(ind.attribute(w, "left") ?? ind.attribute(w, "start"))
+        let firstLine = DocxStyleReading.tryPoints(ind.attribute(w, "hanging")).map { -$0 }
+            ?? DocxStyleReading.tryPoints(ind.attribute(w, "firstLine"))
+        return (left, firstLine)
     }
 
     /// A paragraph font Word stores on the mark and on every run (as Reglet writes `ParagraphStyle.fontFamily` and
@@ -1052,6 +1339,14 @@ public enum DocxDocumentReader {
                         if let value = try? Field(instruction: field.instruction, result: result) {
                             segments[segments.count - 1].append(value)
                         }
+                    } else if let pageRef = fieldFor(child.attribute(w, "instr")) as? PageRefField, !inMappedFieldResult,
+                              !child.allText.isEmpty {
+                        // A page reference keeps its cached page number.
+                        let result = child.allText
+                        guard result.count <= ReaderGuard.maxTextLength else {
+                            throw RegletError.validation("DOCX: the cached field result exceeds the text limit.")
+                        }
+                        segments[segments.count - 1].append(try PageRefField(bookmarkName: pageRef.bookmarkName, result: result))
                     } else if let inline = fieldFor(child.attribute(w, "instr")), !inMappedFieldResult {
                         segments[segments.count - 1].append(inline)
                     } else {
@@ -1212,9 +1507,15 @@ public enum DocxDocumentReader {
                 if let field = fields.popLast() {
                     if !field.inResult { finishInstruction(field) }
                     if field.general, let location = field.location,
-                       location.0 < segments.count, location.1 < segments[location.0].count,
-                       let replacement = try? Field(instruction: field.instruction.trimmingCharacters(in: .whitespacesAndNewlines), result: field.inResult ? field.result : nil) {
-                        segments[location.0][location.1] = replacement
+                       location.0 < segments.count, location.1 < segments[location.0].count {
+                        let result = field.inResult ? field.result : nil
+                        if let pageRef = segments[location.0][location.1] as? PageRefField {
+                            if let replacement = try? PageRefField(bookmarkName: pageRef.bookmarkName, result: result?.isEmpty == false ? result : nil) {
+                                segments[location.0][location.1] = replacement
+                            }
+                        } else if let replacement = try? Field(instruction: field.instruction.trimmingCharacters(in: .whitespacesAndNewlines), result: result) {
+                            segments[location.0][location.1] = replacement
+                        }
                     }
                 }
             default:
@@ -1227,7 +1528,8 @@ public enum DocxDocumentReader {
             field.instructionDone = true
             if let inline = fieldFor(field.instruction) {
                 field.mapped = true
-                field.general = inline is Field
+                // (a page reference keeps its cached page number as well)
+                field.general = inline is Field || inline is PageRefField
                 // When called, the field itself is not yet in the result part
                 // (or already removed); inMappedFieldResult therefore only
                 // affects enclosing fields.
@@ -1251,7 +1553,7 @@ public enum DocxDocumentReader {
             switch first.uppercased() {
             case "PAGE": return PageNumberField()
             case "NUMPAGES": return PageCountField()
-            case "DATE", "CREATEDATE", "SAVEDATE": return DateField()
+            case "DATE", "CREATEDATE", "SAVEDATE": return DateField(format: InlineReader.datePicture(instruction))
             case "DOCPROPERTY":
                 if let property = argument(1) { return try? DocPropertyField(name: property) }
                 return nil
@@ -1264,6 +1566,17 @@ public enum DocxDocumentReader {
             default:
                 return try? Field(instruction: instruction.trimmingCharacters(in: .whitespacesAndNewlines))
             }
+        }
+
+        /// The date picture of a date field code (`\\@ "M/d/yy"`), or nil.
+        static func datePicture(_ instruction: String) -> String? {
+            guard let expression = try? NSRegularExpression(pattern: #"\\@\s*(?:"([^"]*)"|(\S+))"#),
+                  let match = expression.firstMatch(in: instruction, range: NSRange(instruction.startIndex..., in: instruction))
+            else { return nil }
+            let group = match.range(at: 1).location != NSNotFound ? 1 : 2
+            guard let range = Range(match.range(at: group), in: instruction) else { return nil }
+            let picture = String(instruction[range])
+            return !picture.isEmpty && picture.utf16.count <= DatePicture.maxLength ? picture : nil
         }
 
         /// Reads a `w:object` with an `o:OLEObject` into an `EmbeddedObject` block (ADR-0029). Returns false when the
@@ -2128,9 +2441,26 @@ public enum DocxDocumentReader {
         // the number (AJ04); the nesting depth selects the level. A `w:abstractNum` without an
         // id is stored under "" like in .NET.
         var levelsByAbstractId: [String: [NumberingLevel]] = [:]
+
+        // A definition that only names a numbering style (w:numStyleLink, as a list of a "list style" is written) has
+        // the levels of the definition that defines that style (w:styleLink).
+        var styleDefinitions: [String: XmlElement] = [:]
         for entry in numbering.elements(w, "abstractNum") {
+            if let styleName = entry.firstElement(w, "styleLink")?.attribute(w, "val"), !styleName.isEmpty,
+               !entry.elements(w, "lvl").isEmpty, styleDefinitions[styleName] == nil {
+                styleDefinitions[styleName] = entry
+            }
+        }
+
+        for entry in numbering.elements(w, "abstractNum") {
+            var source = entry
+            if entry.elements(w, "lvl").isEmpty, let linked = entry.firstElement(w, "numStyleLink")?.attribute(w, "val"),
+               !linked.isEmpty, let definition = styleDefinitions[linked] {
+                source = definition
+            }
+
             // Word uses nine levels; a malformed definition with more keeps the first nine.
-            var levels = entry.elements(w, "lvl").prefix(NumberingDefinition.maxLevels).map(readNumberingLevel)
+            var levels = source.elements(w, "lvl").prefix(NumberingDefinition.maxLevels).map(readNumberingLevel)
             if levels.isEmpty { levels.append(try! NumberingLevel()) }
             levelsByAbstractId[entry.attribute(w, "abstractNumId") ?? ""] = levels
         }
@@ -2172,6 +2502,23 @@ public enum DocxDocumentReader {
 
         // AJ04: the color and the weight of the number (the run properties of the level).
         let levelProperties = level.firstElement(w, "rPr")
+        let index = level.attribute(w, "ilvl").flatMap(DocxStyleReading.parseInteger)
+            .map { Int(min(max($0, 0), Double(NumberingDefinition.maxLevels - 1))) } ?? 0
+        let text = level.firstElement(w, "lvlText")?.attribute(w, "val")
+        let fonts = levelProperties?.firstElement(w, "rFonts")
+        let (left, firstLine) = indentOf(level.firstElement(w, "pPr")?.firstElement(w, "ind"))
+
+        // Word 6's numbering (w:legacy, kept by documents made from old ones): with a legacyIndent the text starts at
+        // the paragraph's indent as after a tab; without one it follows the number after legacySpace, with no tab, as
+        // Word lays it out (though its ListLevel.TrailingCharacter reports a tab). Word takes the indents from the
+        // paragraph and its style, not from legacyIndent.
+        var suffix = level.firstElement(w, "suff")?.attribute(w, "val").map { $0 == "space" ? ListSuffix.space : $0 == "nothing" ? .nothing : .tab } ?? .tab
+        if let legacy = level.firstElement(w, "legacy"), ["1", "true", "on"].contains(legacy.attribute(w, "legacy") ?? "") {
+            let legacyIndent = DocxStyleReading.tryPoints(legacy.attribute(w, "legacyIndent")) ?? 0
+            let legacySpace = DocxStyleReading.tryPoints(legacy.attribute(w, "legacySpace")) ?? 0
+            suffix = legacyIndent > 0 ? .tab : legacySpace > 0 ? .space : .nothing
+        }
+
         return try! NumberingLevel(
             kind: isBullet ? .bullet : .number,
             format: isBullet ? .decimal : numberFormatOf(numberFormat),
@@ -2179,7 +2526,24 @@ public enum DocxDocumentReader {
             numberColor: DocxStyleReading.parseHexColor(
                 levelProperties?.firstElement(w, "color")?.attribute(w, "val")),
             numberBold: levelProperties?.firstElement(w, "b").map(DocxStyleReading.isOn) ?? false,
-            suffix: level.firstElement(w, "suff")?.attribute(w, "val").map { $0 == "space" ? .space : $0 == "nothing" ? .nothing : .tab } ?? .tab)
+            suffix: suffix,
+            // The marker's text: Word's lvlText is the model's pattern ("%1.%2", "Section %1.%2"); a bullet becomes Unicode.
+            label: isBullet
+                ? ListNumbers.bulletOrNull(text, fonts?.attribute(w, "ascii") ?? fonts?.attribute(w, "hAnsi"), index)
+                : ListNumbers.patternOrNull(text, index),
+            legalNumbering: !isBullet && (level.firstElement(w, "isLgl").map(DocxStyleReading.isOn) ?? false),
+            leftIndent: left.map(Length.unchecked),
+            firstLineIndent: firstLine.map(Length.unchecked))
+    }
+
+    /// A numbering definition whose levels state the default indents (36 pt a level, hanging 18 pt) as unset.
+    private static func withoutDefaultIndents(_ definition: NumberingDefinition) throws -> NumberingDefinition {
+        let levels = definition.levels.enumerated().map { index, level in
+            ListIndents.areDefault(level.leftIndent?.points, level.firstLineIndent?.points, index)
+                ? level.copy { $0.leftIndent = nil; $0.firstLineIndent = nil }
+                : level
+        }
+        return levels == definition.levels ? definition : try NumberingDefinition(name: definition.name, levels: levels)
     }
 
     /// Applies `w:lvlOverride` of a `w:num`: a restarted level (`w:startOverride`) or a fully
@@ -2200,14 +2564,16 @@ public enum DocxDocumentReader {
                 let old = levels[ilvl]
                 levels[ilvl] = try! NumberingLevel(
                     kind: old.kind, format: old.format, start: numberOf(start),
-                    numberColor: old.numberColor, numberBold: old.numberBold, suffix: old.suffix)
+                    numberColor: old.numberColor, numberBold: old.numberBold, suffix: old.suffix,
+                    label: old.label, legalNumbering: old.legalNumbering,
+                    leftIndent: old.leftIndent, firstLineIndent: old.firstLineIndent)
             }
         }
     }
 
     /// An optional integer value element (`w:start`, `w:startOverride`).
     private static func numberOf(_ element: XmlElement?) -> Int {
-        guard let text = element?.attribute(w, "val"), let value = Int(text), value >= 1 else { return 1 }
+        guard let text = element?.attribute(w, "val"), let value = Int32(text).map(Int.init), value >= 1 else { return 1 }
         return value
     }
 
@@ -2218,6 +2584,7 @@ public enum DocxDocumentReader {
         case "lowerRoman": return .lowerRoman
         case "upperLetter": return .upperLetter
         case "lowerLetter": return .lowerLetter
+        case "decimalZero": return .decimalZero
         default: return .decimal
         }
     }
@@ -2278,7 +2645,28 @@ public enum DocxDocumentReader {
             evenFooterReference: bandReference(sectPr, "footerReference", "even"),
             textColumns: columns.flatMap { (2...12).contains($0) ? $0 : nil },
             startType: startType, pageBorders: borders,
-            headerDistance: bandDistance(pgMar, "header"), footerDistance: bandDistance(pgMar, "footer"))
+            headerDistance: bandDistance(pgMar, "header"), footerDistance: bandDistance(pgMar, "footer"),
+            pageNumberStart: pageNumberStartOf(sectPr), pageNumberFormat: pageNumberFormatOf(sectPr))
+    }
+
+    /// The first page number of a section (`w:pgNumType w:start`); nil continues the numbering.
+    private static func pageNumberStartOf(_ sectPr: XmlElement) -> Int? {
+        guard let value = sectPr.firstElement(w, "pgNumType")?.attribute(w, "start"), !value.isEmpty,
+              value.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        // A 32-bit number, as .NET's int.TryParse reads it: larger ones overflow the page arithmetic.
+        return Int32(value).map(Int.init)
+    }
+
+    /// How a section shows its page numbers (`w:pgNumType w:fmt`); nil for Arabic numerals or a format the model lacks.
+    private static func pageNumberFormatOf(_ sectPr: XmlElement) -> ListNumberFormat? {
+        switch sectPr.firstElement(w, "pgNumType")?.attribute(w, "fmt") {
+        case "lowerRoman": return .lowerRoman
+        case "upperRoman": return .upperRoman
+        case "lowerLetter": return .lowerLetter
+        case "upperLetter": return .upperLetter
+        case "decimalZero": return .decimalZero
+        default: return nil
+        }
     }
 
     /// The header or footer distance of `w:pgMar`; nil for a missing value or Word's default 0.5 in.
@@ -2350,5 +2738,7 @@ public enum DocxDocumentReader {
         let pageBorders: PageBorders?
         var headerDistance: Length?
         var footerDistance: Length?
+        var pageNumberStart: Int?
+        var pageNumberFormat: ListNumberFormat?
     }
 }

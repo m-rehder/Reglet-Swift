@@ -11,14 +11,18 @@ public final class TableOfContents: Block {
     public let title: String?
     /// Deepest heading level that appears (1–6; default 3).
     public let maxLevel: Int
+    /// The entries as the source document showed them (the field's last result: entry text, page numbers, links to
+    /// the headings). Nil: a writer makes the entries from the headings.
+    public let entries: [Paragraph]?
 
     /// Creates a table of contents.
     /// - Throws: `RegletError.invalidArgument` if the level is outside 1–6.
-    public init(title: String? = nil, maxLevel: Int = 3) throws {
+    public init(title: String? = nil, maxLevel: Int = 3, entries: [Paragraph]? = nil) throws {
         guard (1...6).contains(maxLevel) else {
             throw RegletError.invalidArgument("Heading level must be between 1 and 6.")
         }
         self.title = title
         self.maxLevel = maxLevel
+        self.entries = entries
     }
 }

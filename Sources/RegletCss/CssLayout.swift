@@ -95,6 +95,14 @@ final class CssLayout {
     // The baselines of the first and last line drawn, for the baseline of an inline-block (CSS 2.1 §10.8.1).
     private var firstBaseline: Double?
     private var lastBaseline: Double?
+    // The baseline of the first item of the flex container being laid out, from its first line (phase 14).
+    private var flexBaseline: Double?
+    // The height layoutOwnBox gives the flex container it lays out next (a stretched or flexed item); nil without one.
+    private var flexDefinite: Double?
+    // Flex items laid out once to see how far they grow across page breaks, nested (14c; .NET `_flexProbes`).
+    private var flexProbes = 0
+    // Heights found by those trial layouts, by box, place and remaining depth (.NET `_probed`).
+    private var probed: [ProbeKey: Double] = [:]
 
     /// What a layout pass changes, to go back to and lay out again (a box or row moved to the next page).
     private struct Snapshot {
@@ -602,6 +610,8 @@ final class CssLayout {
             y = top + imageHeight
         } else if box.inlines != nil {
             try lines(box, contentLeft, contentWidth)
+        } else if box.style.flexContainer {
+            try flex(box, contentLeft, contentWidth)
         } else {
             for child in box.children { try block(child, contentLeft, contentWidth) }
         }
@@ -1384,7 +1394,7 @@ extension CssLayout {
     }
 
     /// Margins (auto as 0) and the borders with padding of each side of a box, in points.
-    private struct BoxEdges {
+    private struct BoxEdges: Hashable {
         let marginTop: Double, marginRight: Double, marginBottom: Double, marginLeft: Double
         let top: Double, right: Double, bottom: Double, left: Double
         var horizontal: Double { left + right }
@@ -1527,7 +1537,7 @@ extension CssLayout {
         let width = try shrinkWidth(box, lineWidth, edges)
         let height = try contentHeight(box, width, lineWidth, edges) + edges.vertical + edges.marginTop + edges.marginBottom
         var ascent = height
-        if !box.style.ownContext && box.image == nil {
+        if (!box.style.ownContext || box.style.flexContainer) && box.image == nil {
             let (_, first, last) = try measureContent(box, width)
             let table = box.children.count == 1 && box.children[0].table != nil
             if let baseline = table ? first : last { ascent = min(height, edges.marginTop + edges.top + baseline) }
@@ -1551,6 +1561,8 @@ extension CssLayout {
         let slot = newSlot()
         let contentTop = top + edges.marginTop + edges.top
         let contentLeft = left + edges.marginLeft + edges.left
+        // A list item as a flex item keeps its marker (floats and inline-blocks have none).
+        mark(box.marker, contentLeft)
         var height: Double
         if let image = box.image {
             height = CssImageSize.resolve(image, style, containingWidth, pageHeight(page(y))).height
@@ -1563,7 +1575,10 @@ extension CssLayout {
             let clips = style.overflow != "visible"
             if clips { clip = newClip() }
             container?.clip = clip
+            // A flex container stretched or flexed to a height lays its items out in it (css-flexbox-1 §9.8).
+            flexDefinite = style.flexContainer ? fixedHeight : nil
             height = try contained(box, contentLeft, contentWidth, contentTop)
+            flexDefinite = nil
             let inside = style.borderBox ? edges.vertical : 0
             if let fixedHeight {
                 height = fixedHeight
@@ -1578,6 +1593,9 @@ extension CssLayout {
             if clips { setClip(clip, padding) }
             clip = outerClip
             if let container { try popContainer(container, padding) }
+        }
+        if let own = box.marker, markers.contains(where: { $0.marker === own }) || insideMarker === own {
+            try drawMarker(own, contentLeft, contentTop + inline.strut(own.style).top)
         }
         try paint(slot, style, left + edges.marginLeft, top + edges.marginTop, contentWidth + edges.horizontal, contentTop + height + edges.bottom)
         try anchor(box, top)
@@ -2067,5 +2085,634 @@ extension CssLayout {
             if area != nil { canvas.layoutEndClip() }
         }
         return result
+    }
+}
+
+/// Flex containers (ADR-0053 phase 14, steps 14a to 14c; .NET `CssLayout.Flex.cs`): lines of items along a row or a
+/// column, sized by css-flexbox-1 §9. The items are laid out as inline-blocks are (their own context, painted above the
+/// flow); their sizes come from the measurement of floats and inline-blocks, once per box and width. Across page breaks
+/// (14c) a line moves whole when it fits on the next page, else breaks inside its items; a column item breaks as a block.
+/// Shortcut: several columns side by side move together, they do not break.
+extension CssLayout {
+    // Each round of resolving the flexible lengths freezes at least one item; past this many the rest keep their sizes.
+    private static let maxFlexRounds = 1000
+    // Items laid out once to see how far they grow across page breaks, nested: past this depth they are not, so that
+    // nested containers on a page break are laid out a bounded number of times (each level costs about eight times more: 30 nested containers over
+    // 400 lines take 0.14 s at depth 2, 1.1 s at 3 and 7 s at 4 in .NET); deeper items keep their measured height.
+    private static let maxFlexProbeDepth = 3
+
+    // In a chain of nested containers the outer trial and the final layout put an inner item at the same place, so each
+    // item is tried once a depth, not once per layout of every container around it. The place decides the pages.
+    private struct ProbeKey: Hashable {
+        let box: ObjectIdentifier, y: Double, width: Double, edges: BoxEdges, fixed: Double?, depth: Int
+    }
+
+    /// Lays an item out at its place to see how high it grows across page breaks, and undoes the layout.
+    private func probe(_ box: CssBlock, _ x: Double, _ y: Double, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges, _ fixedHeight: Double?) throws -> Double {
+        let key = ProbeKey(box: ObjectIdentifier(box), y: (y * 1000).rounded() / 1000, width: (contentWidth * 1000).rounded() / 1000, edges: edges, fixed: fixedHeight, depth: flexProbes)
+        if let known = probed[key] { return known }
+        flexProbes += 1
+        let start = save()
+        let height = try layoutOwnBox(box, x, y, contentWidth, containingWidth, edges, fixedHeight: fixedHeight)
+        restore(start)
+        flexProbes -= 1
+        probed[key] = height
+        return height
+    }
+
+    private final class FlexItem {
+        let box: CssBlock
+        let edges: BoxEdges
+        var style: CssStyle { box.style }
+        /// Borders, padding and margins along the main axis.
+        var extra = 0.0
+        var base = 0.0
+        var min = 0.0
+        var max = Double.infinity
+        /// The content size along the main axis: hypothetical, then resolved.
+        var target = 0.0
+        var frozen = false
+        /// The content size along the cross axis.
+        var cross = 0.0
+        var align = "stretch"
+        /// Its place among the items in the document, the order they are laid out in.
+        let index: Int
+        /// For an item aligned by its baseline: how far that lies below its margin box top.
+        var ascent: Double?
+        /// Held to its max-height, so laid out at that height.
+        var clamped = false
+
+        init(_ box: CssBlock, _ edges: BoxEdges, _ index: Int) {
+            self.box = box
+            self.edges = edges
+            self.index = index
+        }
+    }
+
+    /// A container's height: definite, or a range its content's height is held in.
+    private struct FlexHeight {
+        let definite: Double?
+        let min: Double
+        let max: Double
+    }
+
+    private static func edges(_ edges: BoxEdges, marginTop: Double, marginRight: Double, marginBottom: Double, marginLeft: Double) -> BoxEdges {
+        BoxEdges(marginTop: marginTop, marginRight: marginRight, marginBottom: marginBottom, marginLeft: marginLeft,
+                 top: edges.top, right: edges.right, bottom: edges.bottom, left: edges.left)
+    }
+
+    /// The content of a flex container: its items on one line; out-of-flow children stand where the container starts.
+    private func flex(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double) throws {
+        // Taken before anything else is laid out, so that only this container gets it.
+        let stretchedTo = flexDefinite
+        flexDefinite = nil
+        try resolve()
+        let style = box.style
+        let top = y
+        var items: [FlexItem] = []
+        for child in box.children {
+            if child.outsideFlex {
+                try block(child, contentLeft, contentWidth)
+                y = top
+                continue
+            }
+            let item = FlexItem(child, Self.edgesOf(child.style, contentWidth), items.count)
+            item.align = child.style.alignSelf == "auto" ? style.alignItems : child.style.alignSelf
+            items.append(item)
+        }
+        // order moves the boxes (the document order decides among equals: Swift's sort is not stable), not the reading order.
+        items.sort { ($0.style.order, $0.index) < ($1.style.order, $1.index) }
+
+        // shortcut: vertical padding in percent is taken of the content width, not of the containing block's.
+        let vertical = style.border[0].used + style.border[2].used + style.padding[0].resolve(contentWidth) + style.padding[2].resolve(contentWidth)
+        func height(_ length: CssLength) -> Double? { length.kind == .points ? Swift.max(0, length.value - (style.borderBox ? vertical : 0)) : nil }
+        let range: FlexHeight
+        if let given = stretchedTo ?? height(style.height) {
+            range = FlexHeight(definite: given, min: given, max: given)
+        } else {
+            range = FlexHeight(definite: nil, min: height(style.minHeight) ?? 0, max: height(style.maxHeight) ?? .infinity)
+        }
+        let reverse = style.flexDirection.hasSuffix("-reverse")
+        let outerFirst = firstBaseline
+
+        // A flex container inside an item records its own baseline and gives the outer one back.
+        let outerFlex = flexBaseline
+        flexBaseline = nil
+        let used = style.flexDirection == "row" || style.flexDirection == "row-reverse"
+            ? try flexRow(items, style, contentLeft, contentWidth, top, range, reverse)
+            : try flexColumn(items, style, contentLeft, contentWidth, top, range, reverse)
+        y = top + used
+
+        // The container's baseline is its first item's (css-flexbox-1 §8.5), for an inline-flex box on its line.
+        let own = flexBaseline
+        flexBaseline = outerFlex
+        if let baseline = own { (firstBaseline, lastBaseline) = (outerFirst ?? baseline, baseline) }
+    }
+
+    /// The justify-content keyword along the flex direction: start, end, left and right are physical (css-align-3 §6.1).
+    private static func justification(_ keyword: String, row: Bool, reverse: Bool) -> String {
+        switch keyword {
+        case "start", "left": return reverse ? "flex-end" : "flex-start"
+        case "end": return reverse ? "flex-start" : "flex-end"
+        case "right": return !row ? (reverse ? "flex-end" : "flex-start") : reverse ? "flex-start" : "flex-end"
+        default: return keyword
+        }
+    }
+
+    /// Records the first item's baseline: its first line's, or for an item without a line (a picture, an empty box) its
+    /// bottom border edge (css-flexbox-1 §8.5, css-align-3 §9.1).
+    private func recordFlexBaseline(_ item: FlexItem, _ marginBoxTop: Double, _ marginTop: Double, _ contentWidth: Double, _ contentHeight: Double) throws {
+        guard flexBaseline == nil else { return }
+        let first = item.box.image == nil ? try measureContent(item.box, contentWidth).first : nil
+        flexBaseline = marginBoxTop + marginTop + item.edges.top + (first ?? contentHeight + item.edges.bottom)
+    }
+
+    /// Items side by side, on one line or wrapped onto several (css-flexbox-1 §9.3); returns the height the lines take
+    /// (with the moves to later pages). The places are found in the order the items show; the items are laid out in the
+    /// order of the document, so that the text of the page keeps it.
+    private func flexRow(_ items: [FlexItem], _ style: CssStyle, _ left: Double, _ width: Double, _ top: Double, _ height: FlexHeight, _ reverse: Bool) throws -> Double {
+        let gap = style.columnGap.resolve(width)
+        let wrap = style.flexWrap != "nowrap"
+        for item in items {
+            let (itemStyle, edges) = (item.style, item.edges)
+            let adjust = itemStyle.borderBox ? edges.horizontal : 0
+            item.extra = edges.horizontal + edges.margins
+            let image = item.box.image.map { CssImageSize.resolve($0, itemStyle, width, pageHeight(page(top))).width }
+            let (contentMin, contentMax) = try image.map { ($0, $0) } ?? sizing.intrinsic(item.box)
+            let basis: Double
+            if !itemStyle.flexBasis.isAuto && !itemStyle.flexBasisContent {
+                basis = itemStyle.flexBasis.resolve(width) - adjust
+            } else if !itemStyle.flexBasisContent && !itemStyle.width.isAuto {
+                basis = itemStyle.width.resolve(width) - adjust
+            } else {
+                basis = contentMax
+            }
+            item.base = Swift.max(0, basis)
+            item.max = itemStyle.maxWidth.isNone ? .infinity : Swift.max(0, itemStyle.maxWidth.resolve(width) - adjust)
+            if !itemStyle.minWidth.isAuto {
+                item.min = Swift.max(0, itemStyle.minWidth.resolve(width) - adjust)
+            } else if itemStyle.overflow != "visible" {
+                item.min = 0
+            } else {
+                let suggestion = itemStyle.width.isAuto ? contentMin : Swift.min(contentMin, Swift.max(0, itemStyle.width.resolve(width) - adjust))
+                item.min = Swift.min(suggestion, item.max)
+            }
+        }
+
+        // Each line: its items grown or shrunk into the width, measured at their widths; as high as its highest item,
+        // or as its baseline-aligned items above and below their shared baseline.
+        let lines = wrap ? Self.flexLines(items, width, gap) : [items]
+        var sizes = [Double](repeating: 0, count: lines.count)
+        var ascents = [Double](repeating: 0, count: lines.count)
+        var descents = [Double](repeating: 0, count: lines.count)
+        for (index, line) in lines.enumerated() {
+            Self.resolveFlexible(line, width - gap * Double(Swift.max(0, line.count - 1)))
+            var (highest, ascent, descent) = (0.0, 0.0, 0.0)
+            for item in line {
+                let edges = item.edges
+                item.cross = try contentHeight(item.box, item.target, width, edges)
+                item.clamped = false
+                let most = item.style.maxHeight.value - (item.style.borderBox ? edges.vertical : 0)
+                if item.style.maxHeight.kind == .points && item.cross > most {
+                    // max-height holds the item, and with it the line (the content overflows or is clipped).
+                    item.cross = Swift.max(0, most)
+                    item.clamped = true
+                }
+                let outer = item.cross + edges.vertical + edges.marginTop + edges.marginBottom
+                item.ascent = nil
+                if item.align == "baseline" && !item.style.margin[0].isAuto && !item.style.margin[2].isAuto {
+                    // Its first line's baseline, or its bottom border edge without a line (css-align-3 §9.1).
+                    let first = item.box.image == nil ? try measureContent(item.box, item.target).first : nil
+                    let itemAscent = edges.marginTop + edges.top + (first ?? item.cross + edges.bottom)
+                    item.ascent = itemAscent
+                    ascent = Swift.max(ascent, itemAscent)
+                    descent = Swift.max(descent, outer - itemAscent)
+                } else {
+                    highest = Swift.max(highest, outer)
+                }
+            }
+            (sizes[index], ascents[index], descents[index]) = (Swift.max(highest, ascent + descent), ascent, descent)
+        }
+
+        // The lines in the container's height: a single line fills it, several share it by align-content.
+        let lineGap = wrap ? Self.rowGap(style, height, width) : 0
+        let natural = sizes.reduce(0, +) + lineGap * Double(Swift.max(0, lines.count - 1))
+        let total = height.definite ?? Swift.min(Swift.max(natural, height.min), Swift.max(height.min, height.max))
+        let wrapReverse = style.flexWrap == "wrap-reverse"
+        var positions: [Double] = [0]
+        if wrap {
+            positions = Self.placeLines(&sizes, total, lineGap, style.alignContent, wrapReverse)
+        } else {
+            sizes[0] = total
+        }
+
+        // Top down: a line that crosses a page break moves to the next page whole when it fits there, else it breaks
+        // inside its items as a table row breaks inside its cells (14c); either pushes the lines below it.
+        var placements: [FlexPlacement] = []
+        var shift = 0.0
+        var firstLine = true
+        var grown = 0.0
+        var previous: [FlexItem]?
+        for index in (0..<lines.count).sorted(by: { (positions[$0], $0) < (positions[$1], $1) }) {
+            let line = lines[index]
+            var size = sizes[index]
+            var lineTop = top + positions[index] + shift
+
+            // break-before and break-after of the items are the line's (css-flexbox-1 §10).
+            if cellDepth == 0, let previous, !atPageStart(lineTop),
+               line.contains(where: { $0.style.breakBefore == .page }) || previous.contains(where: { $0.style.breakAfter == .page }) {
+                shift += nextPageStart(lineTop) - lineTop
+                lineTop = nextPageStart(lineTop)
+            }
+            if page(lineTop) != endPage(lineTop + size) && fitsNextPage(size, lineTop) && !atPageStart(lineTop) {
+                shift += nextPageStart(lineTop) - lineTop
+                lineTop = nextPageStart(lineTop)
+            }
+            let free = width - line.reduce(0) { $0 + $1.target + $1.extra } - gap * Double(Swift.max(0, line.count - 1))
+            let (lead, between, share) = Self.justify(Self.justification(style.justifyContent, row: true, reverse: reverse), line, free) {
+                ($0.style.margin[3].isAuto ? 1 : 0) + ($0.style.margin[1].isAuto ? 1 : 0)
+            }
+
+            // A line still crossing a page break is laid out once to see how far its items grow on the pages (lines
+            // moved down inside them); it grows to the tallest, its items stand at its top or stretch to it.
+            let breaking = page(lineTop) != endPage(lineTop + size)
+            func placeLine(_ size: Double) throws -> [FlexPlacement] {
+                var placed: [FlexPlacement] = []
+                // The baseline-aligned items stand flush with the line's cross start: its bottom with wrap-reverse.
+                let baseline = ascents[index] + (wrapReverse ? size - ascents[index] - descents[index] : 0)
+                if firstLine && line.contains(where: { $0.ascent != nil }) && flexBaseline == nil {
+                    // The container's baseline is the one its first line's items share (css-flexbox-1 §8.5).
+                    flexBaseline = lineTop + baseline
+                }
+                var offset = lead
+                for item in line {
+                    let (itemStyle, edges) = (item.style, item.edges)
+                    let stretched = Self.stretched(item, itemStyle.height.isAuto && !itemStyle.margin[0].isAuto && !itemStyle.margin[2].isAuto,
+                                                   size - edges.vertical - edges.marginTop - edges.marginBottom, edges.vertical)
+                    let marginTop: Double, marginBottom: Double
+                    if let itemAscent = item.ascent {
+                        marginTop = edges.marginTop + baseline - itemAscent
+                        marginBottom = size - item.cross - edges.vertical - edges.marginTop - baseline + itemAscent
+                    } else if breaking {
+                        (marginTop, marginBottom) = (edges.marginTop, edges.marginBottom)
+                    } else {
+                        (marginTop, marginBottom) = Self.crossMargins(Self.crossAlign(item.align, wrapReverse), itemStyle.margin[0].isAuto, itemStyle.margin[2].isAuto,
+                                                                      edges.marginTop, edges.marginBottom, size - item.cross - edges.vertical - edges.marginTop - edges.marginBottom)
+                    }
+                    let marginLeft = edges.marginLeft + (itemStyle.margin[3].isAuto ? share : 0)
+                    let marginRight = edges.marginRight + (itemStyle.margin[1].isAuto ? share : 0)
+                    let outer = item.target + edges.horizontal + marginLeft + marginRight
+                    let x = reverse ? left + width - offset - outer : left + offset
+                    if firstLine { try recordFlexBaseline(item, lineTop, marginTop, item.target, item.cross) }
+                    placed.append(FlexPlacement(item: item, x: x, y: lineTop, contentWidth: item.target,
+                                                edges: Self.edges(edges, marginTop: marginTop, marginRight: marginRight, marginBottom: marginBottom, marginLeft: marginLeft),
+                                                fixedHeight: stretched || item.clamped ? item.cross : nil))
+                    offset += outer + gap + between
+                }
+                return placed
+            }
+            // A definite height or a max-height holds the growth (max is the definite height when there is one).
+            let baselineBefore = flexBaseline
+            var linePlacements = try placeLine(size)
+            if breaking && measuring == 0 && flexProbes < Self.maxFlexProbeDepth {
+                var tallest = size
+                for place in linePlacements {
+                    tallest = Swift.max(tallest, try probe(place.item.box, place.x, place.y, place.contentWidth, width, place.edges, place.item.clamped ? place.fixedHeight : nil))
+                }
+                tallest = Swift.min(tallest, size + Swift.max(0, height.max - total - grown))
+                if tallest > size + Self.epsilon {
+                    (shift, grown) = (shift + tallest - size, grown + tallest - size)
+                    size = tallest
+                    flexBaseline = baselineBefore
+                    linePlacements = try placeLine(size)
+                }
+            }
+            placements += linePlacements
+            firstLine = false
+            previous = line
+        }
+        try use(endPage(top + total + shift))
+        try layOut(placements, width)
+        return total + shift
+    }
+
+    /// Items one below the other, in one column or wrapped into several where the height ends (css-flexbox-1 §9.3);
+    /// returns the height the column takes (with the moves to later pages).
+    private func flexColumn(_ items: [FlexItem], _ style: CssStyle, _ left: Double, _ width: Double, _ top: Double, _ height: FlexHeight, _ reverse: Bool) throws -> Double {
+        if items.isEmpty { return height.definite ?? height.min }
+        let gap = Self.rowGap(style, height, width)
+        let wrap = style.flexWrap != "nowrap"
+        for item in items {
+            let (itemStyle, edges) = (item.style, item.edges)
+            let adjust = itemStyle.borderBox ? edges.vertical : 0
+            item.extra = edges.vertical + edges.marginTop + edges.marginBottom
+
+            // The cross size first: a single column's width when stretched, else shrink-to-fit (several columns are as
+            // wide as their widest item, and stretch them after).
+            if let picture = item.box.image {
+                item.cross = CssImageSize.resolve(picture, itemStyle, width, pageHeight(page(top))).width
+            } else if !wrap && Self.canStretchAcross(item) {
+                item.cross = Self.stretchWidth(item, width, width)
+            } else {
+                item.cross = try shrinkWidth(item.box, width, edges)
+            }
+
+            let content = try item.box.image.map { CssImageSize.resolve($0, itemStyle, width, pageHeight(page(top))).height } ?? measureContent(item.box, item.cross).height
+            func points(_ length: CssLength) -> Double? {
+                switch length.kind {
+                case .points: return length.value - adjust
+                case .percent: return height.definite.map { length.resolve($0) - adjust }
+                default: return nil
+                }
+            }
+            item.base = Swift.max(0, (itemStyle.flexBasisContent ? nil : points(itemStyle.flexBasis) ?? points(itemStyle.height)) ?? content)
+            item.max = points(itemStyle.maxHeight).map { Swift.max(0, $0) } ?? .infinity
+            if let least = points(itemStyle.minHeight) {
+                item.min = Swift.max(0, least)
+            } else if !itemStyle.minHeight.isAuto || itemStyle.overflow != "visible" {
+                item.min = 0
+            } else {
+                item.min = Swift.min(points(itemStyle.height).map { Swift.min(content, Swift.max(0, $0)) } ?? content, item.max)
+            }
+        }
+
+        // Columns wrap where the height, or else the max-height, ends; an indefinite height is the longest column's,
+        // within the container's min-height and max-height (css-flexbox-1 §9.2).
+        let lines = wrap ? Self.flexLines(items, height.definite ?? Swift.max(height.min, height.max), gap) : [items]
+        func gaps(_ line: [FlexItem]) -> Double { gap * Double(Swift.max(0, line.count - 1)) }
+        let longest = lines.map { line in line.reduce(0) { $0 + Swift.max($1.min, Swift.min($1.base, $1.max)) + $1.extra } + gaps(line) }.max() ?? 0
+        let main = height.definite ?? Swift.min(Swift.max(longest, height.min), Swift.max(height.min, height.max))
+
+        // The columns across the width: a single one fills it, several share it by align-content.
+        var sizes = [Double](repeating: 0, count: lines.count)
+        for (index, line) in lines.enumerated() {
+            Self.resolveFlexible(line, main - gaps(line))
+            sizes[index] = line.map { $0.cross + $0.edges.horizontal + $0.edges.margins }.max() ?? 0
+        }
+        let wrapReverse = style.flexWrap == "wrap-reverse"
+        var positions: [Double] = [0]
+        if wrap {
+            positions = Self.placeLines(&sizes, width, style.columnGap.resolve(width), style.alignContent, wrapReverse)
+        } else {
+            sizes[0] = width
+        }
+
+        var placements: [FlexPlacement] = []
+        for (index, line) in lines.enumerated() {
+            let (lineLeft, lineWidth) = (left + positions[index], sizes[index])
+            let free = main - line.reduce(0) { $0 + $1.target + $1.extra } - gaps(line)
+            let (lead, between, share) = Self.justify(Self.justification(style.justifyContent, row: false, reverse: reverse), line, free) {
+                ($0.style.margin[0].isAuto ? 1 : 0) + ($0.style.margin[2].isAuto ? 1 : 0)
+            }
+            var offset = lead
+            for item in line {
+                let (itemStyle, edges) = (item.style, item.edges)
+                if wrap && item.box.image == nil && Self.canStretchAcross(item) { item.cross = Self.stretchWidth(item, lineWidth, width) }
+                let marginTop = edges.marginTop + (itemStyle.margin[0].isAuto ? share : 0)
+                let marginBottom = edges.marginBottom + (itemStyle.margin[2].isAuto ? share : 0)
+                let outer = item.target + edges.vertical + marginTop + marginBottom
+                let (marginLeft, marginRight) = Self.crossMargins(Self.crossAlign(item.align, wrapReverse), itemStyle.margin[3].isAuto, itemStyle.margin[1].isAuto,
+                                                                  edges.marginLeft, edges.marginRight, lineWidth - item.cross - edges.horizontal - edges.margins)
+                placements.append(FlexPlacement(item: item, x: lineLeft, y: reverse ? top + main - offset - outer : top + offset, contentWidth: item.cross,
+                                                edges: Self.edges(edges, marginTop: marginTop, marginRight: marginRight, marginBottom: marginBottom, marginLeft: marginLeft),
+                                                fixedHeight: item.target))
+                offset += outer + gap + between
+            }
+        }
+
+        // Pages: a single column breaks between its items and inside them as blocks do (14c): top down, an item crossing
+        // a page break that is a picture or avoids breaks inside moves to the next page when it fits there; any other
+        // grows by what its content moves down on the pages, and pushes what is below it. The free space after an item
+        // (justify-content, auto margins, the end of a definite height) takes up the push first, so a footer held at the
+        // bottom of a stretched card stays there. Several columns side by side move to the next page together when they
+        // fit there (shortcut: breaking them is left).
+        var (shift, end) = (0.0, top)
+        if wrap {
+            if page(top) != endPage(top + main) && fitsNextPage(main, top) && !atPageStart(top) { shift = nextPageStart(top) - top }
+            for index in placements.indices { placements[index].y += shift }
+        } else {
+            placements = placements.enumerated().sorted(by: { ($0.element.y, $0.offset) < ($1.element.y, $1.offset) }).map(\.element)
+            for index in placements.indices {
+                var place = placements[index]
+                let (item, edges) = (place.item, place.edges)
+                let autoTop = edges.marginTop - item.edges.marginTop
+                if index > 0 { shift = Swift.max(0, shift - (place.y + autoTop - end - gap)) }
+                end = place.y + autoTop + item.edges.marginTop + item.target + edges.vertical + item.edges.marginBottom
+                var y = place.y + shift
+                if cellDepth == 0 && index > 0 && !atPageStart(y)
+                    && (item.style.breakBefore == .page || placements[index - 1].item.style.breakAfter == .page) {
+                    shift += nextPageStart(y) - y
+                    y = nextPageStart(y)
+                }
+                let outer = item.target + edges.vertical + edges.marginTop + edges.marginBottom
+                if page(y) != endPage(y + outer) {
+                    if (item.box.image != nil || item.style.avoidBreakInside) && fitsNextPage(outer, y) && !atPageStart(y) {
+                        shift += nextPageStart(y) - y
+                        y = nextPageStart(y)
+                    } else if item.box.image == nil && measuring == 0 && flexProbes < Self.maxFlexProbeDepth,
+                              try item.target >= contentHeight(item.box, place.contentWidth, width, item.edges) - Self.epsilon {
+                        // An item held below its content (max-height, shrunk) keeps its height; any other grows by what
+                        // its content takes beyond its height across the breaks.
+                        let growth = try probe(item.box, place.x, y, place.contentWidth, width, edges, nil) - outer
+                        if growth > Self.epsilon {
+                            shift += growth
+                            place.fixedHeight = (place.fixedHeight ?? 0) + growth
+                        }
+                    }
+                }
+                place.y = y
+                placements[index] = place
+            }
+        }
+
+        if let first = placements.first(where: { $0.item === items[0] }) {
+            try recordFlexBaseline(items[0], first.y, first.edges.marginTop, items[0].cross, items[0].target)
+        }
+        // What is still pushed past the column's end makes it longer.
+        if !wrap { shift = Swift.max(0, shift - (top + main - end)) }
+        try use(endPage(top + main + shift))
+        try layOut(placements, width)
+        return main + shift
+    }
+
+    /// Where an item goes: its margin box's left and top, its content width, its margins and borders, and a height it is held to.
+    private struct FlexPlacement {
+        let item: FlexItem
+        let x: Double
+        var y: Double
+        let contentWidth: Double
+        let edges: BoxEdges
+        var fixedHeight: Double?
+    }
+
+    /// Lays the placed items out in the order of the document (tagged PDF and text order follow it, not `order`).
+    private func layOut(_ placements: [FlexPlacement], _ containingWidth: Double) throws {
+        guard measuring == 0 else { return }
+        for place in placements.sorted(by: { $0.item.index < $1.item.index }) {
+            _ = try layoutOwnBox(place.item.box, place.x, place.y, place.contentWidth, containingWidth, place.edges, fixedHeight: place.fixedHeight)
+        }
+    }
+
+    /// Breaks the items into lines (css-flexbox-1 §9.3 step 5): as many as fit by their hypothetical outer sizes, at least one.
+    private static func flexLines(_ items: [FlexItem], _ available: Double, _ gap: Double) -> [[FlexItem]] {
+        var lines: [[FlexItem]] = []
+        var used = 0.0
+        for item in items {
+            let outer = Swift.max(item.min, Swift.min(item.base, item.max)) + item.extra
+            if lines.isEmpty || used + gap + outer > available + epsilon {
+                lines.append([item])
+                used = outer
+            } else {
+                lines[lines.count - 1].append(item)
+                used += gap + outer
+            }
+        }
+        return lines.isEmpty ? [[]] : lines
+    }
+
+    /// Where the lines of a wrapping container start along its cross axis (css-flexbox-1 §9.4 step 15, `align-content`);
+    /// stretch grows `sizes`. With `wrap-reverse` the first line is at the cross end.
+    private static func placeLines(_ sizes: inout [Double], _ total: Double, _ gap: Double, _ alignContent: String, _ wrapReverse: Bool) -> [Double] {
+        let count = Double(sizes.count)
+        let free = total - sizes.reduce(0, +) - gap * Swift.max(0, count - 1)
+
+        // start and end are the container's own sides; flex-start and flex-end turn with wrap-reverse, by the mirror below.
+        let align: String
+        switch (alignContent, wrapReverse) {
+        case ("start", true), ("end", false): align = "flex-end"
+        case ("start", false), ("end", true): align = "flex-start"
+        default: align = alignContent
+        }
+        var (lead, between) = (0.0, 0.0)
+        switch align {
+        case "flex-end": lead = free
+        case "center": lead = free / 2
+        case "space-between" where count > 1 && free > 0: between = free / (count - 1)
+        case "space-around": (lead, between) = free > 0 ? (free / count / 2, free / count) : (free / 2, 0)
+        case "space-evenly": (lead, between) = free > 0 ? (free / (count + 1), free / (count + 1)) : (free / 2, 0)
+        default: break
+        }
+        if align == "stretch" && free > 0 {
+            for index in sizes.indices { sizes[index] += free / count }
+        }
+        var positions = [Double](repeating: 0, count: sizes.count)
+        var offset = lead
+        for index in sizes.indices {
+            positions[index] = wrapReverse ? total - offset - sizes[index] : offset
+            offset += sizes[index] + gap + between
+        }
+        return positions
+    }
+
+    /// The cross alignment of an item: with wrap-reverse the cross start is the far side, so flex-start and flex-end
+    /// swap; start and end are the container's own sides and do not.
+    private static func crossAlign(_ align: String, _ wrapReverse: Bool) -> String {
+        if align == "start" { return "flex-start" }
+        if align == "end" { return "flex-end" }
+        guard wrapReverse else { return align }
+        switch align {
+        case "flex-end": return "flex-start"
+        case "center": return "center"
+        default: return "flex-end"
+        }
+    }
+
+    /// A percentage gap between rows is of the container's height, 0 while that is indefinite (css-align-3 §8.1).
+    private static func rowGap(_ style: CssStyle, _ height: FlexHeight, _ width: Double) -> Double {
+        style.rowGap.kind == .percent ? height.definite.map { style.rowGap.resolve($0) } ?? 0 : style.rowGap.resolve(width)
+    }
+
+    /// An item a column stretches to its width: auto width, no auto margins across, aligned stretch.
+    private static func canStretchAcross(_ item: FlexItem) -> Bool {
+        item.align == "stretch" && item.style.width.isAuto && !item.style.margin[1].isAuto && !item.style.margin[3].isAuto
+    }
+
+    /// The content width of an item stretched across a line of the given width, within its min-width and max-width.
+    private static func stretchWidth(_ item: FlexItem, _ lineWidth: Double, _ containingWidth: Double) -> Double {
+        let (style, edges) = (item.style, item.edges)
+        let horizontal = style.borderBox ? edges.horizontal : 0
+        let maxWidth = style.maxWidth.isNone ? Double.infinity : style.maxWidth.resolve(containingWidth) - horizontal
+        return Swift.max(0, Swift.max(Swift.min(lineWidth - edges.horizontal - edges.margins, maxWidth), style.minWidth.resolve(containingWidth) - horizontal))
+    }
+
+    /// Resolves the flexible lengths of a line (css-flexbox-1 §9.7): grows or shrinks the items into `available`.
+    private static func resolveFlexible(_ items: [FlexItem], _ available: Double) {
+        func clamp(_ item: FlexItem, _ size: Double) -> Double { Swift.max(item.min, Swift.min(size, item.max)) }
+        var hypothetical = 0.0
+        for item in items {
+            item.target = clamp(item, item.base)
+            hypothetical += item.target + item.extra
+        }
+        let grow = hypothetical < available
+        for item in items {
+            let factor = grow ? item.style.flexGrow : item.style.flexShrink
+            item.frozen = factor == 0 || (grow ? item.base > item.target : item.base < item.target)
+        }
+        func free() -> Double { available - items.reduce(0) { $0 + ($1.frozen ? $1.target : $1.base) + $1.extra } }
+        let initial = free()
+        for _ in 0..<maxFlexRounds {
+            let open = items.filter { !$0.frozen }
+            if open.isEmpty { return }
+            var remaining = free()
+            let factors = open.reduce(0) { $0 + (grow ? $1.style.flexGrow : $1.style.flexShrink) }
+            if factors < 1 && abs(initial * factors) < abs(remaining) { remaining = initial * factors }
+            let scaled = grow ? factors : open.reduce(0) { $0 + $1.style.flexShrink * $1.base }
+            var violation = 0.0
+            var violations = [Double](repeating: 0, count: open.count)
+            for (index, item) in open.enumerated() {
+                let part = grow ? item.style.flexGrow : item.style.flexShrink * item.base
+                let target = item.base + (scaled > 0 ? remaining * part / scaled : 0)
+                let clamped = clamp(item, target)
+                violations[index] = clamped - target
+                violation += violations[index]
+                item.target = clamped
+            }
+            for (index, item) in open.enumerated() {
+                item.frozen = abs(violation) < epsilon || (violation > 0 ? violations[index] > 0 : violations[index] < 0)
+            }
+        }
+        for item in items { item.frozen = true }
+    }
+
+    /// The space before the first item, between items and in each auto margin along the main axis: auto margins take
+    /// the free space first, then `justify-content` (css-flexbox-1 §8.1, §8.2); without room the items start at the start.
+    private static func justify(_ justify: String, _ items: [FlexItem], _ free: Double, _ autoMargins: (FlexItem) -> Int) -> (lead: Double, between: Double, share: Double) {
+        let count = Double(items.count)
+        let margins = items.reduce(0) { $0 + autoMargins($1) }
+        if margins > 0 && free > 0 { return (0, 0, free / Double(margins)) }
+        switch justify {
+        case "flex-end": return (free, 0, 0)
+        case "center": return (free / 2, 0, 0)
+        case "space-between" where items.count > 1 && free > 0: return (0, free / (count - 1), 0)
+        case "space-around" where items.count > 0: return free > 0 ? (free / count / 2, free / count, 0) : (free / 2, 0, 0)
+        case "space-evenly" where items.count > 0: return free > 0 ? (free / (count + 1), free / (count + 1), 0) : (free / 2, 0, 0)
+        default: return (0, 0, 0)
+        }
+    }
+
+    /// The margins on the cross axis: auto margins take the free space, else the item is aligned in the line (css-flexbox-1 §8.3).
+    private static func crossMargins(_ align: String, _ startAuto: Bool, _ endAuto: Bool, _ start: Double, _ end: Double, _ free: Double) -> (Double, Double) {
+        if (startAuto || endAuto) && free > 0 {
+            switch (startAuto, endAuto) {
+            case (true, true): return (start + free / 2, end + free / 2)
+            case (true, false): return (start + free, end)
+            default: return (start, end + free)
+            }
+        }
+        switch align {
+        case "flex-end": return (start + free, end)
+        case "center": return (start + free / 2, end + free / 2)
+        default: return (start, end + free)
+        }
+    }
+
+    /// Stretches an item of auto height to the line (css-flexbox-1 §9.4 step 11); returns whether it was.
+    private static func stretched(_ item: FlexItem, _ canStretch: Bool, _ room: Double, _ vertical: Double) -> Bool {
+        guard item.align == "stretch" && canStretch else { return false }
+        let adjust = item.style.borderBox ? vertical : 0
+        let maxHeight = item.style.maxHeight.kind == .points ? item.style.maxHeight.value - adjust : Double.infinity
+        let minHeight = item.style.minHeight.kind == .points ? item.style.minHeight.value - adjust : 0
+        item.cross = Swift.max(0, Swift.max(minHeight, Swift.min(room, maxHeight)))
+        return true
     }
 }

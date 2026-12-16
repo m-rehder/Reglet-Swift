@@ -69,6 +69,39 @@ final class PdfAChecks: XCTestCase {
         }
     }
 
+    /// PDF/A and PDF/UA forbid the replacement glyph: text the embedded font cannot draw fails (catch-up §130).
+    func testRejectsMissingGlyph() throws {
+        func write(_ text: String, _ options: PdfWriteOptions) throws -> [UInt8] {
+            var options = options
+            options.fonts = ["": PdfHalloFont.build()]
+            var output: [UInt8] = []
+            _ = try PdfDocumentWriter.write(try PortableDocumentBuilder().metadata(title: "Report", language: "en").paragraph(text).build(), to: &output, options: options)
+            return output
+        }
+        func rejects(_ text: String, _ options: PdfWriteOptions, _ message: String) {
+            XCTAssertThrowsError(try write(text, options), message) { error in
+                guard case .unsupported(let reason) = error as? RegletError, reason.contains("no glyph") else {
+                    return XCTFail("\(message): \(error)")
+                }
+            }
+        }
+        rejects("HalloZ", PdfWriteOptions(pdfA: .pdfA2b), "PDF/A: no Z in the font")
+        rejects("Hallo漢", PdfWriteOptions(pdfUA: true), "PDF/UA: no 漢 in the font")
+        // Right to left goes through the shaper: glyph 0 among the shaped glyphs.
+        rejects("Hallo\u{05D0}", PdfWriteOptions(pdfA: .pdfA2b), "PDF/A: no alef in the font (shaped)")
+        XCTAssertNoThrow(try write("HalloZ", PdfWriteOptions()), "without PDF/A or PDF/UA the replacement glyph is drawn.")
+
+        // A tab and invisible characters are no missing glyphs; a strict run must not stop at them.
+        var strict = PdfWriteOptions(pdfA: .pdfA2b)
+        strict.unsupportedContent = .fail
+        XCTAssertNoThrow(try write("Hal\tlo", strict))
+        XCTAssertNoThrow(try write("Ha\u{FEFF}llo\u{01}\u{AD}", strict))
+        for separator in ["\u{2028}", "\u{2029}", "\r\n"] {
+            let lines = try PdfDocumentReader.readPageTexts(try write("Hal\(separator)lo", PdfWriteOptions(pdfA: .pdfA2b)))[0]
+            XCTAssertTrue(lines.contains("Hal\nlo"), "\(separator.unicodeScalars.map { String($0.value, radix: 16) }) breaks the line once: \(lines)")
+        }
+    }
+
     /// R03: PDF/A-3 embeds attachments as /EmbeddedFile with a relationship.
     func testWritesPdfA3Attachments() throws {
         let attachment = PdfAttachment(

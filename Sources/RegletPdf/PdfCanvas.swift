@@ -63,7 +63,8 @@ public final class PdfCanvas {
         shared = PdfCanvasShared(PdfFontCatalog(
             PdfStandardFontManager(file, resources), embeddedFonts: PdfTrueTypeFontManager(file, resources, kerning: options.kerning, ligatures: options.ligatures),
             embeddedSources: try PdfDocumentBuilder.resolveFonts(options),
-            requireEmbeddedFonts: options.pdfA != .none, defaultFamily: DocumentDefaults.default.fontFamily))
+            requireEmbeddedFonts: options.pdfA != .none, defaultFamily: DocumentDefaults.default.fontFamily,
+            requireGlyphs: options.pdfUA))
     }
 
     /// Adds a page; landscape swaps width and height.

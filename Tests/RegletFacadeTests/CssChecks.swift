@@ -55,6 +55,17 @@ final class CssChecks: XCTestCase {
         XCTAssertTrue(raw(pdf).contains("(A test)"), "title from <title>")
     }
 
+    /// letter-spacing is the PDF's character spacing, text state that outlives its text object: text after it is not spaced.
+    func testResetsLetterSpacing() throws {
+        func rightEdge(_ first: String) throws -> Int {
+            let page = try page(write("<style>\(Self.square)</style><div>\(first)</div><p style='margin: 0'>iiiiiiiiiiiiiiiiiiii</p>").pdf)
+            return (0..<200).last { x in (20..<35).contains { y in !page.isColor(x, y, 255, 255, 255, 120) } } ?? -1
+        }
+        let after = try rightEdge("<span style='letter-spacing: 3pt'>X</span>")
+        let plain = try rightEdge("X")
+        XCTAssertLessThanOrEqual(abs(after - plain), 1, "text after letter-spacing ends at \(after), without at \(plain)")
+    }
+
     func testDrawsTheBoxModel() throws {
         let box = try page(write("<style>\(Self.square) div { margin: 10pt; padding: 10pt; border: 5pt solid blue; background: red; height: 20pt }</style><div></div>").pdf)
 
@@ -216,10 +227,288 @@ final class CssChecks: XCTestCase {
         XCTAssertLessThanOrEqual(abs(try page(write("<style>@page { size: 100mm 50mm }</style><p>x</p>").pdf).image.width - 283), 1, "two lengths")
     }
 
+    /// Phase 14a: flex containers on one line, measured to the point on a 200pt square page (.NET `LaysOutFlexboxes`).
+    func testLaysOutFlexboxes() throws {
+        let square = Self.square
+        let red = "background: #f00"
+        let blue = "background: #00f"
+        func redAt(_ pdf: [UInt8], _ x: Int, _ y: Int, page number: Int = 1) throws -> Bool { try page(pdf, number).isColor(x, y, 255, 0, 0) }
+        func blueAt(_ pdf: [UInt8], _ x: Int, _ y: Int) throws -> Bool { try page(pdf).isColor(x, y, 0, 0, 255) }
+        func whiteAt(_ pdf: [UInt8], _ x: Int, _ y: Int) throws -> Bool { try page(pdf).isColor(x, y, 255, 255, 255) }
+        func flex(_ container: String, _ items: String) throws -> [UInt8] { try write("<style>\(square)</style><div style='display: flex; \(container)'>\(items)</div>").pdf }
+
+        // Grow: the item with flex 1 takes what the fixed one leaves; both are stretched to the container's height.
+        let grow = try flex("height: 20pt", "<div style='flex: 1; \(red)'></div><div style='width: 50pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(grow, 2, 10) && redAt(grow, 148, 18) && blueAt(grow, 152, 10) && blueAt(grow, 198, 18) && whiteAt(grow, 75, 22), "grow and stretch")
+
+        // Shrink: weighed by the factor and by the basis.
+        let shrink = try flex("height: 10pt", "<div style='width: 150pt; \(red)'></div><div style='width: 150pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(shrink, 98, 5) && blueAt(shrink, 102, 5) && blueAt(shrink, 198, 5), "shrink")
+        let weighted = try flex("height: 10pt", "<div style='flex: 1 3 150pt; \(red)'></div><div style='flex: 1 1 150pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(weighted, 72, 5) && blueAt(weighted, 78, 5), "shrink weighed by the factor (150 - 75, 150 - 25)")
+        let bases = try flex("height: 10pt", "<div style='flex: 0 1 100pt; \(red)'></div><div style='flex: 0 1 200pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(bases, 65, 5) && blueAt(bases, 68, 5), "shrink weighed by the basis (100 - 33.3, 200 - 66.7)")
+
+        // justify-content and gaps.
+        let two = "<div style='width: 20pt; height: 10pt; \(red)'></div><div style='width: 20pt; height: 10pt; \(blue)'></div>"
+        let center = try flex("justify-content: center", two)
+        XCTAssertTrue(try whiteAt(center, 78, 5) && redAt(center, 82, 5) && blueAt(center, 118, 5) && whiteAt(center, 122, 5), "center")
+        let between = try flex("justify-content: space-between", two)
+        XCTAssertTrue(try redAt(between, 2, 5) && whiteAt(between, 100, 5) && blueAt(between, 198, 5), "space-between")
+        let evenly = try flex("justify-content: space-evenly", two)
+        XCTAssertTrue(try whiteAt(evenly, 50, 5) && redAt(evenly, 62, 5) && blueAt(evenly, 138, 5), "space-evenly (thirds of 160)")
+        let end = try flex("justify-content: flex-end", two)
+        XCTAssertTrue(try redAt(end, 162, 5) && blueAt(end, 198, 5) && whiteAt(end, 150, 5), "flex-end")
+        let gap = try flex("gap: 10pt; height: 10pt", "<div style='flex: 1; \(red)'></div><div style='flex: 1; \(blue)'></div>")
+        XCTAssertTrue(try redAt(gap, 93, 5) && whiteAt(gap, 100, 5) && blueAt(gap, 107, 5), "gap between items (95 each)")
+
+        // Auto margins take the free space before justify-content; row-reverse starts at the right.
+        let pushed = try flex("", "<div style='width: 20pt; height: 10pt; \(red)'></div><div style='margin-left: auto; width: 20pt; height: 10pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(pushed, 2, 5) && blueAt(pushed, 198, 5) && whiteAt(pushed, 100, 5), "auto margin")
+        let reversed = try flex("flex-direction: row-reverse", two)
+        XCTAssertTrue(try redAt(reversed, 198, 5) && blueAt(reversed, 162, 5) && whiteAt(reversed, 2, 5), "row-reverse")
+
+        // align-items and align-self on the cross axis.
+        let aligned = try flex("height: 100pt; align-items: center", "<div style='width: 20pt; height: 20pt; \(red)'></div><div style='align-self: flex-end; width: 20pt; height: 20pt; \(blue)'></div>")
+        XCTAssertTrue(try whiteAt(aligned, 10, 38) && redAt(aligned, 10, 42) && redAt(aligned, 10, 58) && whiteAt(aligned, 10, 62) && blueAt(aligned, 30, 98) && whiteAt(aligned, 30, 78), "align-items center, align-self flex-end")
+
+        // A column: flex 1 takes the rest of a definite height; items are stretched to the container's width.
+        let column = try flex("flex-direction: column; height: 100pt", "<div style='flex: 1; \(red)'></div><div style='height: 20pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(column, 198, 2) && redAt(column, 100, 78) && blueAt(column, 100, 82) && blueAt(column, 198, 98) && whiteAt(column, 100, 102), "column")
+        let centred = try flex("flex-direction: column; align-items: center", "<div style='width: 20pt; height: 10pt; \(red)'></div>")
+        XCTAssertTrue(try redAt(centred, 100, 5) && whiteAt(centred, 85, 5), "column, centred across")
+
+        // Text in the container is an item of its own; the items stand on one line.
+        let text = try write("<style>\(square)</style><div style='display: flex; gap: 20pt'>Alpha<b>Beta</b><span>Gamma</span></div>")
+        let line = try texts(text.pdf)[0]
+        XCTAssertTrue(line.contains("Alpha") && line.contains("Gamma") && !line.trimmingCharacters(in: .whitespacesAndNewlines).contains("\n"), "one line of items: " + line)
+        XCTAssertFalse(text.result.warnings.contains { $0.message.contains("flex") }, "flex is laid out, not reported")
+
+        // inline-flex shrinks to its items on the line (spans as items: a div would close the paragraph).
+        let spans = "<span style='width: 20pt; height: 10pt; \(red)'></span><span style='width: 20pt; height: 10pt; \(blue)'></span>"
+        let inline = try write("<style>\(square)</style><p style='margin: 0'><span style='display: inline-flex'>\(spans)</span></p>").pdf
+        let row = try XCTUnwrap(try (0..<40).first { try redAt(inline, 10, $0) })
+        XCTAssertTrue(try blueAt(inline, 30, row) && whiteAt(inline, 45, row), "inline-flex is as wide as its items")
+
+        // An inline-flex box stands on the line by its first item's baseline.
+        let badge = try page(write("<style>\(square) p { margin: 0; font: 24pt Helvetica }</style><p>H<span style='display: inline-flex; color: #f00'><span>H</span></span>H</p>").pdf)
+        func top(_ ink: (Int, Int) -> Bool) -> Int? { (0..<60).first { y in (0..<80).contains { x in ink(x, y) } } }
+        let redTop = try XCTUnwrap(top { badge.isColor($0, $1, 255, 0, 0, 60) })
+        let blackTop = try XCTUnwrap(top { badge.isColor($0, $1, 0, 0, 0, 60) })
+        XCTAssertLessThanOrEqual(abs(redTop - blackTop), 1, "inline-flex on the baseline")
+
+        // A line that crosses the page break moves to the next page whole.
+        let moved = try write("<style>\(square)</style><div style='height: 190pt'></div><div style='display: flex'><div style='width: 10pt; height: 20pt; \(red)'></div></div>").pdf
+        XCTAssertTrue(try redAt(moved, 5, 2, page: 2) && !redAt(moved, 5, 195), "a line moves to the next page whole")
+
+        // A list item as a flex item keeps its marker, side by side.
+        let list = try texts(write("<style>\(square)</style><ol style='display: flex; gap: 40pt'><li>One</li><li>Two</li></ol>").pdf)[0]
+        XCTAssertTrue(list.split(separator: "\n").contains { $0.contains("1.") && $0.contains("One") && $0.contains("2.") && $0.contains("Two") }, "markers of flex items, side by side: " + list)
+
+        // Audit: a table as an item keeps its content; a link as an item keeps its link.
+        let table = try texts(write("<style>\(square)</style><div style='display: flex'><table style='\(red)'><tr><td>cell</td></tr></table><div>next</div></div>").pdf)[0]
+        XCTAssertTrue(table.split(separator: "\n").contains { $0.contains("cell") && $0.contains("next") }, "a table as a flex item: " + table)
+        let links = raw(try write("<style>\(square)</style><div style='display: flex'><a href='https://example.com/'>link</a><span>s</span></div>").pdf)
+        XCTAssertTrue(links.contains("/Subtype /Link") && links.contains("example.com"), "a link as a flex item")
+
+        // Audit: an item holding only an absolute box or an anchor is an item; white space around an absolute child is none.
+        let holder = try flex("", "<div style='width: 30pt; height: 20pt; position: relative; \(red)'><span style='position: absolute'>x</span></div><div style='width: 50pt; height: 20pt; \(blue)'><a id='a'></a></div>")
+        XCTAssertTrue(try redAt(holder, 28, 18) && blueAt(holder, 32, 18) && blueAt(holder, 78, 18), "items holding an absolute box or an anchor")
+        let spaced = try flex("justify-content: space-between", "\n  <div style='width: 20pt; height: 10pt; \(red)'></div>\n  <span style='position: absolute'></span>\n  <div style='width: 20pt; height: 10pt; \(blue)'></div>\n  <div style='width: 20pt; height: 10pt; background: #0f0'></div>\n")
+        XCTAssertTrue(try redAt(spaced, 2, 5) && blueAt(spaced, 92, 5) && blueAt(spaced, 108, 5) && page(spaced).isColor(198, 5, 0, 255, 0), "white space around an absolute child is no item")
+
+        // Audit: max-height holds an item and its line; column-reverse over a page break keeps its items apart.
+        let lines = Array(repeating: "line", count: 8).joined(separator: "<br>")
+        let held = try write("<style>\(square)</style><div style='display: flex; align-items: flex-start'><div style='max-height: 20pt; overflow: hidden; \(red)'>\(lines)</div></div><div style='height: 10pt; \(blue)'></div>").pdf
+        XCTAssertTrue(try (0..<20).contains { try redAt(held, $0, 18) } && blueAt(held, 2, 25) && !(0..<20).contains { try redAt(held, $0, 40) }, "max-height in a row")
+        let reversedColumn = try write("<style>\(square)</style><div style='height: 150pt'></div><div style='display: flex; flex-direction: column-reverse'><div style='height: 30pt; \(red)'></div><div style='height: 30pt; \(blue)'></div><div style='height: 30pt; background: #0f0'></div></div>").pdf
+        // A column item breaks over the page as a block does (14c); one that avoids breaks inside moves whole, in visual order.
+        XCTAssertTrue(try page(reversedColumn).isColor(5, 195, 0, 0, 255) && page(reversedColumn, 2).isColor(5, 5, 0, 0, 255) && redAt(reversedColumn, 5, 25, page: 2)
+            && page(reversedColumn).isColor(5, 165, 0, 255, 0), "column-reverse over a page break")
+        let avoiding = try write("<style>\(square)</style><div style='height: 150pt'></div><div style='display: flex; flex-direction: column-reverse'><div style='height: 30pt; \(red)'></div><div style='height: 30pt; break-inside: avoid; \(blue)'></div><div style='height: 30pt; background: #0f0'></div></div>").pdf
+        XCTAssertTrue(try page(avoiding, 2).isColor(5, 15, 0, 0, 255) && redAt(avoiding, 5, 45, page: 2) && page(avoiding).isColor(5, 165, 0, 255, 0)
+            && page(avoiding).isColor(5, 195, 255, 255, 255), "an item avoiding breaks inside moves whole")
+
+        // Audit of the port: a card stretched to its line is a column of that height, its foot pushed to the bottom.
+        let card = try flex("", "<div style='display: flex; flex-direction: column; width: 50pt'><div style='height: 10pt; \(red)'></div><div style='margin-top: auto; height: 10pt; \(blue)'></div></div><div style='width: 20pt; height: 100pt; background: #0f0'></div>")
+        XCTAssertTrue(try redAt(card, 5, 5) && blueAt(card, 5, 95) && whiteAt(card, 5, 50), "a stretched column item lays out in its line's height")
+
+        // Preserved white space between items is no item; a no-break space is.
+        let preserved = try flex("justify-content: space-between; white-space: pre-wrap", "\n  <div style='width: 20pt; height: 10pt; \(red)'></div>\n  <div style='width: 20pt; height: 10pt; \(blue)'></div>\n")
+        XCTAssertTrue(try redAt(preserved, 2, 5) && blueAt(preserved, 198, 5), "preserved white space is no flex item")
+        let noBreak = try flex("gap: 20pt", "<div style='width: 20pt; height: 10pt; \(red)'></div>&#160;<div style='width: 20pt; height: 10pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(noBreak, 2, 5) && whiteAt(noBreak, 50, 5) && blueAt(noBreak, 75, 5), "a no-break space is an item (between two gaps)")
+
+        // An inline-flex box whose first item is a picture stands on the picture's bottom edge.
+        let pixel = Data(try PngEncoder.encode(width: 1, height: 1, rgba: [255, 0, 0, 255], alpha: false)).base64EncodedString()
+        let pictured = try page(write("<style>\(square) p { margin: 0; font: 24pt Helvetica }</style><p>H<span style='display: inline-flex'><img src='data:image/png;base64,\(pixel)' style='width: 10pt; height: 10pt'><span style='font-size: 8pt'>x</span></span>H</p>").pdf)
+        func bottom(_ ink: (Int, Int) -> Bool) -> Int? { (0..<60).last { y in (0..<80).contains { x in ink(x, y) } } }
+        let redBottom = try XCTUnwrap(bottom { pictured.isColor($0, $1, 255, 0, 0, 60) })
+        let blackBottom = try XCTUnwrap(bottom { pictured.isColor($0, $1, 0, 0, 0, 60) })
+        XCTAssertLessThanOrEqual(abs(redBottom - blackBottom), 1, "inline-flex on its picture's bottom edge")
+
+        // Hostile input: many items with limits, deep nesting, huge factors and lengths.
+        let start = Date()
+        let many = try write("<div style='display: flex'>" + (0..<20000).map { "<i style='flex: \($0 % 7 + 1); max-width: \($0 % 50 + 1)pt'>x</i>" }.joined() + "</div>")
+        let deepRow = String(repeating: "<div style='display: flex'>", count: 200) + "<div style='flex: 1'>deep</div>"
+        let deepColumn = String(repeating: "<div style='display: flex; flex-direction: column'>", count: 200) + "<div>deep</div>"
+        XCTAssertTrue(try texts(write(deepRow).pdf)[0].contains("deep") && texts(write(deepColumn).pdf)[0].contains("deep") && texts(many.pdf)[0].contains("x")
+            && Date().timeIntervalSince(start) < 30, "many and nested flex items: \(Date().timeIntervalSince(start))")
+        let huge = try write("<div style='display: flex; gap: 1e9pt'><div style='flex: 1e300 1e300 1e9pt'>a</div><div style='flex-grow: 999999999; min-width: -5pt'>b</div></div>")
+        XCTAssertGreaterThanOrEqual(try texts(huge.pdf).count, 1, "huge factors and lengths")
+
+        let reported = try write("<div style='display: flex; flex-wrap: wrap'><div style='order: 2'>a</div><div style='align-self: baseline'>b</div></div>").result.warnings.map(\.message).joined(separator: " | ")
+        XCTAssertTrue(reported.isEmpty, "wrap, order and baselines are laid out (14b): " + reported)
+    }
+
+    /// Phase 14c: flex lines and items over page breaks, on a 200pt square page.
+    func testBreaksFlexAcrossPages() throws {
+        let square = Self.square
+        let red = "background: #f00", green = "background: #0f0"
+        let lines = (1...30).map { "line \($0)" }.joined(separator: "<br>") + "<br>END"
+
+        // Whether the second word stands after the first: on a later page, or later on the same one.
+        func after(_ pages: [String], _ first: String, _ second: String) -> Bool {
+            guard let p1 = pages.firstIndex(where: { $0.contains(first) }), let p2 = pages.firstIndex(where: { $0.contains(second) }) else { return false }
+            return p2 > p1 || (p2 == p1 && pages[p1].range(of: second)!.lowerBound > pages[p1].range(of: first)!.lowerBound)
+        }
+
+        // A row item higher than a page breaks inside; the stretched item beside it goes along; what follows comes after.
+        let row = try write("<style>\(square)</style><div style='display: flex'><div style='width: 100pt'>\(lines)</div><div style='width: 50pt; \(red)'></div></div><p>AFTER</p>").pdf
+        let rowPages = try texts(row)
+        XCTAssertTrue(try rowPages.count >= 3 && after(rowPages, "END", "AFTER") && page(row, 2).isColor(120, 100, 255, 0, 0), "a row item higher than a page: " + rowPages.joined(separator: " | "))
+
+        // A column item breaks inside as a block does; the next item follows its last line.
+        let column = try texts(write("<style>\(square)</style><div style='display: flex; flex-direction: column'><div>\(lines)</div><div>AFTER</div></div><p>LAST</p>").pdf)
+        XCTAssertTrue(after(column, "END", "AFTER") && after(column, "AFTER", "LAST"), "a column item over pages: " + column.joined(separator: " | "))
+
+        // Measured from a page top an item's unbreakable blocks break once (it is 320pt high); from 90pt down they break
+        // twice and it ends at 520pt, on page 3 at 120: the stretched item beside it and what follows go along.
+        let spacer = "<div style='height: 90pt'></div>"
+        let inner = "<div style='height: 120pt; break-inside: avoid'></div><div style='height: 120pt; break-inside: avoid'></div>"
+        let grownRow = try write("<style>\(square)</style>\(spacer)<div style='display: flex'><div style='width: 100pt'>\(inner)</div><div style='width: 50pt; \(red)'></div></div>").pdf
+        XCTAssertTrue(try page(grownRow, 3).isColor(120, 110, 255, 0, 0) && page(grownRow, 3).isColor(120, 130, 255, 255, 255), "a row item grows across a break inside")
+        let grownColumn = try write("<style>\(square)</style>\(spacer)<div style='display: flex; flex-direction: column'><div>\(inner)</div><div style='height: 10pt; \(green)'></div></div>").pdf
+        XCTAssertTrue(try page(grownColumn, 3).isColor(5, 125, 0, 255, 0) && page(grownColumn, 3).isColor(5, 15, 255, 255, 255), "a column item grows across a break inside")
+
+        // Audit: a card's footer held at its bottom by margin-top: auto stays there when the line grows (the free space
+        // takes up the push); a row of definite height and a column item with max-height keep their heights.
+        let card = try write("<style>\(square)</style>\(spacer)<div style='display: flex'><div style='display: flex; flex-direction: column; width: 60pt; \(green)'><div>\(inner)</div>"
+            + "<div style='margin-top: auto; height: 10pt; background: #00f'></div></div><div style='width: 50pt; \(red)'></div></div>").pdf
+        XCTAssertTrue(try page(card, 3).isColor(5, 125, 0, 0, 255) && texts(card).count == 3, "a card's footer stays at its bottom")
+        let definite = try write("<style>\(square)</style><div style='height: 100pt'></div><div style='display: flex; height: 250pt'><div style='width: 60pt'>\(lines)</div><div style='width: 50pt; \(red)'></div></div>").pdf
+        XCTAssertTrue(try page(definite, 2).isColor(80, 140, 255, 0, 0) && page(definite, 2).isColor(80, 160, 255, 255, 255), "a row of definite height keeps it across a break")
+        let clamped = try write("<style>\(square)</style><div style='height: 170pt'></div><div style='display: flex; flex-direction: column'><div style='max-height: 40pt; overflow: hidden; \(red)'>\(inner)\(inner)</div>"
+            + "<div style='height: 10pt; \(green)'></div></div>").pdf
+        XCTAssertTrue(try page(clamped, 2).isColor(30, 5, 255, 0, 0) && page(clamped, 2).isColor(30, 15, 0, 255, 0), "a column item keeps its max-height across a break")
+
+        // break-before and break-after on items: a row's line, a column's item.
+        let three = "<div style='width: 80pt; height: 10pt; \(red)'></div><div style='width: 80pt; height: 10pt; \(red)'></div><div style='width: 80pt; height: 10pt; break-before: page; \(green)'></div>"
+        let forcedRow = try write("<style>\(square)</style><div style='display: flex; flex-wrap: wrap'>\(three)</div>").pdf
+        XCTAssertTrue(try page(forcedRow, 2).isColor(5, 5, 0, 255, 0) && page(forcedRow).isColor(5, 15, 255, 255, 255), "break-before on an item starts its line on a new page")
+        let forcedColumn = try write("<style>\(square)</style><div style='display: flex; flex-direction: column'><div style='height: 10pt; break-after: page; \(red)'></div><div style='height: 10pt; \(green)'></div></div>").pdf
+        XCTAssertTrue(try page(forcedColumn, 2).isColor(5, 5, 0, 255, 0) && page(forcedColumn).isColor(5, 15, 255, 255, 255), "break-after on a column item")
+
+        // Hostile input: nested containers over many pages are laid out a bounded number of times.
+        let start = Date()
+        let long = (1...400).map { "l\($0)" }.joined(separator: "<br>")
+        let nestedRows = try write(String(repeating: "<div style='display: flex'><div>", count: 30) + long + "<p>NESTED</p>")
+        let nestedColumns = try write(String(repeating: "<div style='display: flex; flex-direction: column'><div>", count: 30) + long + "<p>NESTED</p>")
+        let bare = try write(String(repeating: "<div style='display: flex'>", count: 200) + "<div>" + long + "</div>")
+        XCTAssertTrue(try texts(nestedRows.pdf).contains { $0.contains("NESTED") } && texts(nestedColumns.pdf).contains { $0.contains("NESTED") }
+            && texts(bare.pdf).contains { $0.contains("l400") }
+            && Date().timeIntervalSince(start) < 30, "nested containers over pages: \(Date().timeIntervalSince(start))")
+    }
+
+    /// Phase 14b: several lines (flex-wrap, align-content), order and baseline alignment, on a 200pt square page.
+    func testWrapsFlexLines() throws {
+        let square = Self.square
+        let red = "background: #f00", blue = "background: #00f", green = "background: #0f0"
+        func at(_ pdf: [UInt8], _ x: Int, _ y: Int, _ r: Int, _ g: Int, _ b: Int) throws -> Bool { try page(pdf).isColor(x, y, r, g, b) }
+        func redAt(_ pdf: [UInt8], _ x: Int, _ y: Int) throws -> Bool { try at(pdf, x, y, 255, 0, 0) }
+        func blueAt(_ pdf: [UInt8], _ x: Int, _ y: Int) throws -> Bool { try at(pdf, x, y, 0, 0, 255) }
+        func greenAt(_ pdf: [UInt8], _ x: Int, _ y: Int) throws -> Bool { try at(pdf, x, y, 0, 255, 0) }
+        func whiteAt(_ pdf: [UInt8], _ x: Int, _ y: Int) throws -> Bool { try at(pdf, x, y, 255, 255, 255) }
+        func flex(_ container: String, _ items: String) throws -> [UInt8] { try write("<style>\(square)</style><div style='display: flex; \(container)'>\(items)</div>").pdf }
+        let three = "<div style='width: 80pt; height: 10pt; \(red)'></div><div style='width: 80pt; height: 10pt; \(blue)'></div><div style='width: 80pt; height: 10pt; \(green)'></div>"
+
+        // Two items of 80pt fit the 200pt line, the third starts the next; without wrap all three shrink onto one.
+        let wrapped = try flex("flex-wrap: wrap", three)
+        XCTAssertTrue(try redAt(wrapped, 5, 5) && blueAt(wrapped, 85, 5) && whiteAt(wrapped, 165, 5) && greenAt(wrapped, 5, 15) && whiteAt(wrapped, 5, 25), "wrap")
+        let single = try flex("", three)
+        XCTAssertTrue(try greenAt(single, 195, 5) && whiteAt(single, 5, 15), "nowrap keeps one line")
+        let gapped = try flex("flex-wrap: wrap; gap: 10pt 0", three)
+        XCTAssertTrue(try whiteAt(gapped, 5, 15) && greenAt(gapped, 5, 25), "row-gap between lines")
+        let reversed = try flex("flex-wrap: wrap-reverse", three)
+        XCTAssertTrue(try greenAt(reversed, 5, 5) && redAt(reversed, 5, 15), "wrap-reverse stacks the lines upwards")
+
+        // align-content shares a definite height among the lines; stretch (the default) grows them.
+        let centered = try flex("flex-wrap: wrap; height: 100pt; align-content: center", three)
+        XCTAssertTrue(try whiteAt(centered, 5, 35) && redAt(centered, 5, 45) && greenAt(centered, 5, 55) && whiteAt(centered, 5, 65), "align-content center")
+        let between = try flex("flex-wrap: wrap; height: 100pt; align-content: space-between", three)
+        XCTAssertTrue(try redAt(between, 5, 5) && whiteAt(between, 5, 50) && greenAt(between, 5, 95), "align-content space-between")
+        let grown = try flex("flex-wrap: wrap; height: 100pt", "<div style='width: 80pt; \(red)'></div><div style='width: 80pt; \(blue)'></div><div style='width: 80pt; \(green)'></div>")
+        XCTAssertTrue(try redAt(grown, 5, 45) && greenAt(grown, 5, 55) && greenAt(grown, 5, 98), "align-content stretch")
+        let packedLow = try flex("flex-wrap: wrap-reverse; height: 100pt; align-content: flex-start", three)
+        XCTAssertTrue(try redAt(packedLow, 5, 95) && greenAt(packedLow, 5, 85) && whiteAt(packedLow, 5, 50), "flex-start is the far side with wrap-reverse")
+        let packedHigh = try flex("flex-wrap: wrap-reverse; height: 100pt; align-content: start", three)
+        XCTAssertTrue(try greenAt(packedHigh, 5, 5) && redAt(packedHigh, 5, 15) && whiteAt(packedHigh, 5, 50), "start stays at the top with wrap-reverse")
+        let alignedLow = try flex("flex-wrap: wrap-reverse; height: 40pt; align-items: flex-start; align-content: stretch", three)
+        XCTAssertTrue(try redAt(alignedLow, 5, 38) && whiteAt(alignedLow, 5, 22) && greenAt(alignedLow, 5, 18), "align-items flex-start is the line's bottom with wrap-reverse")
+
+        // Audit: start stays at the top of a line with wrap-reverse; align-content baseline falls back to start.
+        let alignedHigh = try flex("flex-wrap: wrap-reverse; height: 40pt; align-items: start; align-content: stretch", three)
+        XCTAssertTrue(try redAt(alignedHigh, 5, 25) && whiteAt(alignedHigh, 5, 38) && greenAt(alignedHigh, 5, 5), "align-items start stays at the line's top with wrap-reverse")
+        let baselinePacked = try flex("flex-wrap: wrap-reverse; height: 100pt; align-content: baseline", three)
+        XCTAssertTrue(try greenAt(baselinePacked, 5, 5) && redAt(baselinePacked, 5, 15) && whiteAt(baselinePacked, 5, 50), "align-content baseline is start")
+
+        // Audit: with wrap-reverse the baseline-aligned items stand at the line's bottom (its cross start).
+        let low = try page(write("<style>\(square) body { font-family: Helvetica }</style><div style='display: flex; flex-wrap: wrap-reverse; align-items: baseline'><div style='align-self: flex-start; width: 20pt; height: 60pt; \(red)'></div><div style='font-size: 10pt; color: #00f'>H</div></div>").pdf)
+        let lowest = try XCTUnwrap((0..<80).last { y in (20..<80).contains { x in low.isColor(x, y, 0, 0, 255, 120) } })
+        XCTAssertGreaterThan(lowest, 45, "baselines at the line's bottom with wrap-reverse")
+
+        // Audit: a wrapping column's min-height wins over its max-height when it breaks the items into columns.
+        let minimum = try flex("flex-direction: column; flex-wrap: wrap; min-height: 100pt; max-height: 50pt", "<div style='width: 40pt; height: 30pt; \(red)'></div><div style='width: 40pt; height: 30pt; \(blue)'></div><div style='width: 40pt; height: 30pt; \(green)'></div>")
+        XCTAssertTrue(try redAt(minimum, 5, 5) && blueAt(minimum, 5, 45) && greenAt(minimum, 5, 75), "min-height wins over max-height in a wrapping column")
+
+        // A column wraps where its height ends; the columns share the width.
+        let columns = try flex("flex-direction: column; flex-wrap: wrap; height: 30pt", "<div style='width: 40pt; height: 20pt; \(red)'></div><div style='width: 40pt; height: 20pt; \(blue)'></div>")
+        XCTAssertTrue(try redAt(columns, 5, 5) && whiteAt(columns, 5, 25) && whiteAt(columns, 50, 5) && blueAt(columns, 105, 5), "a column wraps")
+
+        // A wrapping row is as narrow as its widest item in a shrink-to-fit box.
+        let cell = try write("<style>\(square)</style><table style='width: 1pt'><tr><td><div style='display: flex; flex-wrap: wrap'>\(three)</div></td></tr></table>").pdf
+        XCTAssertTrue(try (0..<40).contains { try blueAt(cell, 10, $0) } && !(0..<40).contains { try blueAt(cell, 100, $0) }, "a wrapping row's minimum width is its widest item's")
+
+        // order moves the boxes; the reading order and the drawing order stay the document's.
+        let ordered = try flex("", "<div style='order: 2; width: 20pt; height: 10pt; \(red)'></div><div style='order: 1; width: 20pt; height: 10pt; \(blue)'></div><div style='width: 20pt; height: 10pt; \(green)'></div>")
+        XCTAssertTrue(try greenAt(ordered, 5, 5) && blueAt(ordered, 25, 5) && redAt(ordered, 45, 5), "order")
+        let tree = try structure(write("<style>\(square)</style><div style='display: flex; gap: 20pt'><p style='order: 2'>Alpha</p><p style='order: 1'>Beta</p></div>").pdf).tree
+        let alpha = try XCTUnwrap(tree.range(of: "Alpha")), beta = try XCTUnwrap(tree.range(of: "Beta"))
+        XCTAssertLessThan(alpha.lowerBound, beta.lowerBound, "order keeps the reading order: " + tree)
+        let drawn = inflatedStreams(ordered)
+        let redFill = try XCTUnwrap(drawn.range(of: "1 0 0 rg")), blueFill = try XCTUnwrap(drawn.range(of: "0 0 1 rg"))
+        XCTAssertLessThan(redFill.lowerBound, blueFill.lowerBound, "order keeps the drawing order of the document")
+
+        // Baseline alignment: a big and a small letter stand on one baseline.
+        let letters = try page(write("<style>\(square) body { font-family: Helvetica }</style><div style='display: flex; align-items: baseline'><div style='font-size: 40pt; color: #f00'>H</div><div style='font-size: 10pt; color: #00f'>H</div></div>").pdf)
+        func bottom(_ ink: (Int, Int) -> Bool) -> Int? { (0..<80).last { y in (0..<120).contains { x in ink(x, y) } } }
+        let redBottom = try XCTUnwrap(bottom { letters.isColor($0, $1, 255, 0, 0, 120) })
+        let blueBottom = try XCTUnwrap(bottom { letters.isColor($0, $1, 0, 0, 255, 120) })
+        XCTAssertLessThanOrEqual(abs(redBottom - blueBottom), 1, "baseline alignment")
+
+        // Hostile input: many wrapping items, deep wrapping nests, huge gaps.
+        let start = Date()
+        let many = try write("<div style='display: flex; flex-wrap: wrap; gap: 1pt'>" + (0..<20000).map { "<i style='order: \($0 % 5); width: \($0 % 50 + 1)pt'>x</i>" }.joined() + "</div>")
+        let nested = try write(String(repeating: "<div style='display: flex; flex-wrap: wrap; align-items: baseline'>", count: 200) + "<div>deep</div>")
+        let huge = try write("<div style='display: flex; flex-wrap: wrap; flex-direction: column; height: 1e9pt; gap: 1e9pt; align-content: space-around'><div>a</div><div>b</div></div>")
+        XCTAssertTrue(try !texts(many.pdf).isEmpty && texts(nested.pdf)[0].contains("deep") && !texts(huge.pdf).isEmpty && Date().timeIntervalSince(start) < 60,
+                      "hostile wrapping input: \(Date().timeIntervalSince(start))")
+    }
+
     func testReportsWhatItLeavesOut() throws {
-        let result = try write("<span style='display: flex'>a</span><div style='float: left'>f</div><span style='position: relative'>p</span><input>").result
+        let result = try write("<span style='display: grid'>a</span><div style='float: left'>f</div><span style='position: relative'>p</span><input>").result
         let messages = result.warnings.map(\.message).joined(separator: "; ")
-        XCTAssertTrue(messages.contains("'flex'") && !messages.contains("float") && messages.contains("relatively positioned inline") && messages.contains("<input>"), messages)
+        XCTAssertTrue(messages.contains("'grid'") && !messages.contains("float") && messages.contains("relatively positioned inline") && messages.contains("<input>"), messages)
         XCTAssertEqual(result.warnings.count, Set(result.warnings).count, "each warning once")
     }
 

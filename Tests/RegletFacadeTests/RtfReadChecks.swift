@@ -149,8 +149,14 @@ final class RtfReadChecks: XCTestCase {
         let contents = try self.read(#"{\rtf1\pard{\field{\*\fldinst TOC \\o "1-2" \\h}{\fldrslt }}\par}"#).document.sections[0].blocks[0]
         XCTAssertEqual((contents as? TableOfContents)?.maxLevel, 2, "an empty table of contents")
         let entries = try self.read(#"{\rtf1\pard{\field{\*\fldinst TOC \\o "1-3"}{\fldrslt entry one\par entry two}}\par}"#)
-        XCTAssertTrue(entries.document.sections[0].blocks.count == 2 && entries.warnings.contains { $0.message.contains("table of contents") },
-                      "a table of contents with entries is their text")
+        let blocks = entries.document.sections[0].blocks
+        let toc = blocks.count == 1 ? blocks[0] as? TableOfContents : nil
+        let tocEntries = toc?.entries ?? []
+        XCTAssertTrue(toc?.maxLevel == 3 && tocEntries.count == 2
+                      && text(tocEntries[0].inlines).trimmingCharacters(in: .whitespacesAndNewlines) == "entry one"
+                      && text(tocEntries[1].inlines).trimmingCharacters(in: .whitespacesAndNewlines) == "entry two"
+                      && !entries.warnings.contains { $0.message.contains("table of contents") },
+                      "a table of contents holds its entries: \(blocks)")
     }
 
     func testReadsCommentsAtAPoint() throws {

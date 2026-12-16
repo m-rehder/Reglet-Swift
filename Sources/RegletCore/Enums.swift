@@ -66,6 +66,8 @@ public enum ListNumberFormat: CaseIterable, Sendable {
     case lowerLetter
     /// Uppercase letters: A, B, C.
     case upperLetter
+    /// Arabic numerals, below 10 with a leading zero: 01, 02, 10 (Word's decimalZero, ODT's "01, 02, 03, ...").
+    case decimalZero
 }
 
 /// Orientation of a page.

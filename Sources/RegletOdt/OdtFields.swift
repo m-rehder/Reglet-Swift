@@ -4,6 +4,11 @@ import RegletXml
 enum OdtFields {
     struct Attribute { let prefix: String; let namespace: String; let name: String; let value: String }
     struct Mapping { let name: String; let attributes: [Attribute]; var sequence: String? = nil }
+    /// The REF switches ODF expresses as a reference format: the paragraph number in relative context (\r), without
+    /// its superior levels (\n), in full context (\w), and above/below (\p).
+    private static let referenceFormats: [(option: String, format: String)] = [
+        ("\\r", "number"), ("\\n", "number-no-superior"), ("\\w", "number-all-superior"), ("\\p", "direction"),
+    ]
     private static func text(_ name: String, _ value: String) -> Attribute {
         Attribute(prefix: "text", namespace: OdtNamespaces.text, name: name, value: value)
     }
@@ -37,8 +42,14 @@ enum OdtFields {
                 : command == "AUTHOR" ? [text("fixed", "true")] : []
             return Mapping(name: name, attributes: attrs)
         }
-        if command == "REF", tokens.count >= 2, tokens.dropFirst(2).allSatisfy({ $0 == "\\h" }) {
-            return Mapping(name: "bookmark-ref", attributes: [text("reference-format", "text"), text("ref-name", tokens[1])])
+        if command == "REF", tokens.count >= 2 {
+            // At most one switch that names what is shown (the paragraph number, above/below); \h is the link.
+            let shown = tokens.dropFirst(2).filter { $0 != "\\h" }
+            let referenceFormat = shown.isEmpty ? "text"
+                : shown.count == 1 ? referenceFormats.first(where: { $0.option == shown.first })?.format : nil
+            if let referenceFormat {
+                return Mapping(name: "bookmark-ref", attributes: [text("reference-format", referenceFormat), text("ref-name", tokens[1])])
+            }
         }
         if command == "SEQ", tokens.count >= 2, let first = tokens[1].first, first.isLetter,
            tokens[1].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) {
@@ -67,8 +78,11 @@ enum OdtFields {
             let format = ["I": "ROMAN", "i": "roman", "A": "ALPHABETIC", "a": "alphabetic"][element.attribute(OdtNamespaces.style, "num-format") ?? ""] ?? "ARABIC"
             return "SEQ \(name) \\* \(format)"
         case "bookmark-ref":
-            guard element.attribute(OdtNamespaces.text, "reference-format") == "text", let name = element.attribute(OdtNamespaces.text, "ref-name"), !name.isEmpty else { return nil }
-            return "REF \(name) \\h"
+            guard let name = element.attribute(OdtNamespaces.text, "ref-name"), !name.isEmpty else { return nil }
+            let format = element.attribute(OdtNamespaces.text, "reference-format")
+            if format == "text" { return "REF \(name) \\h" }
+            // (the page format is a PageRefField; chapter, caption and value have no Word switch)
+            return referenceFormats.first(where: { $0.format == format }).map { "REF \(name) \($0.option) \\h" }
         case "title": return "TITLE"
         case "subject": return "SUBJECT"
         case "initial-creator": return "AUTHOR"

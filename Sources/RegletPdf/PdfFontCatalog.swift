@@ -9,6 +9,7 @@ final class PdfFontCatalog {
     private let embeddedFonts: PdfTrueTypeFontManager?
     private let embeddedSources: FontCollection?
     private let requireEmbeddedFonts: Bool
+    private let requireGlyphs: Bool
     private let defaultFamily: String?
     private var handles: [String: PdfFontHandle] = [:]
     /// PDF/A forbids the standard 14 fonts. A request without an embedded font is
@@ -29,8 +30,10 @@ final class PdfFontCatalog {
         requireEmbeddedFonts: Bool = false,
         defaultFamily: String?,
         restrictedFonts: FontCollection? = nil,
-        handler: UnsupportedFeatureHandler? = nil
+        handler: UnsupportedFeatureHandler? = nil,
+        requireGlyphs: Bool = false
     ) {
+        self.requireGlyphs = requireGlyphs || requireEmbeddedFonts
         self.restrictedFonts = restrictedFonts
         self.handler = handler
         self.standardFonts = standardFonts
@@ -74,7 +77,8 @@ final class PdfFontCatalog {
                     syntheticBold: match.syntheticBold,
                     syntheticItalic: match.syntheticItalic,
                     shaper: embedded.shaper,
-                    recordShaped: { text, glyphs in embedded.recordShaped(text, glyphs) })
+                    recordShaped: { text, glyphs in embedded.recordShaped(text, glyphs) },
+                    missingGlyph: requireGlyphs ? { [weak self] in self?.reportMissingGlyph() } : nil)
                 handles[embeddedKey] = handle
                 return handle
             }
@@ -102,6 +106,15 @@ final class PdfFontCatalog {
             canEncode: { PdfWinAnsi.canEncode($0) })
         handles[standardKey] = handle
         return handle
+    }
+
+    /// Remembers the missing glyph (thrown by `finish()`): the renderer draws text without throwing.
+    private func reportMissingGlyph() {
+        if pendingError == nil {
+            pendingError = RegletError.unsupported(
+                "PDF/A and PDF/UA: the embedded font has no glyph for a character of the text, and PDF/A and PDF/UA "
+                    + "forbid drawing the replacement glyph; embed a font that contains it.")
+        }
     }
 
     /// Reports a font whose license forbids embedding once, when text asks for its family and gets another font

@@ -114,6 +114,9 @@ public final class Section {
     public let evenFooter: HeaderFooter?
     /// First page number of the section; nil means continuous.
     public let pageNumberStart: Int?
+    /// How the section's page numbers are shown (Word's `w:pgNumType w:fmt`, RTF's `\pgnlcrm` …): i, ii, iii for
+    /// `ListNumberFormat.lowerRoman`. Nil (default) means Arabic numerals.
+    public let pageNumberFormat: ListNumberFormat?
     /// Line numbering for this section, if enabled.
     public let lineNumbering: LineNumbering?
     /// How this section starts.
@@ -150,7 +153,8 @@ public final class Section {
         pageBorders: PageBorders? = nil,
         headerDistance: Length? = nil,
         footerDistance: Length? = nil,
-        headerPushesBody: Bool = true
+        headerPushesBody: Bool = true,
+        pageNumberFormat: ListNumberFormat? = nil
     ) throws {
         for distance in [headerDistance, footerDistance] {
             if let distance, !distance.points.isFinite || distance.points < 0 {
@@ -175,6 +179,7 @@ public final class Section {
         self.evenHeader = evenHeader
         self.evenFooter = evenFooter
         self.pageNumberStart = pageNumberStart
+        self.pageNumberFormat = pageNumberFormat
         self.lineNumbering = lineNumbering
         self.startType = startType
         self.pageBorders = pageBorders

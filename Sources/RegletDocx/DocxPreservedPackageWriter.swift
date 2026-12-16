@@ -57,9 +57,7 @@ enum DocxPreservedPackageWriter {
                     xml, document.metadata, options.invalidXmlCharacters)
                 bytes = try xml.bytes()
             case DocxConstants.settingsPart:
-                bytes = try writeSettings(
-                    zip, entry, evenAndOddHeaders, options,
-                    document.metadata.variables)
+                bytes = try writeSettings(zip, entry, evenAndOddHeaders, options, document)
             default:
                 bytes = try TemplatePackage.readEntry(zip, entry)
             }
@@ -105,7 +103,7 @@ enum DocxPreservedPackageWriter {
         _ entry: ZipEntry,
         _ evenAndOddHeaders: Bool,
         _ options: DocxWriteOptions,
-        _ variables: [String: String]?
+        _ document: PortableDocument
     ) throws -> [UInt8] {
         guard let settings = try? TemplatePackage.loadXml(
             try TemplatePackage.readEntry(zip, entry)) else {
@@ -114,8 +112,9 @@ enum DocxPreservedPackageWriter {
 
         try DocxPreservation.mergeSettings(
             settings, evenAndOddHeaders: evenAndOddHeaders, protection: options.protection,
-            variables: variables, options.invalidXmlCharacters,
-            autoHyphenation: options.autoHyphenation, hyphenationZone: options.hyphenationZone)
+            variables: document.metadata.variables, options.invalidXmlCharacters,
+            autoHyphenation: options.autoHyphenation, hyphenationZone: options.hyphenationZone,
+            addParagraphSpacing: document.defaults.addParagraphSpacing)
         return try TemplatePackage.saveXml(settings)
     }
 }

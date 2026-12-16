@@ -40,8 +40,9 @@ public enum OdtDocumentReader {
             let input = try OdtEncryption.tryDecryptPackage(input, password: password) ?? input
             let zip = try ZipReader(input)
             let warnings = Warnings()
-            let document = try parse(
-                zip, warnings, sourcePackage: input, isCancelled: isCancelled)
+            // ODF's paragraph indent replaces the list level's; the model's adds to it (ListIndents).
+            let document = try ListIndents.relative(parse(
+                zip, warnings, sourcePackage: input, isCancelled: isCancelled))
             SourcePreservation.markPristine(document)
             return ReadResult(document: document, warnings: warnings.items)
         }
@@ -103,6 +104,8 @@ public enum OdtDocumentReader {
         }
         let context = try makeContext(OdtStyleReading.readTextStyles(content, characterStyles), content)
         context.controls = OdtForms.readControls(content)
+        context.bookmarkNames = bookmarkNamesOf(content)
+        context.datePictures = OdtDates.read(content, styles)
         context.comments = OdtComments.read(content, warn: { warnings.warn($0) })
         context.revisions = OdtRevisions.read(content)
         // Headers and footers live in styles.xml with their own automatic styles.
@@ -112,6 +115,9 @@ public enum OdtDocumentReader {
                     ?? XmlElement(name: XmlName(namespace: office, localName: "automatic-styles")),
                 characterStyles), nil)
         } ?? context
+        // As .NET's `context with`: the bands see the date styles and the bookmarks of the package too.
+        bandContext.datePictures = context.datePictures
+        bandContext.bookmarkNames = context.bookmarkNames
         let masterPageBands = try readMasterPageBands(styles, bandContext, pageLayouts)
 
         let sections = try readSections(
@@ -126,6 +132,7 @@ public enum OdtDocumentReader {
             sourceHasUnmodelledContent: !warnings.items.isEmpty,
             sourceUnmodelledWarnings: warnings.items.map(\.message))
             .with(sourceStyles: namedStyles)
+            .with(odfStyleNames: true)
     }
 
     // MARK: - Metadata
@@ -218,17 +225,30 @@ public enum OdtDocumentReader {
         for level in listStyle.elements {
             let isBullet = level.name == name(text, "list-level-style-bullet")
             guard isBullet || level.name == name(text, "list-level-style-number") else { continue }
-            let number = asciiNumber(level.attribute(text, "level"))
-                .flatMap { (1...NumberingDefinition.maxLevels).contains($0) ? $0 : nil } ?? 1
+            let levelText = level.attribute(text, "level")
+            let number = levelText == nil ? 1 : asciiNumber(levelText) ?? 0
+            // A level the model has no room for (LibreOffice writes ten) is left out; it must not replace level 1.
+            guard (1...NumberingDefinition.maxLevels).contains(number) else { continue }
             let properties = level.firstElement(style, "text-properties")
             let start = asciiNumber(level.attribute(text, "start-value")).flatMap { $0 >= 1 ? $0 : nil } ?? 1
+            var (left, firstLine) = levelIndents(level.firstElement(style, "list-level-properties"))
+            if ListIndents.areDefault(left?.points, firstLine?.points, number - 1) {
+                (left, firstLine) = (nil, nil)
+            }
+            let font = properties?.attribute(style, "font-name")
+                ?? properties?.attribute(fo, "font-family")?.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
             byLevel[number] = try! NumberingLevel(
                 kind: isBullet ? .bullet : .number,
                 format: numberFormatOf(level.attribute(style, "num-format")),
                 start: start,
                 numberColor: properties?.attribute(fo, "color").flatMap { try? Color(hex: $0) },
                 numberBold: OdtStyleReading.isBold(properties?.attribute(fo, "font-weight") ?? ""),
-                suffix: Self.suffixOf(level.firstElement(style, "list-level-properties")?.firstElement(style, "list-level-label-alignment")?.attribute(text, "label-followed-by")))
+                suffix: Self.suffixOf(level.firstElement(style, "list-level-properties")?.firstElement(style, "list-level-label-alignment")?.attribute(text, "label-followed-by")),
+                label: isBullet
+                    ? ListNumbers.bulletOrNull(level.attribute(text, "bullet-char"), font, number - 1)
+                    : ListNumbers.patternOrNull(labelPattern(level, number), number - 1),
+                leftIndent: left,
+                firstLineIndent: firstLine)
         }
         guard let firstKey = byLevel.keys.min() else { return [] }
 
@@ -241,10 +261,35 @@ public enum OdtDocumentReader {
         }
     }
 
+    /// The label of a numbered ODT level as the model's pattern: num-prefix, the numbers of the display-levels last
+    /// levels joined by dots, num-suffix ("Section " 2 levels "" is "Section %1.%2").
+    private static func labelPattern(_ level: XmlElement, _ number: Int) -> String {
+        let shown = asciiNumber(level.attribute(text, "display-levels")).map { min(max($0, 1), number) } ?? 1
+        let numbers = (number - shown + 1...number).map { "%" + String($0) }.joined(separator: ".")
+        return (level.attribute(style, "num-prefix") ?? "") + numbers + (level.attribute(style, "num-suffix") ?? "")
+    }
+
+    /// The text indent and the first-line indent of a list level (`style:list-level-properties`): in the
+    /// label-alignment mode LibreOffice writes, `fo:margin-left` and `fo:text-indent` of
+    /// `style:list-level-label-alignment`; in the older mode the label starts at `text:space-before` and the text
+    /// `text:min-label-width` after it. Nil for what the level does not set.
+    private static func levelIndents(_ properties: XmlElement?) -> (left: Length?, firstLine: Length?) {
+        guard let properties else { return (nil, nil) }
+        if properties.attribute(text, "list-level-position-and-space-mode") == "label-alignment" {
+            let alignment = properties.firstElement(style, "list-level-label-alignment")
+            return (OdtStyleReading.parseLength(alignment?.attribute(fo, "margin-left")),
+                    OdtStyleReading.parseLength(alignment?.attribute(fo, "text-indent")))
+        }
+        let before = OdtStyleReading.parseLength(properties.attribute(text, "space-before"))
+        let width = OdtStyleReading.parseLength(properties.attribute(text, "min-label-width"))
+        if before == nil && width == nil { return (nil, nil) }
+        return (try? Length(points: (before?.points ?? 0) + (width?.points ?? 0)), .unchecked(-(width?.points ?? 0)))
+    }
+
     /// A non-negative decimal number without sign or spaces (.NET `NumberStyles.None`).
     private static func asciiNumber(_ value: String?) -> Int? {
         guard let value, !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-        return Int(value)
+        return Int32(value).map(Int.init)
     }
 
     /// A definition name that is free and a valid NCName.
@@ -261,6 +306,7 @@ public enum OdtDocumentReader {
         case "I": return .upperRoman
         case "a": return .lowerLetter
         case "A": return .upperLetter
+        case "01, 02, 03, ...": return .decimalZero
         default: return .decimal
         }
     }
@@ -293,8 +339,9 @@ public enum OdtDocumentReader {
                     name: uniqueName(template.name + "_\(start)"),
                     levels: [try NumberingLevel(
                         kind: first.kind, format: first.format, start: start,
-                        numberColor: first.numberColor, numberBold: first.numberBold, suffix: first.suffix)]
-                        + template.levels.dropFirst())
+                        numberColor: first.numberColor, numberBold: first.numberBold, suffix: first.suffix,
+                        label: first.label, legalNumbering: first.legalNumbering,
+                        leftIndent: first.leftIndent, firstLineIndent: first.firstLineIndent)] + template.levels.dropFirst())
             }
             numbering.append(definition)
             names[key] = definition.name
@@ -320,6 +367,8 @@ public enum OdtDocumentReader {
     private static func isContent(_ element: XmlElement) -> Bool {
         element.name == textP || element.name == textH || element.name == textList
             || element.name == name(table, "table") || element.name == drawFrame
+            || element.name == name(text, "table-of-content")
+            || (element.name.namespace == text && otherIndexes.contains(element.name.localName))
     }
 
     private static func readPageLayouts(_ styles: XmlElement?) -> [(name: String, props: SectionProps)] {
@@ -651,7 +700,7 @@ public enum OdtDocumentReader {
     /// Digits only (`NumberStyles.None`): no sign, no spaces.
     private static func parseDigits(_ value: String?) -> Int? {
         guard let value, !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-        return Int(value)
+        return Int32(value).map(Int.init)
     }
 
     private static func readSections(
@@ -799,6 +848,10 @@ public enum OdtDocumentReader {
         var availableWidth = contentWidth(.a4, .normal, .portrait)
         /// The form controls of `office:forms` by id (ADR-0024).
         var controls: [String: XmlElement] = [:]
+        /// The bookmark names of `content.xml`: a table of contents entry linked to one gets a page reference.
+        var bookmarkNames = Set<String>()
+        /// The date styles of the package as Word date pictures, by style name.
+        var datePictures: [String: String] = [:]
         /// The comments of `content.xml` (ADR-0026).
         var comments = OdtComments.Comments.empty
         /// The tracked changes of `content.xml` (ADR-0027).
@@ -864,12 +917,14 @@ public enum OdtDocumentReader {
             return runFormat(nil).applyTo(try paragraphDefaults.toStyle())
         }
 
-        /// What the paragraph inherits from its named style (ADR-0011).
-        func resolveParagraphStyleBase(_ element: XmlElement) throws -> ParagraphStyle {
-            if let name = element.attribute(OdtNamespaces.text, "style-name") {
-                return try resolveParagraphStyle(name)
-            }
-            return try paragraphDefaults.toStyle()
+        /// The named style a paragraph's style stands for: the style itself when it is a named one, else the named
+        /// style its automatic style is made from (Word and LibreOffice give most paragraphs an automatic style, P1,
+        /// whose parent is the style the user chose). Nil when neither is a named style the model keeps (Standard).
+        func namedStyleOf(_ name: String?) -> String? {
+            guard let name else { return nil }
+            if namedStyleNames.contains(name) { return name }
+            if let parent = paragraphStyles[name]?.parent, namedStyleNames.contains(parent) { return parent }
+            return nil
         }
     }
 
@@ -929,18 +984,29 @@ public enum OdtDocumentReader {
             if isPageBreakParagraph(element) {
                 blocks.append(PageBreak())
             } else if !inlines.isEmpty {
-                let keepsReference = paragraphStyleName.map { context.namedStyleNames.contains($0) } ?? false
+                let namedStyleName = context.namedStyleOf(paragraphStyleName)
                 blocks.append(Paragraph(
                     inlines: inlines,
-                    style: keepsReference ? paragraphStyle.with(styleName: paragraphStyleName) : paragraphStyle,
+                    style: namedStyleName != nil ? paragraphStyle.with(styleName: namedStyleName) : paragraphStyle,
                     // ADR-0011: the formatting of the named style is kept apart, so a later edit
                     // of the style reaches this paragraph and the writer writes a reference.
-                    sourceStyleBase: keepsReference
-                        ? withoutBreak(try context.resolveParagraphStyleBase(element)) : nil))
+                    sourceStyleBase: try namedStyleName.map { withoutBreak(try context.resolveParagraphStyle($0)) }))
             }
             try readFrames(context, element, &blocks)
         } else if element.name == textList {
             blocks.append(try readList(context, element, listStyle))
+        } else if element.name == name(text, "table-of-content") {
+            blocks.append(try readTableOfContents(context, element))
+        } else if element.name == name(text, "section") {
+            // A section inside another one, a list or a table cell: its content in place (the page
+            // layout belongs to the outer section).
+            blocks.append(contentsOf: try readBlocks(context, element.elements, listStyle: listStyle))
+        } else if element.name.namespace == text, otherIndexes.contains(element.name.localName) {
+            // An index the model keeps no field for: its title and entries as the document showed them.
+            context.warnings.warn("ODT: the index 'text:\(element.name.localName)' is read as its entries; the index itself is not kept.")
+            let body = element.firstElement(text, "index-body")?.elements ?? []
+            blocks.append(contentsOf: try readBlocks(
+                context, body.flatMap { $0.name == name(text, "index-title") ? $0.elements : [$0] }, listStyle: listStyle))
         } else if element.name == name(table, "table") {
             blocks.append(try readTable(context, element))
         } else if element.name == drawFrame {
@@ -949,6 +1015,95 @@ public enum OdtDocumentReader {
     }
 
     private static let basicShapes: Set<String> = ["rect", "ellipse", "line", "path"]
+
+    /// A table of contents: the levels its source names, its title and its entries as the document
+    /// showed them. The page number of an entry linked to a heading's bookmark becomes a page
+    /// reference to it, as Word writes its own entries, so an update keeps it right.
+    private static func readTableOfContents(_ context: ReadContext, _ toc: XmlElement) throws -> TableOfContents {
+        let maxLevel = asciiNumber(toc.firstElement(text, "table-of-content-source")?.attribute(text, "outline-level"))
+            .map { min(max($0, 1), 6) } ?? 3
+        guard let body = toc.firstElement(text, "index-body") else {
+            return try TableOfContents(maxLevel: maxLevel)
+        }
+
+        // The title is in text:index-title, or (as Reglet writes it) a first paragraph in the
+        // contents heading style.
+        var titleElements = body.elements.filter { $0.name == name(text, "index-title") }.flatMap(\.elements)
+        if titleElements.isEmpty, let first = body.elements.first, first.name == textP {
+            let styleName = first.attribute(text, "style-name")
+            if ["TOCHeading", "Contents_20_Heading", "Contents Heading"].contains(context.namedStyleOf(styleName) ?? styleName) {
+                titleElements.append(first)
+            }
+        }
+
+        var titleBlocks: [Block] = []
+        for titleElement in titleElements {
+            try readBlock(context, titleElement, &titleBlocks)
+        }
+        let title = titleBlocks.compactMap { $0 as? Paragraph }
+            .map { $0.inlines.compactMap { ($0 as? TextRun)?.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        var entryBlocks: [Block] = []
+        for entry in body.elements where entry.name != name(text, "index-title") && !titleElements.contains(where: { $0 === entry }) {
+            try readBlock(context, entry, &entryBlocks)
+        }
+        let entries = try entryBlocks.compactMap { $0 as? Paragraph }.map { try withPageReference($0, context.bookmarkNames) }
+        return try TableOfContents(
+            title: title.isEmpty ? nil : title, maxLevel: maxLevel, entries: entries.isEmpty ? nil : entries)
+    }
+
+    /// The entry with the page number after its last tab as a page reference to the bookmark its
+    /// link names; unchanged when the link names no bookmark of the document.
+    private static func withPageReference(_ entry: Paragraph, _ bookmarks: Set<String>) throws -> Paragraph {
+        var inlines = entry.inlines
+        for index in inlines.indices {
+            if let link = inlines[index] as? Hyperlink, link.target.hasPrefix("#"),
+               case let bookmark = String(link.target.dropFirst()), bookmarks.contains(bookmark),
+               let linked = try pageReferenceOf(link.inlines, bookmark) {
+                inlines[index] = try Hyperlink(target: link.target, inlines: linked)
+                return Paragraph(inlines: inlines, style: entry.style, sourceStyleBase: entry.sourceStyleBase)
+            }
+        }
+        return entry
+    }
+
+    /// The inlines with the text after the last tab as a page reference; nil when that text is no page number.
+    private static func pageReferenceOf(_ inlines: [Inline], _ bookmark: String) throws -> [Inline]? {
+        var tabRun = -1
+        var index = inlines.count - 1
+        while index >= 0 && tabRun < 0 {
+            guard let run = inlines[index] as? TextRun else { return nil }
+            if run.text.contains("\t") { tabRun = index }
+            index -= 1
+        }
+        guard tabRun >= 0, let withTab = inlines[tabRun] as? TextRun,
+              let lastTab = withTab.text.lastIndex(of: "\t") else { return nil }
+        let cut = withTab.text.index(after: lastTab)
+        let page = (String(withTab.text[cut...])
+            + inlines[(tabRun + 1)...].compactMap { ($0 as? TextRun)?.text }.joined())
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // A page number is short and one word (1, iv, A-3).
+        guard !page.isEmpty, page.utf16.count <= 12, !page.contains(where: \.isWhitespace) else { return nil }
+        var result = Array(inlines[..<tabRun])
+        result.append(try DocumentSearch.copy(
+            withTab, String(withTab.text[..<cut]), underlineStyle: withTab.underlineStyle,
+            strikethrough: withTab.strikethrough, color: withTab.color))
+        result.append(try PageRefField(bookmarkName: bookmark, result: page))
+        return result
+    }
+
+    /// The names of the bookmarks (points and starts) of `content.xml`.
+    private static func bookmarkNamesOf(_ content: XmlElement) -> Set<String> {
+        Set(content.descendants()
+            .filter { $0.name == name(text, "bookmark") || $0.name == name(text, "bookmark-start") }
+            .compactMap { $0.attribute(text, "name") })
+    }
+
+    /// The indexes other than the table of contents (ODF 1.3, 8.4 to 8.9).
+    private static let otherIndexes: Set<String> = [
+        "illustration-index", "table-index", "object-index", "user-index", "alphabetical-index", "bibliography",
+    ]
 
     private static func isShapeElement(_ element: XmlElement) -> Bool {
         element.name == drawFrame || (element.name.namespace == draw && basicShapes.contains(element.name.localName))
@@ -1672,7 +1827,9 @@ public enum OdtDocumentReader {
                 inlines.append(PageCountField())
             } else if childName == name(text, "date") {
                 buffer.flush(format, &inlines)
-                inlines.append(DateField(value: parseDate(element.attribute(text, "date-value"))))
+                inlines.append(DateField(
+                    value: parseDate(element.attribute(text, "date-value")),
+                    format: element.attribute(style, "data-style-name").flatMap { context.datePictures[$0] }))
             } else if childName == name(text, "user-defined") {
                 buffer.flush(format, &inlines)
                 // The model rejects empty names; .NET keeps an empty-name field.
@@ -1695,10 +1852,12 @@ public enum OdtDocumentReader {
             } else if childName == name(text, "bookmark-end") {
                 buffer.flush(format, &inlines)
                 if let end = try? BookmarkEnd(name: element.attribute(text, "name") ?? "") { inlines.append(end) }
-            } else if childName == name(text, "bookmark-ref") {
+            } else if childName == name(text, "bookmark-ref"),
+                      [nil, "page"].contains(element.attribute(text, "reference-format")) {
                 buffer.flush(format, &inlines)
+                let shown = element.allText
                 if let field = try? PageRefField(
-                    bookmarkName: element.attribute(text, "ref-name") ?? "") {
+                    bookmarkName: element.attribute(text, "ref-name") ?? "", result: shown.isEmpty ? nil : shown) {
                     inlines.append(field)
                 }
             } else if childName == name(text, "span") {

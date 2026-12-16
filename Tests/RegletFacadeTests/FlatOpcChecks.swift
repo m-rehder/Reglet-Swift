@@ -61,6 +61,25 @@ final class FlatOpcChecks: XCTestCase {
         return ""
     }
 
+    /// Flat OPC to DOCX stamps its zip entries with a fixed time, as the package writers do: the same file always gives
+    /// the same bytes (with the time of day, a conversion either side of a two-second step differed).
+    func testConvertsToTheSameBytes() throws {
+        let docx = try DocxFlatOpc.toDocx(try write(try sample(), .flatOpc))
+        // The DOS date of every central directory entry (offset 14 of the header): 1980 is year 0.
+        var years: [Int] = []
+        var index = 0
+        while index + 16 <= docx.count {
+            if docx[index] == 0x50, docx[index + 1] == 0x4B, docx[index + 2] == 0x01, docx[index + 3] == 0x02 {
+                years.append(1980 + Int(UInt16(docx[index + 14]) | UInt16(docx[index + 15]) << 8) >> 9)
+                index += 46
+            } else {
+                index += 1
+            }
+        }
+        XCTAssertTrue(!years.isEmpty && years.allSatisfy { $0 == 1980 }, "Every entry has the fixed time: \(years)")
+        XCTAssertEqual(years.count, try ZipReader(docx).allEntries.count, "every entry seen")
+    }
+
     func testConvertsPartByPart() throws {
         let docx = try write(try sample(), .docx)
         let flat = try DocxFlatOpc.fromDocx(docx)

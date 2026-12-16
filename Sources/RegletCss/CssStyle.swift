@@ -80,9 +80,11 @@ final class CssStyle {
     var background: Color?
     var width = CssLength.auto
     var height = CssLength.auto
-    var minWidth = CssLength.zero
+    /// auto (the initial value) is 0, except for a flex item, where it is its content's minimum (phase 14).
+    var minWidth = CssLength.auto
     var maxWidth = CssLength.none
-    var minHeight = CssLength.zero
+    /// auto (the initial value) is 0, except for a flex item in a column, where it is its content's height.
+    var minHeight = CssLength.auto
     var maxHeight = CssLength.none
     var borderBox = false
     /// How far the baseline is raised (sub and super, a length or percentage of `vertical-align`).
@@ -117,11 +119,37 @@ final class CssStyle {
     var floats: Bool { (float == "left" || float == "right") && position != "absolute" && position != "fixed" }
 
     /// Lays out its content in a block formatting context of its own, which holds the floats inside it.
-    var ownContext: Bool { overflow != "visible" || flowRoot }
+    var ownContext: Bool { overflow != "visible" || flowRoot || flexContainer }
     /// The keyword of `vertical-align`, for table cells (top, middle, bottom; the others stand at the top).
     var verticalAlign = "baseline"
     var fixedTableLayout = false
-    /// The original display when it is one 10a lays out as a block (a table part, inline-block, flex).
+    /// `display: flex` or `inline-flex` (with `.inlineBlock`): its children are flex items (phase 14).
+    var flexContainer = false
+    /// row, row-reverse, column or column-reverse.
+    var flexDirection = "row"
+    /// nowrap, wrap or wrap-reverse.
+    var flexWrap = "nowrap"
+    /// flex-start, flex-end, start, end, left, right, center, space-between, space-around or space-evenly (normal is flex-start).
+    var justifyContent = "flex-start"
+    /// stretch, flex-start, flex-end, center or baseline (normal is stretch).
+    /// stretch, flex-start, flex-end, start, end, center or baseline (normal is stretch).
+    var alignItems = "stretch"
+    /// How the lines of a wrapping flex container share its cross size: stretch (normal), flex-start, flex-end, start,
+    /// end, center, space-between, space-around or space-evenly.
+    var alignContent = "stretch"
+    /// auto (the container's `alignItems`) or one of its values.
+    var alignSelf = "auto"
+    var flexGrow = 0.0
+    var flexShrink = 1.0
+    /// auto (the item's width or height, else its content), or a length or percentage of the container.
+    var flexBasis = CssLength.auto
+    /// `flex-basis: content`: the item's content, whatever its width or height.
+    var flexBasisContent = false
+    var order = 0
+    /// The gaps between rows and between columns of a flex container (normal is 0).
+    var rowGap = CssLength.zero
+    var columnGap = CssLength.zero
+    /// The original display when it is one 10a lays out as a block (a table part, inline-block, grid).
     var displayAsBlock: String?
 
     var bold: Bool { fontWeight >= 600 }
@@ -182,6 +210,20 @@ final class CssStyle {
         copy.inlineTable = inlineTable
         copy.verticalAlign = verticalAlign
         copy.fixedTableLayout = fixedTableLayout
+        copy.flexContainer = flexContainer
+        copy.flexDirection = flexDirection
+        copy.flexWrap = flexWrap
+        copy.justifyContent = justifyContent
+        copy.alignItems = alignItems
+        copy.alignContent = alignContent
+        copy.alignSelf = alignSelf
+        copy.flexGrow = flexGrow
+        copy.flexShrink = flexShrink
+        copy.flexBasis = flexBasis
+        copy.flexBasisContent = flexBasisContent
+        copy.order = order
+        copy.rowGap = rowGap
+        copy.columnGap = columnGap
         copy.displayAsBlock = displayAsBlock
         return copy
     }

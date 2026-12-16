@@ -95,14 +95,15 @@ enum DocxContentWriter {
 
     /// A paragraph with a kept named style states only its direct formatting (ADR-0011).
     static func writeParagraph(
-        _ writer: XmlWriter, _ paragraph: Paragraph, _ context: DocxWriteContext, compact: Bool = false
+        _ writer: XmlWriter, _ paragraph: Paragraph, _ context: DocxWriteContext, compact: Bool = false,
+        before: ((XmlWriter) -> Void)? = nil, after: ((XmlWriter) -> Void)? = nil
     ) throws {
         let resolved = ParagraphStyleResolver.tryResolve(
             paragraph.style, sourceBase: paragraph.sourceStyleBase,
             styles: context.styles, sourceStyles: context.sourceStyles)
         try writeParagraph(
             writer, resolved.effective, paragraph.inlines, context,
-            compact: compact, inheritedBase: resolved.inheritedBase)
+            compact: compact, inheritedBase: resolved.inheritedBase, before: before, after: after)
     }
 
     static func writeParagraph(
@@ -112,11 +113,15 @@ enum DocxContentWriter {
         _ context: DocxWriteContext,
         numbering: Numbering? = nil,
         compact: Bool = false,
-        inheritedBase: ParagraphStyle? = nil
+        inheritedBase: ParagraphStyle? = nil,
+        before: ((XmlWriter) -> Void)? = nil,
+        after: ((XmlWriter) -> Void)? = nil
     ) throws {
         writer.startElement("w", "p", DocxConstants.wordprocessingML)
         try writeParagraphProperties(
             writer, style, numbering: numbering, compact: compact, inheritedBase: inheritedBase, markContext: context)
+        // (runs outside the content, as the start of a field whose result runs over several paragraphs)
+        before?(writer)
 
         let previousParagraph = context.paragraph
         context.paragraph = style
@@ -128,6 +133,7 @@ enum DocxContentWriter {
         }
 
         DocxRevisions.suspend(writer, context)
+        after?(writer)
         writer.endElement()
     }
 
@@ -157,14 +163,19 @@ enum DocxContentWriter {
         let parentLevel = context.listLevel
         context.listLevel = level
         let scope = context.spacing.enterList(list)
+        let spec = try context.numbering.definition(list).levels[ilvl]
 
         for item in list.items {
             var wroteContent = false
 
             for block in item.blocks {
                 if !wroteContent, let paragraph = block as? Paragraph {
+                    // The item's left indent adds to the level's (ListIndents); w:ind states the sum.
+                    let itemStyle = paragraph.style.leftIndent == nil
+                        ? paragraph.style
+                        : paragraph.style.with(leftIndent: try Length(points: ListIndents.itemLeft(spec, ilvl, paragraph.style)))
                     try writeParagraph(
-                        writer, paragraph.style, paragraph.inlines, context,
+                        writer, itemStyle, paragraph.inlines, context,
                         numbering: Numbering(ilvl: ilvl, numId: numId),
                         compact: context.spacing.isCompact(paragraph))
                     wroteContent = true
@@ -173,8 +184,7 @@ enum DocxContentWriter {
                     let resolved = ParagraphStyleResolver.tryResolve(
                         continuation.style, sourceBase: continuation.sourceStyleBase,
                         styles: context.styles, sourceStyles: context.sourceStyles)
-                    let indented = resolved.effective.with(leftIndent: try Length(
-                        points: (resolved.effective.leftIndent?.points ?? 0) + Double(ilvl + 1) * 36.0))
+                    let indented = resolved.effective.with(leftIndent: try Length(points: ListIndents.itemLeft(spec, ilvl, resolved.effective)))
                     try writeParagraph(
                         writer, indented, continuation.inlines, context,
                         compact: context.spacing.isCompact(continuation),
@@ -184,7 +194,10 @@ enum DocxContentWriter {
                 }
             }
 
-            if !wroteContent {
+            // An item that only carries a nested list (ODT writes deeper levels so: a text:list-item holding a text:list)
+            // has no paragraph and no number of its own; an empty numbered paragraph after the nested list would be one
+            // more item.
+            if !wroteContent, !(!item.blocks.isEmpty && item.blocks.allSatisfy { $0 is ListBlock }) {
                 try writeParagraph(
                     writer, .default, [], context,
                     numbering: Numbering(ilvl: ilvl, numId: numId), compact: true)
@@ -205,9 +218,27 @@ enum DocxContentWriter {
         }
 
         // TOC field so that Word fills in the page numbers on update.
+        let instruction = " TOC \\o \"1-\(toc.maxLevel)\" \\h \\z \\u "
+        if let entries = toc.entries, !entries.isEmpty {
+            // The entries the source showed are the field's result, as Word writes it: the field begins in the first
+            // entry and ends in the last.
+            func begin(_ fieldWriter: XmlWriter) {
+                writeFieldRun(fieldWriter, fldCharType: "begin", instruction: nil)
+                writeFieldRun(fieldWriter, fldCharType: nil, instruction: instruction)
+                writeFieldRun(fieldWriter, fldCharType: "separate", instruction: nil)
+            }
+            for (index, entry) in entries.enumerated() {
+                try writeParagraph(
+                    writer, entry, context,
+                    before: index == 0 ? begin : nil,
+                    after: index == entries.count - 1 ? { writeFieldRun($0, fldCharType: "end", instruction: nil) } : nil)
+            }
+            return
+        }
+
         writer.startElement("w", "p", DocxConstants.wordprocessingML)
         writeFieldRun(writer, fldCharType: "begin", instruction: nil)
-        writeFieldRun(writer, fldCharType: nil, instruction: " TOC \\o \"1-\(toc.maxLevel)\" \\h \\z \\u ")
+        writeFieldRun(writer, fldCharType: nil, instruction: instruction)
         writeFieldRun(writer, fldCharType: "separate", instruction: nil)
         writer.endElement()
 
@@ -363,7 +394,7 @@ enum DocxContentWriter {
         writer.startElement("w", "pPr", DocxConstants.wordprocessingML)
 
         if let styleName = style.styleName, !styleName.isEmpty {
-            DocxXml.val(writer, "pStyle", styleName)
+            DocxXml.val(writer, "pStyle", DocxStyleNames.id(styleName))
         }
 
         // ADR-0011: a paragraph that references a named style states only its direct
@@ -392,7 +423,12 @@ enum DocxContentWriter {
             writeParagraphShading(writer, background)
         }
 
-        if let tabStops = style.tabStops, overrides(style.tabStops, base?.tabStops) {
+        // w:tabs needs at least one w:tab: an explicit empty list clears the stops it would inherit (from the source
+        // base, else from its named style), and with none to clear nothing is written.
+        let clearBasis = base?.tabStops
+            ?? (style.styleName.map { name in name.isEmpty ? nil : markContext?.styles.first { $0.styleName == name }?.tabStops } ?? nil)
+        if let tabStops = style.tabStops, overrides(style.tabStops, base?.tabStops),
+           !tabStops.isEmpty || clearBasis?.contains(where: { tab in !tabStops.contains { $0.position == tab.position } }) == true {
             writer.startElement("w", "tabs", DocxConstants.wordprocessingML)
             for tab in tabStops {
                 writer.startElement("w", "tab", DocxConstants.wordprocessingML)
@@ -402,7 +438,7 @@ enum DocxContentWriter {
                 writer.endElement()
             }
             // ADR-0018: clear the inherited stops the explicit set no longer contains.
-            for tab in base?.tabStops ?? [] where !tabStops.contains(where: { $0.position == tab.position }) {
+            for tab in clearBasis ?? [] where !tabStops.contains(where: { $0.position == tab.position }) {
                 writer.startElement("w", "tab", DocxConstants.wordprocessingML)
                 DocxXml.wAttribute(writer, "val", "clear")
                 DocxXml.wAttribute(writer, "pos", DocxXml.twips(tab.position))
@@ -473,6 +509,7 @@ enum DocxContentWriter {
             var mark = RunFormat()
             mark.fontFamily = style.markFontFamily ?? (overrides(style.fontFamily, base?.fontFamily) ? style.fontFamily : nil)
             mark.fontSize = style.markFontSize ?? (overrides(style.fontSize, base?.fontSize) ? style.fontSize : nil)
+            mark.bold = style.markBold
             if !mark.isEmpty {
                 writer.startElement("w", "rPr", DocxConstants.wordprocessingML)
                 try writeRunFormat(writer, mark, markContext.xmlBehavior, markContext.handler)
@@ -579,8 +616,8 @@ enum DocxContentWriter {
             try writeField(writer, " NUMPAGES ", result: nil, context)
         case let dateField as DateField:
             try writeField(
-                writer, " DATE ",
-                result: dateField.value.map { DocxDates.utcDate($0) }, context)
+                writer, " " + DatePicture.instruction(dateField) + " ",
+                result: dateField.value.map { DatePicture.format($0, dateField.format) }, context)
         case let docProperty as DocPropertyField:
             try writeField(writer, " DOCPROPERTY \(docProperty.name) ", result: context.fields?.property(docProperty.name), context)
         case let docVariable as DocVariableField:
@@ -603,7 +640,7 @@ enum DocxContentWriter {
             writer.endElement()
             writer.endElement()
         case let pageRef as PageRefField:
-            try writeField(writer, " PAGEREF \(context.bookmarkName(pageRef.bookmarkName)) \\h ", result: nil, context)
+            try writeField(writer, " PAGEREF \(context.bookmarkName(pageRef.bookmarkName)) \\h ", result: pageRef.result, context)
         case let field as Field:
             let result = field.result ?? context.fields.flatMap { FieldEvaluator.evaluate(field, context: $0) }
             try writeField(writer, " \(field.instruction) ", result: result, context)
@@ -753,7 +790,7 @@ enum DocxContentWriter {
         if format.isEmpty && styleName == nil { return }
 
         writer.startElement("w", "rPr", DocxConstants.wordprocessingML)
-        if let styleName { DocxXml.val(writer, "rStyle", styleName) }
+        if let styleName { DocxXml.val(writer, "rStyle", DocxStyleNames.id(styleName)) }
         try writeRunFormat(writer, format, context.xmlBehavior, context.handler)
         writer.endElement()
     }
@@ -1112,6 +1149,8 @@ enum DocxContentWriter {
                         targets.append(contentsOf: enumerateHyperlinks(cell.blocks))
                     }
                 }
+            case let toc as TableOfContents:
+                targets.append(contentsOf: enumerateHyperlinks(toc.entries ?? []))
             default:
                 break
             }

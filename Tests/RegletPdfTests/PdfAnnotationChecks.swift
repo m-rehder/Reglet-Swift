@@ -78,11 +78,12 @@ final class PdfAnnotationChecks: XCTestCase {
     func testWritesAppearancesForPdfA() throws {
         let annotations = [
             try PdfAnnotation(kind: .highlight, page: 1, x: 20, y: 680, width: 100, height: 12),
-            try PdfAnnotation(kind: .freeText, page: 1, x: 300, y: 500, width: 120, height: 20, content: "Freitext"),
+            try PdfAnnotation(kind: .freeText, page: 1, x: 300, y: 500, width: 120, height: 20, content: "ABCD"),
         ]
         let plain = latin1(try write(try document(), annotations).bytes)
         XCTAssertFalse(plain.contains("/AP <<"), "no appearance without PDF/A")
-        let archive = latin1(try write(try document(), annotations, pdfA: .pdfA2b).bytes)
+        // Text the synthetic font can draw: PDF/A refuses the replacement glyph.
+        let archive = latin1(try write(try PortableDocumentBuilder().paragraph("ABCD").build(), annotations, pdfA: .pdfA2b).bytes)
         XCTAssertTrue(archive.contains("/AP <<"))
         XCTAssertTrue(archive.contains("/BM /Multiply"))
     }

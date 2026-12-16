@@ -32,13 +32,15 @@ package final class BlockCollector {
     /// Adds a list item. The level is the depth of the item inside the numbering; the items of
     /// a deeper level become a nested list inside the last item of the level above.
     package func addListItem(_ definition: NumberingDefinition, _ level: Int, _ item: ListItem) {
-        // A level deeper than the open ones has no parent: it becomes the next level.
-        let target = min(level, open.count)
+        // The item's place is the open list of its level (by w:ilvl, not by how many lists are open: a list may start
+        // at a deeper level, and then each later level is one fewer open lists down); a level deeper than the open ones
+        // becomes the next nesting position, one shallower than an open list ends that list.
+        let target = open.firstIndex { $0.sourceLevel >= level } ?? open.count
 
         // The levels below the item end here.
         try! closeLevels(target + 1)
 
-        if open.count > target, open[target].definition.name == definition.name {
+        if open.count > target, open[target].sourceLevel == level, open[target].definition.name == definition.name {
             open[target].items.append(item.blocks)
             return
         }
@@ -57,6 +59,19 @@ package final class BlockCollector {
             return
         }
         blocks.append(block)
+    }
+
+    /// Replaces the last `count` blocks with the block `make` gives for them, when they are all paragraphs of their
+    /// own (no list open): a field result over several paragraphs, such as a table of contents with its entries.
+    /// False, and nothing changed, otherwise.
+    package func tryGroupParagraphs(_ count: Int, _ make: ([Paragraph]) throws -> Block) rethrows -> Bool {
+        guard open.isEmpty, count > 0, count <= blocks.count else { return false }
+        let tail = blocks.suffix(count).compactMap { $0 as? Paragraph }
+        guard tail.count == count else { return false }
+        let block = try make(tail)
+        blocks.removeLast(count)
+        blocks.append(block)
+        return true
     }
 
     /// Whether nothing has been added.

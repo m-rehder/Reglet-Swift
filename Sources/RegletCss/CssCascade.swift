@@ -351,9 +351,9 @@ enum CssCascade {
         case "height":
             style.height = size(length(keyword), style.height, allowAuto: true)
         case "min-width":
-            style.minWidth = size(length(keyword), style.minWidth, allowAuto: false)
+            style.minWidth = size(length(keyword), style.minWidth, allowAuto: true)
         case "min-height":
-            style.minHeight = size(length(keyword), style.minHeight, allowAuto: false)
+            style.minHeight = size(length(keyword), style.minHeight, allowAuto: true)
         case "max-width":
             style.maxWidth = keyword == "none" ? .none : size(length(keyword), style.maxWidth, allowAuto: false)
         case "max-height":
@@ -391,6 +391,50 @@ enum CssCascade {
         case "overflow", "overflow-x", "overflow-y":
             if ["visible", "hidden", "clip", "scroll", "auto"].contains(keyword) {
                 style.overflow = keyword == "visible" && property != "overflow" ? style.overflow : keyword
+            }
+        case "flex-direction", "flex-wrap", "flex-flow":
+            for word in CssValues.words(keyword) {
+                if ["row", "row-reverse", "column", "column-reverse"].contains(word) && property != "flex-wrap" {
+                    style.flexDirection = word
+                } else if ["nowrap", "wrap", "wrap-reverse"].contains(word) && property != "flex-direction" {
+                    style.flexWrap = word
+                }
+            }
+        case "justify-content":
+            switch keyword {
+            case "flex-start", "normal", "stretch": style.justifyContent = "flex-start"
+            // start, end, left and right are physical: the layout turns them for a reversed direction.
+            case "flex-end", "start", "end", "left", "right", "center", "space-between", "space-around", "space-evenly": style.justifyContent = keyword
+            default: break
+            }
+        case "align-items":
+            style.alignItems = alignment(keyword) ?? style.alignItems
+        case "align-content":
+            switch keyword {
+            case "normal", "stretch": style.alignContent = "stretch"
+            case "baseline", "first baseline": style.alignContent = "start"
+            case "last baseline": style.alignContent = "end"
+            // start and end do not turn with wrap-reverse, flex-start and flex-end do: the layout tells them apart.
+            case "flex-start", "flex-end", "start", "end", "center", "space-between", "space-around", "space-evenly": style.alignContent = keyword
+            default: break
+            }
+        case "align-self":
+            style.alignSelf = keyword == "auto" ? "auto" : alignment(keyword) ?? style.alignSelf
+        case "flex-grow", "flex-shrink":
+            if let value = factor(keyword) {
+                if property == "flex-grow" { style.flexGrow = value } else { style.flexShrink = value }
+            }
+        case "flex-basis":
+            (style.flexBasis, style.flexBasisContent) = keyword == "content" ? (.auto, true) : (size(length(keyword), style.flexBasis, allowAuto: true), false)
+        case "flex":
+            flex(style, keyword, length)
+        case "order":
+            if let value = Int(keyword) { style.order = value }
+        case "gap", "row-gap", "column-gap", "grid-gap", "grid-row-gap", "grid-column-gap":
+            let gaps = CssValues.words(keyword).map { $0 == "normal" ? CssLength.zero : size(length($0), .none, allowAuto: false) }
+            if gaps.count == 1 || gaps.count == 2, gaps.allSatisfy({ !$0.isNone }) {
+                if !property.hasSuffix("column-gap") { style.rowGap = gaps[0] }
+                if !property.hasSuffix("row-gap") { style.columnGap = gaps[gaps.count - 1] }
             }
         case "position":
             if ["static", "relative", "absolute", "fixed", "sticky"].contains(keyword) { style.position = keyword }
@@ -443,7 +487,7 @@ enum CssCascade {
         case "margin-top", "margin-right", "margin-bottom", "margin-left": style.margin[side(property)] = source.margin[side(property)]
         case "padding-top", "padding-right", "padding-bottom", "padding-left": style.padding[side(property)] = source.padding[side(property)]
         case "list-style-type": style.listStyleType = source.listStyleType
-        case "display": (style.display, style.flowRoot, style.inlineTable) = (source.display, source.flowRoot, source.inlineTable)
+        case "display": (style.display, style.flowRoot, style.inlineTable, style.flexContainer) = (source.display, source.flowRoot, source.inlineTable, source.flexContainer)
         case "float": style.float = source.float
         case "position": style.position = source.position
         case "top", "right", "bottom", "left": style.inset[side("-" + property)] = source.inset[side("-" + property)]
@@ -460,6 +504,23 @@ enum CssCascade {
         case "empty-cells": style.emptyCellsHidden = source.emptyCellsHidden
         case "caption-side": style.captionBottom = source.captionBottom
         case "table-layout": style.fixedTableLayout = source.fixedTableLayout
+        case "min-width": style.minWidth = source.minWidth
+        case "min-height": style.minHeight = source.minHeight
+        case "flex-direction": style.flexDirection = source.flexDirection
+        case "flex-wrap": style.flexWrap = source.flexWrap
+        case "flex-flow": (style.flexDirection, style.flexWrap) = (source.flexDirection, source.flexWrap)
+        case "justify-content": style.justifyContent = source.justifyContent
+        case "align-items": style.alignItems = source.alignItems
+        case "align-content": style.alignContent = source.alignContent
+        case "align-self": style.alignSelf = source.alignSelf
+        case "flex-grow": style.flexGrow = source.flexGrow
+        case "flex-shrink": style.flexShrink = source.flexShrink
+        case "flex-basis": (style.flexBasis, style.flexBasisContent) = (source.flexBasis, source.flexBasisContent)
+        case "flex": (style.flexGrow, style.flexShrink, style.flexBasis, style.flexBasisContent) = (source.flexGrow, source.flexShrink, source.flexBasis, source.flexBasisContent)
+        case "order": style.order = source.order
+        case "gap": (style.rowGap, style.columnGap) = (source.rowGap, source.columnGap)
+        case "row-gap": style.rowGap = source.rowGap
+        case "column-gap": style.columnGap = source.columnGap
         default: break
         }
     }
@@ -475,6 +536,7 @@ enum CssCascade {
         style.displayAsBlock = nil
         style.flowRoot = false
         style.inlineTable = false
+        style.flexContainer = false
         switch keyword {
         case "none": style.display = .none
         case "block": style.display = .block
@@ -496,8 +558,14 @@ enum CssCascade {
         case "table-column": style.display = .tableColumn
         case "table-column-group": style.display = .tableColumnGroup
         case "inline-block": style.display = .inlineBlock
-        case "flex", "inline-flex", "grid", "inline-grid":
-            // shortcut: flex and grid containers are laid out as blocks.
+        case "flex":
+            style.display = .block
+            style.flexContainer = true
+        case "inline-flex":
+            style.display = .inlineBlock
+            style.flexContainer = true
+        case "grid", "inline-grid":
+            // shortcut: grid containers are laid out as blocks.
             style.display = .block
             style.displayAsBlock = keyword
         default:
@@ -709,6 +777,62 @@ enum CssCascade {
                 style.background = color
             }
         }
+    }
+
+    /// A box alignment keyword of `align-items` or `align-self` as the layout knows it; nil for an unknown one.
+    private static func alignment(_ keyword: String) -> String? {
+        switch keyword {
+        case "stretch", "normal": return "stretch"
+        case "flex-start": return "flex-start"
+        case "flex-end": return "flex-end"
+        // start and end are the container's own sides: they do not turn with wrap-reverse (the layout tells them apart).
+        case "start", "self-start": return "start"
+        case "end", "self-end": return "end"
+        case "center": return "center"
+        case "baseline", "first baseline", "last baseline": return "baseline"
+        default: return nil
+        }
+    }
+
+    /// A flex factor: a number not below 0, cut at 10^6 so a hostile factor gives a big box, not an overflow.
+    private static func factor(_ word: String) -> Double? {
+        // Swift reads hex ("0x10"), .NET does not: the same CSS gives the same factor in both.
+        guard !word.contains(where: { $0 == "x" || $0 == "X" }), let value = Double(word), value >= 0, value.isFinite else { return nil }
+        return min(value, 1_000_000)
+    }
+
+    /// The `flex` shorthand: none, auto, or up to two factors and a basis (a lone factor sets the basis to 0).
+    private static func flex(_ style: CssStyle, _ keyword: String, _ length: (String) -> CssLength?) {
+        var value: (grow: Double, shrink: Double, basis: CssLength, content: Bool)
+        switch keyword {
+        case "none": value = (0, 0, .auto, false)
+        case "auto": value = (1, 1, .auto, false)
+        default:
+            var factors: [Double] = []
+            var basis: CssLength?
+            var content = false
+            var afterFactor = false
+            for word in CssValues.words(keyword) {
+                // <grow> <shrink>? || <basis>: the factors stand together, the basis before or after them.
+                if let value = factor(word), factors.isEmpty || (factors.count == 1 && afterFactor) {
+                    factors.append(value)
+                    afterFactor = true
+                    continue
+                }
+                afterFactor = false
+                if basis != nil || content { return }
+                if word == "content" {
+                    content = true
+                } else if let given = length(word), !given.isNone, given.isAuto || given.value >= 0 {
+                    basis = given
+                } else {
+                    return
+                }
+            }
+            if factors.isEmpty && basis == nil && !content { return }
+            value = (factors.first ?? 1, factors.count > 1 ? factors[1] : 1, basis ?? (!factors.isEmpty && !content ? .zero : .auto), content)
+        }
+        (style.flexGrow, style.flexShrink, style.flexBasis, style.flexBasisContent) = value
     }
 
     private static func size(_ length: CssLength?, _ current: CssLength, allowAuto: Bool) -> CssLength {

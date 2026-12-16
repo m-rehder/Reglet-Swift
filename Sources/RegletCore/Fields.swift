@@ -31,10 +31,14 @@ public final class PageCountField: Inline {
 public final class DateField: Inline {
     /// The value; `nil` means the current date at runtime.
     public let value: Date?
+    /// How the date is shown, as a Word date picture (`M/d/yy`, `MMMM d, yyyy`, `dddd`, `h:mm am/pm`; text in single
+    /// quotes). Nil: `yyyy-MM-dd`, and an application that updates the field shows its own default.
+    public let format: String?
 
     /// Creates a date field.
-    public init(value: Date? = nil) {
+    public init(value: Date? = nil, format: String? = nil) {
         self.value = value
+        self.format = format
     }
 }
 
@@ -75,13 +79,17 @@ public final class DocVariableField: Inline {
 public final class PageRefField: Inline {
     /// Name of the referenced bookmark.
     public let bookmarkName: String
+    /// The page number the source document showed (the field's cached result), kept until the application updates
+    /// the field. Nil: no cached result.
+    public let result: String?
 
     /// Creates a page reference field.
     /// - Throws: `RegletError.invalidArgument` if the name is empty.
-    public init(bookmarkName: String) throws {
+    public init(bookmarkName: String, result: String? = nil) throws {
         guard !bookmarkName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RegletError.invalidArgument("The bookmark name must not be empty.")
         }
         self.bookmarkName = bookmarkName
+        self.result = result
     }
 }

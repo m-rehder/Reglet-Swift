@@ -6,7 +6,7 @@ LibreOffice Calc (ODS), validates these files and fills existing PDF forms. Opti
 a browser prints it (`RegletCss`), draw PDF pages and documents as **PNG images** and write **XPS** (`RegletImaging`) —
 all using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.15.0. The .NET
+This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.16.0. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -25,7 +25,7 @@ identical, and the readers give the same model.
 | XPS | Any document written as XPS with the PDF's page layout: vector paths, searchable text in embedded TrueType fonts, images, links, bookmarks and the outline (`XpsDocumentWriter`, `RegletImaging`, ADR-0053) |
 | DOC | Word 97–2003 files read into the same model: formatting, styles, lists, tables with merged and nested cells, pictures, fields, notes, comments, tracked changes, headers, footers and sections; encrypted and Word 95 files are refused; not written (`DocDocumentReader`, `RegletDoc`, ADR-0053) |
 | HTML | Simple editable HTML in and out (`<style>` rules by type, class and id applied; `HtmlDocumentReader.toXhtml` turns HTML 4 into XHTML; form controls as fillable form fields; tables read as a browser shows them, with percent column widths; page number fields read from `<span data-field="page">`); a page-faithful preview with the PDF's layout and embedded fonts, as a page or a fragment for a host page |
-| HTML to PDF | HTML laid out with CSS as a browser prints it, not mapped to the document model: blocks and inline text with margins that collapse, padding, borders, backgrounds and rounded corners, text alignment and justification, line height, decorations, lists, images from `data:` URIs, `@page` size and margins, page breaks with orphans, widows and `break-inside: avoid`; tables with spans, automatic and fixed column widths, separated or collapsed borders and the header repeated on every page; floats with text around them, `clear`, `inline-block`; relative, absolute and fixed positioning with `z-index`, `overflow` clipping; `@page` margin boxes with page numbers and running headers (`string-set`, `string()`), `:first`, `:left`, `:right` and named pages, each with its own size and margins; a tagged PDF (headings, paragraphs, lists, tables, figures, links), PDF/UA on request (`HtmlPdfWriter`, `RegletCss`, ADR-0053) |
+| HTML to PDF | HTML laid out with CSS as a browser prints it, not mapped to the document model: blocks and inline text with margins that collapse, padding, borders, backgrounds and rounded corners, text alignment and justification, line height, decorations, lists, images from `data:` URIs, `@page` size and margins, page breaks with orphans, widows and `break-inside: avoid`; tables with spans, automatic and fixed column widths, separated or collapsed borders and the header repeated on every page; floats with text around them, `clear`, `inline-block`; flexbox (`flex-grow`, `flex-shrink`, `flex-basis`, `justify-content`, `align-items` with baselines, `gap`, auto margins, rows and columns, `flex-wrap` with `align-content`, `order`, breaking across pages); relative, absolute and fixed positioning with `z-index`, `overflow` clipping; `@page` margin boxes with page numbers and running headers (`string-set`, `string()`), `:first`, `:left`, `:right` and named pages, each with its own size and margins; a tagged PDF (headings, paragraphs, lists, tables, figures, links), PDF/UA on request (`HtmlPdfWriter`, `RegletCss`, ADR-0053) |
 | Markdown and text | Markdown in and out: CommonMark (651 of the 652 spec examples) with GitHub tables, strikethrough, task lists and autolinks; read the way HTML is read, written with emphasis, links, lists, code blocks, quotes, pipe tables and images as `data:` URIs. Plain text as Word reads and saves it: a line per paragraph, list markers, tab-separated cells (`RegletMarkdown`, ADR-0053) |
 | Word XML | Flat OPC (Word's "Word XML Document", `.xml`): read and written like DOCX, or converted to and from DOCX part by part (`DocxFlatOpc`) |
 | RTF | Rich Text Format written from and read into the same model: formatting, styles, lists, tables with merged and nested cells, pictures, links, fields, footnotes, comments, tracked changes, headers, footers and sections; checked with Word, LibreOffice and TextEdit; RTF from LibreOffice, TextEdit, WordPad-style lists and Word-style tables is read (`RegletRtf`, ADR-0053) |
@@ -87,7 +87,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDo
 `RegletMarkdown`, `RegletRtf`, `RegletDoc` (Word 97–2003 read), `RegletHyphenation`, `RegletImaging` (PDF pages and documents as images, documents as XPS), `RegletCss` (HTML to PDF with a CSS layout), and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.15.0")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.16.0")
 ```
 
 ## Five-minute example

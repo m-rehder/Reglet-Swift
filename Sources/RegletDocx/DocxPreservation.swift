@@ -114,7 +114,8 @@ enum DocxPreservation {
         variables: [String: String]?,
         _ xmlBehavior: InvalidXmlCharacterBehavior,
         autoHyphenation: Bool = false,
-        hyphenationZone: Length? = nil
+        hyphenationZone: Length? = nil,
+        addParagraphSpacing: Bool? = nil
     ) throws {
         for element in settings.elements(w, "documentProtection") {
             removeChild(settings, element)
@@ -152,6 +153,10 @@ enum DocxPreservation {
             insertSetting(settings, compat)
         }
 
+        if let addParagraphSpacing, let compat = settings.elements(w, "compat").first {
+            setParagraphSpacing(compat, addParagraphSpacing)
+        }
+
         // The model's variables replace the source's (the reader maps them into
         // the model); without variables in the model the source's stay.
         if let variables {
@@ -165,6 +170,37 @@ enum DocxPreservation {
                 } else {
                     settings.appendChild(docVars)
                 }
+            }
+        }
+    }
+
+    /// The CT_Compat elements that come after `w:doNotUseHTMLParagraphAutoSpacing` (ISO/IEC 29500-1, 17.15.3): it
+    /// goes before the first of them.
+    private static let afterParagraphSpacing: Set<String> = [
+        "layoutRawTableWidth", "layoutTableRowsApart", "useWord97LineBreakRules", "doNotBreakWrappedTables",
+        "doNotSnapToGridInCell", "selectFldWithFirstOrLastChar", "applyBreakingRules", "doNotWrapTextWithPunct",
+        "doNotUseEastAsianBreakRules", "useWord2002TableStyleRules", "growAutofit", "useFELayout", "useNormalStyleForList",
+        "doNotUseIndentAsNumberingTabStop", "useAltKinsokuLineBreakRules", "allowSpaceOfSameStyleInTable",
+        "doNotSuppressIndentation", "doNotAutofitConstrainedTables", "autofitToFirstFixedWidthCell", "underlineTabInNumList",
+        "displayHangulFixedWidth", "splitPgBreakAndParaMark", "doNotVertAlignCellWithSp", "doNotBreakConstrainedForcedTable",
+        "doNotVertAlignInTxbx", "useAnsiKerningPairs", "cachedColBalance", "compatSetting",
+    ]
+
+    /// States in `w:compat` whether the spaces between paragraphs add up (`w:doNotUseHTMLParagraphAutoSpacing`),
+    /// leaving a setting that already says so as it is.
+    private static func setParagraphSpacing(_ compat: XmlElement, _ add: Bool) {
+        let settings = compat.elements(w, "doNotUseHTMLParagraphAutoSpacing")
+        let adds = settings.first.map { ["1", "true", "on", nil].contains($0.attribute(w, "val")) } ?? false
+        if adds == add { return }
+
+        for setting in settings { removeChild(compat, setting) }
+        if add {
+            let element = wElement("doNotUseHTMLParagraphAutoSpacing")
+            if let following = compat.elements.first(where: { afterParagraphSpacing.contains($0.name.localName) }),
+               let index = childIndex(compat, following) {
+                compat.insertChild(element, at: index)
+            } else {
+                compat.appendChild(element)
             }
         }
     }

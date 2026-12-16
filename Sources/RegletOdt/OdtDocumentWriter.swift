@@ -17,7 +17,10 @@ public enum OdtDocumentWriter {
         if isCancelled() {
             throw RegletError.write("The write operation was cancelled.")
         }
-        let document = try AlignmentTabs.expand(document)
+        // Checked before the walks below, which recurse as deep as the document nests.
+        try DocumentLimits.enforce(document, limits: options.limits)
+        // ODF's paragraph indent replaces the list level's: the list paragraphs' own indents are stated whole.
+        let document = try ListIndents.whole(AlignmentTabs.expand(document))
 
         let handler = UnsupportedFeatureHandler(options.unsupportedContent)
         let progress = options.progress

@@ -35,7 +35,9 @@ enum DocxTemplateWriter {
         isCancelled: () -> Bool
     ) throws -> [UInt8] {
         do {
-            return try buildCore(document, template, options, handler, isCancelled: isCancelled)
+            return try DocxStyleNames.with(document) {
+                try buildCore(document, template, options, handler, isCancelled: isCancelled)
+            }
         } catch let error as RegletError {
             throw error
         } catch let error as XmlError {

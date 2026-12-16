@@ -40,6 +40,8 @@ final class RtfReader {
     private var blue = 0
     private var colorSet = false
     private var styles: [Int: (name: String, outline: Int)] = [:]
+    // The formatting a paragraph style of the style sheet gives (Word writes each style's whole formatting there).
+    private var styleFormats: [Int: (para: ParaFormat, char: CharFormat)] = [:]
     private var styleNumber = 0
     private var styleIsParagraph = false
     private var lists: [Int: ListEntry] = [:]
@@ -57,6 +59,7 @@ final class RtfReader {
     private var defaultSize = RtfReader.rtfDefaultSize
     private var language = 0
     private var facing = false
+    private var htmlAutoSpacing = false
 
     // Document properties.
     private var info: [String: String] = [:]
@@ -73,6 +76,10 @@ final class RtfReader {
     private var bands: [String: HeaderFooter?] = [:]
     private var inherited: [String: HeaderFooter?] = [:]
     private var body: Context
+
+    // A table of contents whose field closed inside its last entry: the entry's paragraph ends it (context, paragraphs
+    // including that one, field code).
+    private var openContents: (context: Context, paragraphs: Int, instruction: String)?
 
     // Tables: the row being defined and the last definition of each depth.
     private var row: RowDefinition?
@@ -429,6 +436,7 @@ final class RtfReader {
             let name = Self.trim(Self.string(Self.firstPart(units, 0x3B)))
             if styleIsParagraph && !name.isEmpty {
                 styles[styleNumber] = (name, closing.para.outline)
+                styleFormats[styleNumber] = (closing.para, closing.char)
             }
         case .infoText:
             info[closing.key ?? ""] = Self.trim(text)
@@ -454,6 +462,7 @@ final class RtfReader {
             if let list, let level {
                 level.bold = closing.char.bold
                 level.color = closing.char.color
+                level.font = closing.char.font
                 list.levels.append(level)
             }
             level = nil
@@ -540,6 +549,19 @@ final class RtfReader {
             return
         }
 
+        // A list level's indents and Word 6's numbering (\levelold: with a \levelindent the text starts at the
+        // paragraph's indent as after a tab, with none it follows the number after \levelspace).
+        if state.destination == .listLevel, let level {
+            switch key {
+            case .li, .lin: level.left = value; return
+            case .fi: level.first = value; return
+            case .levelold: level.old = on; return
+            case .levelindent: level.oldIndent = value; return
+            case .levelspace: level.oldSpace = value; return
+            default: break
+            }
+        }
+
         if (key == .up || key == .dn) && parameter == nil {
             value = 6
         }
@@ -616,6 +638,8 @@ final class RtfReader {
             level?.start = value
         case .levelfollow:
             level?.follow = value
+        case .levellegal:
+            level?.legal = value != 0
         case .pnlvlblt: oldList.active = true; oldList.bullet = true
         case .pnlvlbody: oldList.active = true; oldList.bullet = false
         case .pnlvlcont: oldList.active = true; oldList.continues = true
@@ -820,6 +844,8 @@ final class RtfReader {
             language = value
         case .facingp:
             facing = true
+        case .htmautsp:
+            htmlAutoSpacing = true
         case .paperw: documentSetup.width = value; section.width = value
         case .paperh: documentSetup.height = value; section.height = value
         case .margl: documentSetup.left = value; section.left = value
@@ -1056,6 +1082,11 @@ final class RtfReader {
         case .lndscpsxn: section.landscape = true
         case .pgnrestart: section.pageRestart = true
         case .pgnstarts: section.pageStart = value
+        case .pgndec: section.pageFormat = nil
+        case .pgnlcrm: section.pageFormat = .lowerRoman
+        case .pgnucrm: section.pageFormat = .upperRoman
+        case .pgnlcltr: section.pageFormat = .lowerLetter
+        case .pgnucltr: section.pageFormat = .upperLetter
         case .cols: section.columns = value
         case .linemod: section.lineCountBy = value
         case .linex: section.lineDistance = value
@@ -1190,13 +1221,44 @@ final class RtfReader {
         return string(output)
     }
 
-    private func makeRun(_ text: String, _ format: CharFormat) throws -> TextRun {
+    private func makeRun(_ text: String, _ format: CharFormat, relative: Bool = true) throws -> TextRun {
         let font = format.font < 0 ? defaultFont : format.font
         let family = fonts[font]?.name
         let defaultFamily = fonts[defaultFont]?.name
         let size = format.size == 0 ? defaultSize : format.size
         let color = colorAt(format.color)
         let underlined = format.underline != .none
+
+        // In a paragraph of a named style, the run carries only what differs from the style's own run formatting, and
+        // that even where it is the default (not bold in a bold heading), so the text is not given the style's.
+        if relative && state.destination != .styleSheet, let basis = styleFormatOf(state.para.style)?.char {
+            let basisFont = basis.font < 0 ? defaultFont : basis.font
+            let basisSize = basis.size == 0 ? defaultSize : basis.size
+            return try TextRun(
+                text: text,
+                bold: format.bold == basis.bold ? nil : format.bold,
+                italic: format.italic == basis.italic ? nil : format.italic,
+                underlineStyle: format.underline == basis.underline ? nil : format.underline,
+                underlineColor: underlined ? colorAt(format.underlineColor) : nil,
+                strikethrough: format.strike == basis.strike ? nil : format.strike,
+                baseline: format.baseline == basis.baseline ? nil : format.baseline,
+                allCaps: format.caps == basis.caps ? nil : format.caps,
+                smallCaps: format.smallCaps == basis.smallCaps ? nil : format.smallCaps,
+                effects: format.effects == basis.effects ? nil : format.effects,
+                // shortcut: the model has no "no background" or "no highlight", so a run without the style's keeps it.
+                background: format.background == basis.background ? nil : colorAt(format.background),
+                highlight: format.highlight == basis.highlight ? nil : colorAt(format.highlight),
+                kerning: format.kerning == basis.kerning ? nil : Length.unchecked(Double(max(0, format.kerning)) / 2),
+                characterSpacing: format.spacing == basis.spacing ? nil : Self.twips(format.spacing),
+                horizontalScaling: format.scale == basis.scale ? nil : format.scale != 0 ? Double(format.scale) : 100,
+                position: format.position == basis.position ? nil : Length.unchecked(Double(format.position) / 2),
+                fontFamily: font == basisFont ? nil : family,
+                fontSize: size == basisSize ? nil : Length.unchecked(Double(size) / 2),
+                hidden: format.hidden == basis.hidden ? nil : format.hidden,
+                border: format.border == basis.border ? nil : format.border.flatMap { $0.style != .none ? borderOf($0) : nil } ?? ParagraphBorder.none,
+                color: format.color == basis.color ? nil : color ?? .black)
+        }
+
         return try TextRun(
             text: text,
             bold: format.bold ? true : nil,
@@ -1246,6 +1308,25 @@ final class RtfReader {
     // MARK: - paragraphs
 
     private func endParagraph(_ depth: Int? = nil) throws {
+        try endParagraphCore(depth)
+        if let contents = openContents, contents.context === state.context {
+            openContents = nil
+            try groupContents(contents.context, contents.paragraphs, contents.instruction)
+        }
+    }
+
+    /// The last paragraphs, a TOC field's result, become a table of contents with them as its entries.
+    private func groupContents(_ context: Context, _ paragraphs: Int, _ instruction: String) throws {
+        let grouped = try context.tables.isEmpty && context.blocks.tryGroupParagraphs(paragraphs) { entries in
+            let kept = entries.filter { !$0.inlines.isEmpty }
+            return try TableOfContents(maxLevel: Self.tocLevels(instruction), entries: kept.isEmpty ? nil : kept)
+        }
+        if !grouped {
+            warn("RTF: a table of contents is read as the text of its entries.")
+        }
+    }
+
+    private func endParagraphCore(_ depth: Int? = nil) throws {
         let context = state.context
         try flushRun(context)
         try closeRevision(context)
@@ -1257,9 +1338,11 @@ final class RtfReader {
         let format = state.para
         let level = depth ?? (format.inTable ? min(max(format.depth == 0 ? 1 : format.depth, 1), Self.maxTableDepth) : 0)
         let target = try align(context, level)
-        let style = try self.style(format)
+        let style = try namedStyle(format)
         if format.list > 0, let definition = definition(format.list) {
-            target.addListItem(definition, format.level, ListItem(Paragraph(inlines: inlines, style: Self.itemStyle(style))))
+            let index = min(max(format.level, 0), NumberingDefinition.maxLevels - 1)
+            target.addListItem(definition, format.level, ListItem(Paragraph(
+                inlines: inlines, style: Self.itemStyle(style, format, definition.levels[index], index))))
             context.listIndent = (format.left, level)
             return
         }
@@ -1271,6 +1354,8 @@ final class RtfReader {
         }
 
         if !inlines.isEmpty, let heading = headingOf(format), let headingLevel = HeadingLevel(rawValue: heading) {
+            // The paragraph keeps the style it names, as the DOCX reader does: its runs state only what differs from that
+            // style, so a custom heading style (an outline level on "Chapter Title") keeps its formatting.
             try target.add(Heading(headingLevel, inlines: inlines, style: style))
             context.listIndent = nil
             return
@@ -1298,6 +1383,123 @@ final class RtfReader {
             $0.leftIndent = nil
             $0.firstLineIndent = nil
         }
+    }
+
+    /// A numbered paragraph's style: its indent (RTF states the whole of it on the paragraph, \li and \fi) as the model
+    /// keeps it, the left indent as what it adds to the level's and the first-line indent where it differs from the
+    /// level's (`ListIndents`).
+    private static func itemStyle(_ style: ParagraphStyle, _ format: ParaFormat, _ level: NumberingLevel, _ index: Int) -> ParagraphStyle {
+        let added = Double(format.left) / 20 - ListIndents.left(level, index)
+        let first = Double(format.first) / 20
+        return style.copy {
+            $0.leftIndent = abs(added) < 0.01 ? nil : .unchecked(added)
+            $0.firstLineIndent = abs(first - ListIndents.firstLine(level)) < 0.01 ? nil : .unchecked(first)
+        }
+    }
+
+    /// The style id a paragraph style of the style sheet takes in the model, as Word gives one: "heading 1" to "heading 6"
+    /// are the heading styles; any other name keeps its letters and digits ("Body Text 2" is BodyText2). Nil for Normal
+    /// (\s0, or a style named so), for a number the style sheet does not have, and for a name with no letter or digit.
+    private func styleIdOf(_ number: Int) -> String? {
+        guard number != 0, let entry = styles[number] else { return nil }
+        if let level = Self.headingNumber(entry.name), let heading = HeadingLevel(rawValue: level) {
+            return Heading.styleName(for: heading)
+        }
+        // As .NET's char.IsLetterOrDigit on UTF-16 units: letters and decimal digits of the Basic Multilingual Plane.
+        var id = String.UnicodeScalarView()
+        for scalar in entry.name.unicodeScalars where scalar.value <= 0xFFFF {
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
+                id.append(scalar)
+            default:
+                break
+            }
+        }
+        let result = String(id)
+        return result.isEmpty || result == "Normal" ? nil : result
+    }
+
+    /// The level of a style named "heading N" (any case, N an unsigned number from 1 to 6), else nil.
+    private static func headingNumber(_ styleName: String) -> Int? {
+        let name = Array(styleName.utf16)
+        let prefix = Array("heading ".utf16)
+        guard name.count >= prefix.count,
+              zip(name, prefix).allSatisfy({ (unit: UInt16, expected: UInt16) -> Bool in
+                  // Explicit types: Swift 6.0 cannot type-check the closure in reasonable time otherwise.
+                  let lower: UInt16 = unit >= 0x41 && unit <= 0x5A ? unit + 0x20 : unit
+                  return lower == expected
+              }) else { return nil }
+        // As .NET's int.TryParse with NumberStyles.None: ASCII digits only, within Int32.
+        let digits = name[prefix.count...]
+        guard !digits.isEmpty, digits.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let number = Int32(string(digits)),
+              number >= 1 && number <= 6 else { return nil }
+        return Int(number)
+    }
+
+    /// The formatting of the paragraph style `number` names, when it is one the model names (see styleIdOf).
+    private func styleFormatOf(_ number: Int) -> (para: ParaFormat, char: CharFormat)? {
+        styleIdOf(number) != nil ? styleFormats[number] : nil
+    }
+
+    /// A paragraph's style: the paragraph style of the style sheet it names, and as its own formatting only what differs
+    /// from that style. A value that differs is written even where it is the default (left alignment, no indent), so it
+    /// is not taken from the style.
+    private func namedStyle(_ format: ParaFormat) throws -> ParagraphStyle {
+        let style = try self.style(format)
+        guard let basis = styleFormatOf(format.style)?.para else { return style }
+        let lineSpacing = format.line == basis.line && format.lineMultiple == basis.lineMultiple
+            ? nil : try style.lineSpacing ?? .multiple(1)
+        return style.copy {
+            $0.styleName = styleIdOf(format.style)
+            $0.alignment = format.alignment == basis.alignment ? nil : format.alignment
+            $0.leftIndent = format.left == basis.left ? nil : Self.twips(format.left)
+            $0.rightIndent = format.right == basis.right ? nil : Self.twips(format.right)
+            $0.firstLineIndent = format.first == basis.first ? nil : Self.twips(format.first)
+            $0.spaceBefore = format.before == basis.before ? nil : Self.twips(max(0, format.before))
+            $0.spaceAfter = format.after == basis.after ? nil : Self.twips(max(0, format.after))
+            $0.lineSpacing = lineSpacing
+            $0.keepWithNext = format.keepNext == basis.keepNext ? nil : format.keepNext
+            $0.keepTogether = format.keep == basis.keep ? nil : format.keep
+            $0.pageBreakBefore = format.pageBreakBefore == basis.pageBreakBefore ? nil : format.pageBreakBefore
+            $0.widowControl = format.widows == basis.widows ? nil : format.widows != false
+            $0.tabStops = Self.sameTabs(format.tabs, basis.tabs) ? nil : format.tabs ?? []
+            $0.borders = format.top == basis.top && format.leftBorder == basis.leftBorder && format.bottom == basis.bottom
+                && format.rightBorder == basis.rightBorder ? nil : style.borders ?? ParagraphBorders.none
+            // shortcut: the model has no "no background", so a paragraph without the style's background keeps it.
+            $0.background = format.background == basis.background ? nil : colorAt(format.background)
+            $0.rightToLeft = format.rightToLeft == basis.rightToLeft ? nil : format.rightToLeft
+        }
+    }
+
+    private static func sameTabs(_ a: [TabStop]?, _ b: [TabStop]?) -> Bool {
+        (a ?? []).isEmpty ? (b ?? []).isEmpty : a == b
+    }
+
+    /// The paragraph styles of the style sheet the model names, each with its whole formatting (Normal stays the default).
+    private func styleSheetStyles() throws -> [ParagraphStyle] {
+        var result: [ParagraphStyle] = []
+        var ids = Set<String>()
+        for number in styles.keys.sorted() {
+            guard let id = styleIdOf(number), ids.insert(id).inserted, let formats = styleFormats[number] else { continue }
+            let run = try makeRun("", formats.char, relative: false)
+            var para = formats.para
+            para.style = 0
+            result.append(try style(para).copy {
+                $0.styleName = id
+                $0.bold = run.bold
+                $0.italic = run.italic
+                $0.underlineStyle = run.underlineStyle
+                $0.strikethrough = run.strikethrough
+                $0.allCaps = run.allCaps
+                $0.smallCaps = run.smallCaps
+                $0.hidden = run.hidden
+                $0.textColor = run.color
+                $0.fontFamily = run.fontFamily
+                $0.fontSize = run.fontSize
+                $0.characterSpacing = run.characterSpacing
+            })
+        }
+        return result
     }
 
     private func headingOf(_ format: ParaFormat) -> Int? {
@@ -1378,15 +1580,19 @@ final class RtfReader {
             return nil
         }
 
-        let words = fieldWords(field.instruction)
-        var maxLevel = 3
+        return try TableOfContents(maxLevel: tocLevels(field.instruction))
+    }
+
+    /// The deepest level of a TOC field code's `\o "1-3"` switch (1–6), or 3.
+    private static func tocLevels(_ instruction: String) -> Int {
+        let words = fieldWords(instruction)
         if let index = words.firstIndex(of: "\\o"), index + 1 < words.count {
             let parts = words[index + 1].split(separator: "-", omittingEmptySubsequences: false)
             if parts.count == 2, !parts[1].isEmpty, parts[1].utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let parsed = Int32(parts[1]) {
-                maxLevel = min(max(Int(parsed), 1), 6)
+                return min(max(Int(parsed), 1), 6)
             }
         }
-        return try TableOfContents(maxLevel: maxLevel)
+        return 3
     }
 
     private func breakBlock(_ block: Block) throws {
@@ -1430,25 +1636,37 @@ final class RtfReader {
         let name = "list" + (id < 0 ? "m" + String(-id) : String(id))
         if let definition = definitions[name] { return definition }
 
-        var levels = entry.levels.prefix(NumberingDefinition.maxLevels).compactMap { level -> NumberingLevel? in
+        var levels = entry.levels.prefix(NumberingDefinition.maxLevels).enumerated().compactMap { index, level -> NumberingLevel? in
             let bullet = level.format == 23 || level.format == 255 || !level.text.contains { $0 < 0x09 }
+            let text = Self.levelText(level.text)
             let format: ListNumberFormat
             switch level.format {
             case 1: format = .upperRoman
             case 2: format = .lowerRoman
             case 3: format = .upperLetter
             case 4: format = .lowerLetter
+            case 22: format = .decimalZero
             default: format = .decimal
             }
             let suffix: ListSuffix
-            switch level.follow {
-            case 1: suffix = .space
-            case 2: suffix = .nothing
-            default: suffix = .tab
+            if level.old {
+                suffix = level.oldIndent > 0 ? .tab : level.oldSpace > 0 ? .space : .nothing
+            } else {
+                switch level.follow {
+                case 1: suffix = .space
+                case 2: suffix = .nothing
+                default: suffix = .tab
+                }
             }
+            // \leveltext: the marker's text, its numbers as \'00 to \'08 (the model's %1 to %9); a bullet in its font.
+            let label = bullet
+                ? ListNumbers.bulletOrNull(text, fonts[level.font < 0 ? defaultFont : level.font]?.name, index)
+                : ListNumbers.patternOrNull(text, index)
             return try? NumberingLevel(
                 kind: bullet ? .bullet : .number, format: format, start: max(1, level.start),
-                numberColor: colorAt(level.color), numberBold: level.bold, suffix: suffix)
+                numberColor: colorAt(level.color), numberBold: level.bold, suffix: suffix,
+                label: label, legalNumbering: !bullet && level.legal,
+                leftIndent: level.left.map { Self.twips($0) }, firstLineIndent: level.first.map { Self.twips($0) })
         }
         if levels.isEmpty, let bullet = try? NumberingLevel(kind: .bullet) {
             levels.append(bullet)
@@ -1456,6 +1674,24 @@ final class RtfReader {
         guard let definition = try? NumberingDefinition(name: name, levels: levels) else { return nil }
         remember(definition)
         return definition
+    }
+
+    /// The marker text of a \leveltext as the model writes it: the first character is the length, then the text in
+    /// which the characters 0 to 8 stand for the numbers of levels 1 to 9 (%1 to %9); the closing ; is not part of it.
+    private static func levelText(_ text: [UInt16]) -> String {
+        if text.count < 2 { return "" }
+        let length = min(Int(text[0]), text.count - 1)
+        var pattern: [UInt16] = []
+        pattern.reserveCapacity(length + 4)
+        for unit in text[1..<(1 + length)] {
+            if unit < 0x09 {
+                pattern.append(0x25)
+                pattern.append(0x31 + unit)
+            } else {
+                pattern.append(unit)
+            }
+        }
+        return string(pattern)
     }
 
     private func remember(_ definition: NumberingDefinition) {
@@ -1472,6 +1708,7 @@ final class RtfReader {
         case .upperRoman: format = "upperroman"
         case .lowerLetter: format = "lowerletter"
         case .upperLetter: format = "upperletter"
+        case .decimalZero: format = "decimalzero"
         @unknown default: format = "decimal"
         }
         let name = oldList.bullet ? "pnbullet" : "pn" + format + String(oldList.start)
@@ -1645,9 +1882,17 @@ final class RtfReader {
         try flushRun(context)
         let instruction = Self.trim(Self.string(field.instruction.units))
         if context.paragraphs != field.paragraphs || field.start > context.inlines.count {
-            // A result over several paragraphs (a table of contents with its entries) stays as its text.
+            // A result over several paragraphs: a table of contents holds them as its entries (as Word writes one, the
+            // field closes in the last entry, which its paragraph mark ends); any other field stays as its text.
             if instruction.uppercased().hasPrefix("TOC") {
-                warn("RTF: a table of contents is read as the text of its entries.")
+                let ended = context.paragraphs - field.paragraphs
+                if context.kind != .body || !context.tables.isEmpty {
+                    warn("RTF: a table of contents is read as the text of its entries.")
+                } else if !context.inlines.isEmpty {
+                    openContents = (context, ended + 1, instruction)
+                } else {
+                    try groupContents(context, ended, instruction)
+                }
             }
             return
         }
@@ -1702,7 +1947,7 @@ final class RtfReader {
                 // As the DOCX reader: the date of the reading; a picture switch keeps the field with its result.
                 return ([DateField()], false)
             case "PAGEREF" where words.count > 1:
-                return ([try PageRefField(bookmarkName: words[1])], false)
+                return ([try PageRefField(bookmarkName: words[1], result: text.isEmpty ? nil : text)], false)
             case "DOCPROPERTY" where words.count > 1:
                 return ([try DocPropertyField(name: words[1])], false)
             case "DOCVARIABLE" where words.count > 1:
@@ -1950,7 +2195,8 @@ final class RtfReader {
                 : nil,
             startType: setup.start,
             headerDistance: setup.headerDistance > 0 ? Self.twips(setup.headerDistance) : nil,
-            footerDistance: setup.footerDistance > 0 ? Self.twips(setup.footerDistance) : nil)
+            footerDistance: setup.footerDistance > 0 ? Self.twips(setup.footerDistance) : nil,
+            pageNumberFormat: setup.pageFormat)
     }
 
     private func finish() throws -> ReadResult {
@@ -1985,10 +2231,13 @@ final class RtfReader {
             variables: variables.isEmpty ? nil : variables)
 
         let family = fonts[defaultFont].flatMap { $0.name.isEmpty ? nil : $0.name }
+        // Without \htmautsp Word adds the space after a paragraph and the space before the next.
         let defaults = try DocumentDefaults(
             fontFamily: family ?? DocumentDefaults.default.fontFamily, fontSize: Length.unchecked(Double(defaultSize) / 2))
+            .with(addParagraphSpacing: !htmlAutoSpacing)
         let document = try PortableDocument(
-            metadata, sections: sections, defaults: defaults, numbering: definitionOrder.compactMap { definitions[$0] })
+            metadata, sections: sections, defaults: defaults, styles: try styleSheetStyles(),
+            numbering: definitionOrder.compactMap { definitions[$0] })
         return ReadResult(document: document, warnings: warnings)
     }
 
@@ -2212,6 +2461,8 @@ final class RtfReader {
         var lineStart = 0
         var lineRestart = LineNumberRestart.continuous
         var titlePage = false
+        /// How the page numbers are shown (`\pgnlcrm` …); nil for Arabic numerals.
+        var pageFormat: ListNumberFormat?
 
         /// The page RTF assumes when the file names none: Letter with Word's margins.
         static let standard: PageSetup = {
@@ -2318,6 +2569,16 @@ final class RtfReader {
         var text: [UInt16] = []
         var bold = false
         var color = 0
+        var font = -1
+        var legal = false
+        /// \li of the level in twips; nil when it has none.
+        var left: Int?
+        /// \fi of the level in twips; nil when it has none.
+        var first: Int?
+        /// \levelold: Word 6's numbering, laid out by `oldIndent` and `oldSpace`.
+        var old = false
+        var oldIndent = 0
+        var oldSpace = 0
     }
 
     private final class RowDefinition {
@@ -2413,9 +2674,10 @@ final class RtfReader {
         case yr, mo, dy, hr, min, ls, up, dn, par, sect, page, column, cell, nestcell, row, nestrow, u, uc, tab, line, emdash,
              endash, bullet, lquote, rquote, ldblquote, rdblquote, emspace, enspace, qmspace, zwj, zwnj, ltrmark, rtlmark,
              chpgn, chdate, ftnalt, red, green, blue, listid, levelnfc, levelnfcn, levelstartat, levelfollow, pnlvlblt,
-             pnlvlbody, pnlvlcont, pnlvl, pndec, pnucrm, pnlcrm, pnucltr, pnlcltr, pnstart
+             pnlvlbody, pnlvlcont, pnlvl, pndec, pnucrm, pnlcrm, pnucltr, pnlcltr, pnstart, levellegal, levelold,
+             levelindent, levelspace
         // Header.
-        case f, fcharset, cpg, s, cs, ds, ts, ansicpg, mac, pc, pca, deff, deflang, facingp, paperw, paperh, margl, margr,
+        case f, fcharset, cpg, s, cs, ds, ts, ansicpg, mac, pc, pca, deff, deflang, facingp, htmautsp, paperw, paperh, margl, margr,
              margt, margb, landscape
         // Characters.
         case plain, b, i, ul, ulw, ulth, ulhair, uldb, uld, ulthd, uldash, ulthdash, uldashd, uldashdd, ulldash, ulwave,
@@ -2436,7 +2698,7 @@ final class RtfReader {
              clvertalb, clbrdrt, clbrdrl, clbrdrb, clbrdrr
         // Sections.
         case sectd, sbknone, sbkpage, sbkcol, sbkodd, sbkeven, pgwsxn, pghsxn, marglsxn, margrsxn, margtsxn, margbsxn,
-             headery, footery, lndscpsxn, pgnrestart, pgnstarts, cols, linemod, linex, linestarts, linerestart, lineppage,
+             headery, footery, lndscpsxn, pgnrestart, pgnstarts, pgndec, pgnlcrm, pgnucrm, pgnlcltr, pgnucltr, cols, linemod, linex, linestarts, linerestart, lineppage,
              linecont, titlepg
     }
 

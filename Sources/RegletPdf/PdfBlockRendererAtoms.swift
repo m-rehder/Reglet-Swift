@@ -68,7 +68,7 @@ extension PdfBlockRenderer {
             }
 
             if inline is PageNumberField {
-                atoms.append(fieldAtom(String(page.displayPageNumber), headingSize, paragraphStyle))
+                atoms.append(fieldAtom(page.displayPageNumberText, headingSize, paragraphStyle))
                 continue
             }
 
@@ -90,7 +90,7 @@ extension PdfBlockRenderer {
             }
 
             if let dateField = inline as? DateField {
-                atoms.append(fieldAtom(Self.formatDate(dateField.value ?? Date()), headingSize, paragraphStyle))
+                atoms.append(fieldAtom(DatePicture.format(dateField.value ?? Date(), dateField.format), headingSize, paragraphStyle))
                 continue
             }
 
@@ -231,16 +231,13 @@ extension PdfBlockRenderer {
             var index = run.text.startIndex
             while index < run.text.endIndex {
                 let character = run.text[index]
-                if character != "\r", character != "\n" {
+                // "\r\n" is one Character in Swift.
+                if !["\r", "\n", "\r\n", "\u{2028}", "\u{2029}"].contains(character) {
                     index = run.text.index(after: index)
                     continue
                 }
                 if index > start { addText(String(run.text[start..<index])) }
                 atoms.append(TextAtom(text: "", font: font, fontSize: size, color: color, isHardBreak: true))
-                if character == "\r", run.text.index(after: index) < run.text.endIndex,
-                   run.text[run.text.index(after: index)] == "\n" {
-                    index = run.text.index(after: index)
-                }
                 index = run.text.index(after: index)
                 start = index
             }

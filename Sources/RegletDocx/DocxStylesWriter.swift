@@ -17,7 +17,8 @@ enum DocxStylesWriter {
         try writeDocDefaults(writer, defaults, language, xmlBehavior)
 
         // A style of the model replaces the built-in one of the same id: an id can exist only once.
-        let ownIds = Set(namedStyles.map { $0.styleName ?? "" } + characterStyles.map(\.name))
+        let ownIds = Set(namedStyles.compactMap { $0.styleName.flatMap { $0.isEmpty ? nil : DocxStyleNames.id($0) } }
+            + characterStyles.map { DocxStyleNames.id($0.name) })
 
         if !ownIds.contains("Normal") {
             writer.startElement("w", "style", DocxConstants.wordprocessingML)
@@ -38,24 +39,28 @@ enum DocxStylesWriter {
             writeTableStyle(writer, tableStyle)
         }
 
-        for characterStyle in characterStyles {
+        // (two model names can give one Word id, as LibreOffice's "Text body" and a Word "BodyText": the first is written)
+        var writtenIds = Set<String>()
+        for characterStyle in characterStyles where writtenIds.insert(DocxStyleNames.id(characterStyle.name)).inserted {
             try writeCharacterStyle(writer, characterStyle, xmlBehavior)
         }
 
         for namedStyle in namedStyles {
-            guard let styleName = namedStyle.styleName, !styleName.isEmpty else { continue }
+            guard let styleName = namedStyle.styleName, !styleName.isEmpty,
+                  writtenIds.insert(DocxStyleNames.id(styleName)).inserted else { continue }
+            let styleId = DocxStyleNames.id(styleName)
             writer.startElement("w", "style", DocxConstants.wordprocessingML)
             DocxXml.wAttribute(writer, "type", "paragraph")
-            if styleName == "Normal" {
+            if styleId == "Normal" {
                 DocxXml.wAttribute(writer, "default", "1")
             }
-            DocxXml.wAttribute(writer, "styleId", styleName)
+            DocxXml.wAttribute(writer, "styleId", styleId)
             // Word recognizes a heading style by this name, which carries its outline level.
-            let scalars = Array(styleName.unicodeScalars)
-            let isHeading = scalars.count == 8 && styleName.hasPrefix("Heading")
+            let scalars = Array(styleId.unicodeScalars)
+            let isHeading = scalars.count == 8 && styleId.hasPrefix("Heading")
                 && ("1"..."6").contains(scalars[7])
-            writeStyleName(writer, isHeading ? "heading \(scalars[7])" : styleName)
-            writeStyleLink(writer, namedStyle.linkedStyleName)
+            writeStyleName(writer, isHeading ? "heading \(scalars[7])" : DocxStyleNames.name(styleName))
+            writeStyleLink(writer, namedStyle.linkedStyleName.map(DocxStyleNames.id))
             try DocxContentWriter.writeParagraphProperties(writer, namedStyle.with(styleName: nil))
             try writeRunFormat(writer, RunFormat.of(namedStyle), xmlBehavior)
             writer.endElement()
@@ -70,9 +75,9 @@ enum DocxStylesWriter {
     ) throws {
         writer.startElement("w", "style", DocxConstants.wordprocessingML)
         DocxXml.wAttribute(writer, "type", "character")
-        DocxXml.wAttribute(writer, "styleId", style.name)
-        writeStyleName(writer, style.name)
-        writeStyleLink(writer, style.linkedStyleName)
+        DocxXml.wAttribute(writer, "styleId", DocxStyleNames.id(style.name))
+        writeStyleName(writer, DocxStyleNames.name(style.name))
+        writeStyleLink(writer, style.linkedStyleName.map(DocxStyleNames.id))
         try writeRunFormat(writer, RunFormat.of(style), xmlBehavior)
         writer.endElement()
     }

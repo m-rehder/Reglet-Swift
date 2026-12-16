@@ -1017,8 +1017,30 @@ enum OdtContentWriter {
         case .upperRoman: return "I"
         case .lowerLetter: return "a"
         case .upperLetter: return "A"
+        // (LibreOffice's and Word's name for numbers with a leading zero below 10)
+        case .decimalZero: return "01, 02, 03, ..."
         default: return "1"
         }
+    }
+
+    /// A label pattern as ODF can keep it: the text before the first number, the text after the last and how many
+    /// numbers it shows (0 when it shows none: then the whole text is the suffix).
+    static func label(_ pattern: String) -> (prefix: String, suffix: String, levels: Int) {
+        let characters = Array(pattern.utf16)
+        var first = -1, last = -1, count = 0
+        var index = 0
+        while index + 1 < characters.count {
+            if characters[index] == 0x25, characters[index + 1] >= 0x31, characters[index + 1] <= 0x39 {
+                first = first < 0 ? index : first
+                last = index
+                count += 1
+                index += 1
+            }
+            index += 1
+        }
+        guard count > 0 else { return ("", pattern, 0) }
+        return (String(utf16CodeUnits: Array(characters[..<first]), count: first),
+                String(utf16CodeUnits: Array(characters[(last + 2)...]), count: characters.count - last - 2), count)
     }
 
     private static func writeListStyle(_ writer: XmlWriter, _ definition: NumberingDefinition) {
@@ -1030,29 +1052,41 @@ enum OdtContentWriter {
             if properties.kind == .bullet {
                 writer.startElement("text", "list-level-style-bullet", OdtNamespaces.text)
                 writer.attribute("text", "level", OdtNamespaces.text, String(level))
-                writer.attribute("text", "bullet-char", OdtNamespaces.text, bulletChar(level))
+                writer.attribute("text", "bullet-char", OdtNamespaces.text,
+                                 properties.label.flatMap { $0.isEmpty ? nil : String($0.prefix(1)) } ?? bulletChar(level))
             } else {
                 writer.startElement("text", "list-level-style-number", OdtNamespaces.text)
                 writer.attribute("text", "level", OdtNamespaces.text, String(level))
-                writer.attribute("style", "num-format", OdtNamespaces.style, numberedFormat(properties.format))
-                writer.attribute("style", "num-suffix", OdtNamespaces.style, ".")
+                // ODF has no free label pattern: the text before the first number, the text after the last, and
+                // how many levels' numbers are shown (joined by dots) keep most of one ("Section %1.%2", "(%3)").
+                let shown = label(properties.label ?? ListNumbers.defaultPattern(level - 1))
+                writer.attribute("style", "num-format", OdtNamespaces.style,
+                                 shown.levels == 0 ? "" : numberedFormat(properties.format))
+                if !shown.prefix.isEmpty {
+                    writer.attribute("style", "num-prefix", OdtNamespaces.style, shown.prefix)
+                }
+                if !shown.suffix.isEmpty {
+                    writer.attribute("style", "num-suffix", OdtNamespaces.style, shown.suffix)
+                }
+                if shown.levels > 1 {
+                    writer.attribute("text", "display-levels", OdtNamespaces.text, String(shown.levels))
+                }
                 if properties.start != 1 {
                     writer.attribute("text", "start-value", OdtNamespaces.text, String(properties.start))
                 }
             }
 
-            // Same geometry as DOCX (w:ind left = level * 720, hanging 360) and PDF: the text is
-            // indented 36 pt per level, the label hangs 18 pt before it and a tab leads to the
-            // text. label-alignment is the mode LibreOffice writes itself; it also mirrors right
-            // to left.
-            let textIndent = OdtFormat.points(Double(level * 36))
+            // Same geometry as DOCX and PDF (ListIndents): by default the text is indented 36 pt per
+            // level, the label hangs 18 pt before it and a tab leads to the text. label-alignment is
+            // the mode LibreOffice writes itself; it also mirrors right to left.
+            let textIndent = OdtFormat.points(ListIndents.left(properties, level - 1))
             writer.startElement("style", "list-level-properties", OdtNamespaces.style)
             writer.attribute("text", "list-level-position-and-space-mode", OdtNamespaces.text, "label-alignment")
             writer.startElement("style", "list-level-label-alignment", OdtNamespaces.style)
             writer.attribute("text", "label-followed-by", OdtNamespaces.text,
                              properties.suffix == .space ? "space" : properties.suffix == .nothing ? "nothing" : "listtab")
             writer.attribute("text", "list-tab-stop-position", OdtNamespaces.text, textIndent)
-            writer.attribute("fo", "text-indent", OdtNamespaces.fo, OdtFormat.points(-18.0))
+            writer.attribute("fo", "text-indent", OdtNamespaces.fo, OdtFormat.points(ListIndents.firstLine(properties)))
             writer.attribute("fo", "margin-left", OdtNamespaces.fo, textIndent)
             writer.endElement()
             writer.endElement()
@@ -1744,7 +1778,9 @@ enum OdtContentWriter {
                 let zone = dateField.value == nil ? TimeZone.current : TimeZone(identifier: "UTC")!
                 writer.startElement("text", "date", OdtNamespaces.text)
                 writer.attribute("text", "date-value", OdtNamespaces.text, offsetTimestamp(dateValue, zone))
-                writer.writeString(String(offsetTimestamp(dateValue, zone).prefix(10)))
+                writer.writeString(dateField.format == nil
+                    ? String(offsetTimestamp(dateValue, zone).prefix(10))
+                    : DatePicture.format(dateValue, dateField.format))
                 writer.endElement()
             case let docProperty as DocPropertyField:
                 // The built-in properties live in dc:/meta: elements, not in meta:user-defined;
@@ -1774,6 +1810,9 @@ enum OdtContentWriter {
                 writer.startElement("text", "bookmark-ref", OdtNamespaces.text)
                 writer.attribute("text", "ref-name", OdtNamespaces.text, pageRef.bookmarkName)
                 writer.attribute("text", "reference-format", OdtNamespaces.text, "page")
+                if let shownPage = pageRef.result {
+                    writer.writeString(try XmlText.clean(shownPage, xmlBehavior))
+                }
                 writer.endElement()
             case let field as Field:
                 let result = field.result ?? paragraphStyles?.fields.flatMap { FieldEvaluator.evaluate(field, context: $0) }

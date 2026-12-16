@@ -393,13 +393,15 @@ enum DocxStyleReading {
             style = style.copy { $0.alignment = alignment }
         }
 
-        // The paragraph mark: only its font and size are modelled (they set the height of an empty paragraph).
+        // The paragraph mark: its font and size (they set the height of an empty paragraph) and its weight (a list's
+        // number has it) are modelled.
         if let markProperties = pPr.firstElement(w, "rPr") {
             let mark = try readTextRun("", markProperties)
-            if mark.fontFamily != nil || mark.fontSize != nil {
+            if mark.fontFamily != nil || mark.fontSize != nil || mark.bold != nil {
                 style = style.copy {
                     $0.markFontFamily = mark.fontFamily
                     $0.markFontSize = mark.fontSize
+                    $0.markBold = mark.bold
                 }
             }
         }

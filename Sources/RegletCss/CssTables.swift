@@ -297,6 +297,19 @@ final class CssTableSizing {
             result = box.style.width.kind == .percent ? (0, image.width) : (width, width)
         } else if box.inlines != nil {
             result = try inline.intrinsic(box)
+        } else if box.style.flexContainer && (box.style.flexDirection == "row" || box.style.flexDirection == "row-reverse") {
+            // A row: its items side by side, with the gaps between them (css-flexbox-1 §9.9.1); one that wraps is at
+            // least as wide as its widest item.
+            let wraps = box.style.flexWrap != "nowrap"
+            result = (0, 0)
+            var items = 0
+            for child in box.children where !child.outsideFlex {
+                let (low, high) = try outer(child)
+                result = (wraps ? max(result.min, low) : result.min + low, result.max + high)
+                items += 1
+            }
+            let gaps = Double(max(0, items - 1)) * Self.fixed(box.style.columnGap)
+            result = (result.min + (wraps ? 0 : gaps), result.max + gaps)
         } else {
             result = (0, 0)
             for child in box.children {

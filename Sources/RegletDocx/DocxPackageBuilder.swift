@@ -42,7 +42,18 @@ enum DocxPackageBuilder {
         isCancelled: @escaping () -> Bool
     ) throws -> [UInt8] {
         try DocumentLimits.enforce(document, limits: options.limits)
+        return try DocxStyleNames.with(document) {
+            try buildCore(document, options, handler, progress: progress, isCancelled: isCancelled)
+        }
+    }
 
+    private static func buildCore(
+        _ document: PortableDocument,
+        _ options: DocxWriteOptions,
+        _ handler: UnsupportedFeatureHandler,
+        progress: ((WriteProgress) -> Void)?,
+        isCancelled: @escaping () -> Bool
+    ) throws -> [UInt8] {
         let package = OpcPackageWriter(invalidCharacters: options.invalidXmlCharacters)
         registerParts(package, macroEnabled: document.metadata.macroProject != nil)
         try registerRelationships(package)
@@ -259,7 +270,8 @@ enum DocxPackageBuilder {
             try DocxPreservation.mergeSettings(
                 sourceSettings, evenAndOddHeaders: evenAndOddHeaders, protection: options.protection,
                 variables: document.metadata.variables, xmlBehavior,
-                autoHyphenation: options.autoHyphenation, hyphenationZone: options.hyphenationZone)
+                autoHyphenation: options.autoHyphenation, hyphenationZone: options.hyphenationZone,
+                addParagraphSpacing: document.defaults.addParagraphSpacing)
             try package.addBinaryPart(
                 DocxConstants.settingsPart, try TemplatePackage.saveXml(sourceSettings))
         } else {
@@ -268,7 +280,7 @@ enum DocxPackageBuilder {
                     writer, evenAndOddHeaders: evenAndOddHeaders, protection: options.protection,
                     variables: document.metadata.variables, xmlBehavior,
                     autoHyphenation: options.autoHyphenation, hyphenationZone: options.hyphenationZone,
-                    embedFonts: fontsEmbedded)
+                    embedFonts: fontsEmbedded, addParagraphSpacing: document.defaults.addParagraphSpacing)
             }
         }
 
@@ -479,9 +491,14 @@ enum DocxPackageBuilder {
             writer.endElement()
         }
 
-        if let pageNumberStart = section.pageNumberStart {
+        if section.pageNumberStart != nil || section.pageNumberFormat != nil {
             writer.startElement("w", "pgNumType", DocxConstants.wordprocessingML)
-            DocxXml.wAttribute(writer, "start", String(pageNumberStart))
+            if let format = section.pageNumberFormat {
+                DocxXml.wAttribute(writer, "fmt", DocxNumberingWriter.numberFormatName(format))
+            }
+            if let pageNumberStart = section.pageNumberStart {
+                DocxXml.wAttribute(writer, "start", String(pageNumberStart))
+            }
             writer.endElement()
         }
 

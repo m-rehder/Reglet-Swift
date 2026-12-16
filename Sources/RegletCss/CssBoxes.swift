@@ -29,6 +29,24 @@ final class CssBlock {
     var continued = false
 
     init(_ style: CssStyle) { self.style = style }
+
+    /// In a flex container, a box that is no flex item: an anonymous box holding only out-of-flow boxes, anchors and
+    /// collapsible white space (css-flexbox-1 §4: absolutely positioned children are not items).
+    var outsideFlex: Bool {
+        guard element == nil, let inlines else { return false }
+        return inlines.allSatisfy { inline in
+            switch inline {
+            case .outOfFlow, .anchor: return true
+            case .text(let text, _, _): return Self.documentWhiteSpace(text)
+            default: return false
+            }
+        }
+    }
+
+    /// White space as CSS means it (space, tab, line feed, carriage return, form feed): a no-break space is text.
+    static func documentWhiteSpace(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { [" ", "\t", "\n", "\r", "\u{0C}"].contains($0) }
+    }
 }
 
 /// A `string-set` assignment (CSS GCPM §1.1): the string's name, its value and its place in document order.
@@ -189,12 +207,15 @@ final class CssBoxBuilder {
         block.marker = marker
         block.strings = strings(element, style)
         var inlines: [CssInline] = []
+        // A link laid out as a block (a flex item, display: block) keeps its link on its text.
+        let span = element.name == "a" ? Self.link(element.attribute("href")).map { CssSpan(style.inherit(), $0, nil) } : nil
         var ordinal = element.name == "ol" ? (Self.integer(element.attribute("start")).map { $0 - 1 } ?? 0) : 0
         for child in element.children {
             if !child.isText && child.name == "li", let value = Self.integer(child.attribute("value")) { ordinal = value - 1 }
-            ordinal = try walk(child, style, nil, block, &inlines, depth + 1, ordinal)
+            ordinal = try walk(child, style, span, block, &inlines, depth + 1, ordinal, blockify: style.flexContainer)
         }
-        try flush(block, &inlines, last: true)
+        // Text directly in a flex container is an anonymous item of its own (css-flexbox-1 §4).
+        try flush(block, &inlines, last: !style.flexContainer)
         return block
     }
 
@@ -207,7 +228,7 @@ final class CssBoxBuilder {
     /// Adds a node to the block: text and inline elements to the current inline run, blocks as children. Returns the list counter.
     private func walk(
         _ node: HtmlNode, _ parentStyle: CssStyle, _ span: CssSpan?, _ block: CssBlock, _ inlines: inout [CssInline], _ depth: Int,
-        _ ordinal: Int = 0
+        _ ordinal: Int = 0, blockify: Bool = false
     ) throws -> Int {
         var ordinal = ordinal
         if node.isText {
@@ -224,6 +245,13 @@ final class CssBoxBuilder {
             bodyStyle = style
         }
         if style.display == .none { return ordinal }
+
+        if blockify && !style.outOfFlow {
+            // A flex item is a block whatever its display, and does not float (css-flexbox-1 §4).
+            if style.display == .inline || style.display == .inlineBlock { style.display = .block }
+            style.inlineTable = false
+            style.float = "none"
+        }
 
         report(style)
         if ["input", "select", "textarea", "button", "svg", "math", "iframe", "object", "embed", "video", "audio", "canvas"].contains(name) {
@@ -281,7 +309,15 @@ final class CssBoxBuilder {
 
         if style.display == .table {
             try flush(block, &inlines, last: false)
-            block.children.append(try buildTable(node, style, depth))
+            if blockify {
+                // A table as a flex item: laid out as a box holding it, which takes the item's flex properties.
+                let item = try tableBox(node, style, depth)
+                (item.style.flexGrow, item.style.flexShrink, item.style.flexBasis, item.style.flexBasisContent, item.style.alignSelf, item.style.order)
+                    = (style.flexGrow, style.flexShrink, style.flexBasis, style.flexBasisContent, style.alignSelf, style.order)
+                block.children.append(item)
+            } else {
+                block.children.append(try buildTable(node, style, depth))
+            }
             return ordinal
         }
         if style.display == .tableColumn || style.display == .tableColumnGroup { return ordinal }
@@ -567,6 +603,8 @@ final class CssBoxBuilder {
         if inlines.isEmpty { return }
         let collapsible = inlines.allSatisfy { inline in
             if case let .text(text, style, _) = inline {
+                // In a flex container white space alone is no item, also where it is preserved (css-flexbox-1 §4).
+                if block.style.flexContainer { return CssBlock.documentWhiteSpace(text) }
                 return !style.preservesSpaces && text.unicodeScalars.allSatisfy { $0.properties.isWhitespace }
             }
             return false

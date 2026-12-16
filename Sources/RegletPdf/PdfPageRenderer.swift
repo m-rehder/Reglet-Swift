@@ -48,6 +48,7 @@ final class PdfPageRenderer {
     private var evenHeader: HeaderFooter?
     private var evenFooter: HeaderFooter?
     private var pageNumberStart: Int?
+    private var pageNumberFormat: ListNumberFormat?
     private var lineNumbering: LineNumbering?
     private var lineCounter = 0
     private var sectionStartPage = 0
@@ -135,6 +136,11 @@ final class PdfPageRenderer {
         (pageNumberStart ?? sectionStartPage) + (pageNumber - sectionStartPage)
     }
 
+    /// The displayed page number as the section shows it (`pageNumberFormat`: iii, C …).
+    var displayPageNumberText: String {
+        ListNumbers.format(displayPageNumber, pageNumberFormat ?? .decimal)
+    }
+
     /// Whether the cursor is at the very top of a page or column that a section break or a hard page or column break
     /// began (not the document start, not the flow). Word (compatibility mode 15) keeps the space before of the first
     /// paragraph there.
@@ -175,6 +181,7 @@ final class PdfPageRenderer {
         evenHeader = section.evenHeader
         evenFooter = section.evenFooter
         pageNumberStart = section.pageNumberStart
+        pageNumberFormat = section.pageNumberFormat
         sectionStartPage = pageNumber + 1
         lineNumbering = section.lineNumbering
         if lineNumbering?.restart == .newSection { lineCounter = 0 }
@@ -829,6 +836,11 @@ final class PdfPageRenderer {
             content.showText(try font.encode(text))
         }
         content.endText()
+        // Character spacing, scaling and the render mode are text state, kept past ET: back to their defaults, or every
+        // later piece of text would be spaced, scaled or only stroked.
+        if abs(characterSpacing) > 1e-9 { content.setCharacterSpacing(0) }
+        if abs(horizontalScaling - 100) > 1e-9 { content.setHorizontalScaling(100) }
+        if font.syntheticBold { content.setTextRenderMode(0) }
     }
 
     /// Places the widget of a form field (ADR-0024) on the current page; the frame's bottom left
@@ -1253,7 +1265,8 @@ final class PdfPageRenderer {
             let font = fonts.getFont(nil, false, false)
             var y = height - font.metrics.ascentEm * fontSize - 2
             let text = annotation.content ?? annotation.icon ?? ""
-            for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            // By scalars: "\r\n" is one Character and would not split.
+            for line in text.components(separatedBy: "\n") {
                 writeLine(font, String(line).trimmingCharacters(in: CharacterSet(charactersIn: "\r")), fontSize, Color.black, 3, y)
                 y -= font.metrics.lineHeightEm * fontSize
             }

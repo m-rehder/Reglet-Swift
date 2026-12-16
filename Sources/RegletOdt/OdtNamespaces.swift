@@ -17,6 +17,7 @@ enum OdtNamespaces {
     static let meta = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
     static let dublinCore = "http://purl.org/dc/elements/1.1/"
     static let config = "urn:oasis:names:tc:opendocument:xmlns:config:1.0"
+    static let number = "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
 
     static let xmlContentType = "text/xml"
     static let pngContentType = "image/png"

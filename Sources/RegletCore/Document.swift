@@ -83,6 +83,12 @@ public struct DocumentDefaults: Hashable, Sendable {
     public let eastAsianFontFamily: String?
     /// Default font size.
     public let fontSize: Length
+    /// Whether the space after a paragraph and the space before the next add up, as Word lays out a document whose
+    /// settings say so (`w:doNotUseHTMLParagraphAutoSpacing`, which documents Word makes carry). False, the default,
+    /// means the larger of the two is the gap: Word's layout of a document without that setting, and the PDF layout's.
+    /// The DOCX reader and writer keep the setting; the RTF writer writes `\htmautsp` when this is false and the RTF
+    /// reader reads it. The PDF layout always uses the larger of the two.
+    public package(set) var addParagraphSpacing = false
     /// Default text color.
     public let textColor: Color
     /// Default paragraph style.
@@ -119,6 +125,13 @@ public struct DocumentDefaults: Hashable, Sendable {
         self.textColor = textColor
         self.paragraphStyle = paragraphStyle
     }
+
+    /// Returns a copy with a different paragraph spacing rule (`addParagraphSpacing`).
+    public func with(addParagraphSpacing: Bool) -> DocumentDefaults {
+        var result = self
+        result.addParagraphSpacing = addParagraphSpacing
+        return result
+    }
 }
 
 /// Immutable root object of a document: metadata, defaults and at least one
@@ -153,6 +166,10 @@ public final class PortableDocument {
     package let sourceHasUnmodelledContent: Bool
     /// The reader warnings of the source (what is not modelled), for an actionable loss report.
     package let sourceUnmodelledWarnings: [String]
+    /// Whether the style names are those of an ODT file (set by the ODT reader): LibreOffice's names for Word's
+    /// built-in styles ("Quotations", "Footnote") then become Word's ids in DOCX; in any other document they are names
+    /// of their own.
+    package let odfStyleNames: Bool
 
     /// Creates a document with exactly one section.
     public convenience init(_ metadata: DocumentMetadata, _ section: Section) throws {
@@ -199,7 +216,8 @@ public final class PortableDocument {
         sourceMetadata: DocumentMetadata?,
         sourceSections: [Section]?,
         sourceHasUnmodelledContent: Bool,
-        sourceUnmodelledWarnings: [String]
+        sourceUnmodelledWarnings: [String],
+        odfStyleNames: Bool = false
     ) {
         self.metadata = metadata
         self.sections = sections
@@ -213,6 +231,7 @@ public final class PortableDocument {
         self.sourceSections = sourceSections
         self.sourceHasUnmodelledContent = sourceHasUnmodelledContent
         self.sourceUnmodelledWarnings = sourceUnmodelledWarnings
+        self.odfStyleNames = odfStyleNames
     }
 
     /// Returns a copy with different metadata. The source snapshot used for
@@ -224,7 +243,7 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     /// Returns a copy with a different section list. Reference-equal sections
@@ -240,7 +259,7 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     /// Returns a copy with different document-wide defaults.
@@ -250,7 +269,7 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     /// Returns a copy with different named paragraph styles.
@@ -260,7 +279,7 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     /// Returns a copy with different named character styles.
@@ -270,7 +289,7 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     /// Returns a copy with different numbering definitions.
@@ -282,7 +301,7 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     private static func checkNumbering(_ numbering: [NumberingDefinition]) throws {
@@ -299,7 +318,17 @@ public final class PortableDocument {
             characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
             sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
             sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
-            sourceUnmodelledWarnings: sourceUnmodelledWarnings)
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
+    }
+
+    /// A copy that marks the style names as those of an ODT file (used by the ODT reader).
+    package func with(odfStyleNames: Bool) -> PortableDocument {
+        PortableDocument(
+            metadata: metadata, sections: sections, defaults: defaults, styles: styles,
+            characterStyles: characterStyles, numbering: numbering, sourceStyles: sourceStyles,
+            sourcePackage: sourcePackage, sourceMetadata: sourceMetadata,
+            sourceSections: sourceSections, sourceHasUnmodelledContent: sourceHasUnmodelledContent,
+            sourceUnmodelledWarnings: sourceUnmodelledWarnings, odfStyleNames: odfStyleNames)
     }
 
     /// Computes the content statistics of the document.

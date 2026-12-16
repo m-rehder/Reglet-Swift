@@ -1070,14 +1070,23 @@ extension PdfBlockRenderer {
         return atoms
     }
 
-    /// Lists in a table cell become paragraphs with a hanging indent: the marker ("•", "1.") hangs
-    /// `listHanging` before the text, a tab leads to the text and the text is indented `listIndent`
-    /// per level, as in the page body; wrapped lines align with the text.
+    /// Lists in a table cell become paragraphs with a hanging indent, laid out as `renderList` lays out a list in the
+    /// body: the text at the level's indent and the item's own (`ListIndents`), the marker at its first-line indent,
+    /// the label with the numbers of the levels above (counted through the cell), the level's suffix (a tab to the
+    /// text, a space or nothing) and the mark's bold; an item that only holds nested lists has no marker of its own.
+    /// Further paragraphs of an item line up with its text.
     func flattenCellLists(_ blocks: [Block], parentLevel: Int) throws -> [Block] {
-        func hanging(_ paragraph: Paragraph, _ marker: TextRun) throws -> Paragraph {
+        var counters: [String: Int] = [:]
+        return try flattenCellLists(blocks, parentLevel, parentIndent: 0, &counters)
+    }
+
+    private func flattenCellLists(
+        _ blocks: [Block], _ parentLevel: Int, parentIndent: Double, _ counters: inout [String: Int]
+    ) throws -> [Block] {
+        func hanging(_ paragraph: Paragraph, _ marker: TextRun, _ firstLine: Double) throws -> Paragraph {
             let style = styleOf(paragraph)
             let stop = try TabStop(position: style.leftIndent ?? .zero)
-            let hang = try Length(points: -Self.listHanging)
+            let hang = try Length(points: firstLine)
             return Paragraph(inlines: [marker] + paragraph.inlines, style: style.copy {
                 $0.firstLineIndent = hang
                 $0.tabStops = [stop] + (style.tabStops ?? [])
@@ -1091,7 +1100,7 @@ extension PdfBlockRenderer {
                 if parentLevel > 0, let paragraph = block as? Paragraph {
                     let style = styleOf(paragraph)
                     result.append(Paragraph(inlines: paragraph.inlines, style: style.with(leftIndent:
-                        try Length(points: (style.leftIndent?.points ?? 0) + Double(parentLevel) * Self.listIndent))))
+                        try Length(points: (style.leftIndent?.points ?? 0) + parentIndent))))
                 } else {
                     result.append(block)
                 }
@@ -1100,23 +1109,55 @@ extension PdfBlockRenderer {
             // The level follows the actual nesting; NestingLevel can increase it (as in renderList).
             let level = max(list.nestingLevel, parentLevel + 1)
             let spec = try numbering.level(list, level)
-            var number = spec.start
+            let definition = try numbering.definition(list)
+            let levelIndex = min(max(level, 1), NumberingDefinition.maxLevels) - 1
+            let contentIndent = ListIndents.left(spec, levelIndex)
+            func counter(_ level: Int) -> String { "\(level)\u{0}\(list.numberingName)" }
+            var number = counters[counter(level)] ?? spec.start - 1
             for item in list.items {
-                let marker = try TextRun(
-                    text: (spec.kind == .number ? ListNumbers.format(number, spec.format) + "." : bullet(level)) + "\t",
-                    bold: spec.numberBold ? true : nil, color: spec.numberColor)
+                if !item.blocks.isEmpty, item.blocks.allSatisfy({ $0 is ListBlock }) {
+                    result.append(contentsOf: try flattenCellLists(item.blocks, level, parentIndent: contentIndent, &counters))
+                    continue
+                }
+
                 number += 1
+                for deeper in stride(from: level + 1, through: NumberingDefinition.maxLevels, by: 1) {
+                    counters[counter(deeper)] = nil
+                }
+                if spec.kind == .number { counters[counter(level)] = number }
+
+                let current = number, above = counters
+                let firstStyle = (item.blocks.first as? Paragraph).map(styleOf) ?? ParagraphStyle.default
+                let label = spec.kind == .number
+                    ? ListNumbers.label(definition, levelIndex) { at in
+                        at == levelIndex ? current : above[counter(at + 1)] ?? definition.levels[at].start
+                    }
+                    : spec.label == nil ? bullet(level) : bulletOf(spec, level)
+                let suffix: String
+                switch spec.suffix {
+                case .tab: suffix = "\t"
+                case .space: suffix = " "
+                default: suffix = ""
+                }
+                let marker = try TextRun(
+                    text: label + suffix,
+                    bold: spec.numberBold || (firstStyle.markBold ?? firstStyle.bold) == true ? true : nil,
+                    color: spec.numberColor)
+
                 // The marker goes onto the item's first paragraph; an item starting with something
                 // else (a nested list, an image) gets the marker on a line of its own.
-                var inner = try flattenCellLists(item.blocks, parentLevel: level)
+                var inner = try flattenCellLists(item.blocks, level, parentIndent: contentIndent, &counters)
                 if item.blocks.first is Paragraph, let first = inner.first as? Paragraph {
-                    inner[0] = try hanging(first, marker)
+                    inner[0] = try hanging(first, marker, ListIndents.itemFirstLine(spec, firstStyle))
                 } else {
-                    let itemStyle = try ParagraphStyle(leftIndent: Length(points: Double(level) * Self.listIndent))
-                    inner.insert(try hanging(Paragraph(inlines: [], style: itemStyle), marker), at: 0)
+                    let itemStyle = try ParagraphStyle(leftIndent: Length(points: contentIndent))
+                    inner.insert(try hanging(Paragraph(inlines: [], style: itemStyle), marker, ListIndents.firstLine(spec)), at: 0)
                 }
                 result.append(contentsOf: inner)
             }
+
+            // A later list of the same definition in the cell continues the count.
+            if spec.kind == .number { counters[counter(level)] = number }
         }
         return result
     }

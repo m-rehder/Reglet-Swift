@@ -218,7 +218,8 @@ enum PdfDocumentBuilder {
             requireEmbeddedFonts: options.pdfA != .none,
             defaultFamily: document.defaults.fontFamily,
             restrictedFonts: allFonts?.filtered { !$0.canEmbed },
-            handler: handler)
+            handler: handler,
+            requireGlyphs: options.pdfUA)
 
         // Headers, footers and page decoration are drawn on every page; their
         // warnings are collected here and reported once each.

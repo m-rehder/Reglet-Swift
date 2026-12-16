@@ -102,6 +102,10 @@ public struct ParagraphStyle: Hashable, Sendable {
     public package(set) var markFontFamily: String?
     /// Font size of the paragraph mark; nil means `fontSize`, else the document default. See `markFontFamily`.
     public package(set) var markFontSize: Length?
+    /// Whether the paragraph mark is bold (Word's `w:pPr/w:rPr/w:b`); nil means `bold` (the paragraph's, else its
+    /// style's). A list's number has the mark's formatting, as in Word: DOCX, RTF and PDF honour it; ODT has no
+    /// paragraph mark.
+    public package(set) var markBold: Bool?
 
     public init() {}
 
@@ -149,7 +153,8 @@ public struct ParagraphStyle: Hashable, Sendable {
         horizontalScaling: Double? = nil,
         position: Length? = nil,
         markFontFamily: String? = nil,
-        markFontSize: Length? = nil
+        markFontSize: Length? = nil,
+        markBold: Bool? = nil
     ) throws {
         try Self.checkSpacing(spaceBefore)
         try Self.checkSpacing(spaceAfter)
@@ -196,6 +201,7 @@ public struct ParagraphStyle: Hashable, Sendable {
         self.position = position
         self.markFontFamily = markFontFamily
         self.markFontSize = markFontSize
+        self.markBold = markBold
     }
 
     private static func checkMarkSize(_ value: Length?) throws {
@@ -247,6 +253,8 @@ public struct ParagraphStyle: Hashable, Sendable {
         try Self.checkMarkSize(markFontSize)
         return copy { $0.markFontSize = markFontSize }
     }
+
+    public func with(markBold: Bool?) -> ParagraphStyle { copy { $0.markBold = markBold } }
 
     package func with(lineSpacing: LineSpacing?) -> ParagraphStyle { copy { $0.lineSpacing = lineSpacing } }
 

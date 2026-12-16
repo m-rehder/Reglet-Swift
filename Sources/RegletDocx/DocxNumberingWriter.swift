@@ -28,17 +28,23 @@ enum DocxNumberingWriter {
             DocxXml.wAttribute(writer, "ilvl", String(level))
             DocxXml.val(writer, "start", isBullet ? "1" : String(spec.start))
             DocxXml.val(writer, "numFmt", isBullet ? "bullet" : numberFormatName(spec.format))
+            if spec.legalNumbering && !isBullet {
+                // CT_Lvl: w:isLgl comes before w:suff and w:lvlText.
+                DocxXml.empty(writer, "isLgl")
+            }
             if spec.suffix != .tab {
                 // CT_Lvl: w:suff comes before w:lvlText.
                 DocxXml.val(writer, "suff", spec.suffix == .space ? "space" : "nothing")
             }
-            DocxXml.val(writer, "lvlText", isBullet ? bulletText(level) : "%\(level + 1).")
+            DocxXml.val(writer, "lvlText", spec.label ?? (isBullet ? bulletText(level) : ListNumbers.defaultPattern(level)))
             DocxXml.val(writer, "lvlJc", "left")
 
             writer.startElement("w", "pPr", DocxConstants.wordprocessingML)
             writer.startElement("w", "ind", DocxConstants.wordprocessingML)
-            DocxXml.wAttribute(writer, "left", Int64((level + 1) * 720))
-            DocxXml.wAttribute(writer, "hanging", Int64(360))
+            // (rounded half to even, as .NET's Math.Round; held to 32 bits, where .NET's cast saturates instead of trapping)
+            DocxXml.wAttribute(writer, "left", Self.twips(ListIndents.left(spec, level)))
+            let firstLine = Self.twips(ListIndents.firstLine(spec))
+            DocxXml.wAttribute(writer, firstLine < 0 ? "hanging" : "firstLine", abs(firstLine))
             writer.endElement()
             writer.endElement()
 
@@ -70,6 +76,7 @@ enum DocxNumberingWriter {
         case .upperRoman: return "upperRoman"
         case .lowerLetter: return "lowerLetter"
         case .upperLetter: return "upperLetter"
+        case .decimalZero: return "decimalZero"
         default: return "decimal"
         }
     }
@@ -80,5 +87,11 @@ enum DocxNumberingWriter {
         case 1: return "\u{25E6}"
         default: return "\u{25AA}"
         }
+    }
+
+    /// Points as twips, rounded half to even and held to 32 bits (a hostile indent would trap the conversion).
+    private static func twips(_ points: Double) -> Int64 {
+        let twips = (points * 20).rounded(.toNearestOrEven)
+        return twips.isNaN ? 0 : Int64(max(-Double(Int32.max), min(Double(Int32.max), twips)))
     }
 }

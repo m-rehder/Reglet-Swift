@@ -11,7 +11,8 @@ enum DocxSettingsWriter {
         _ xmlBehavior: InvalidXmlCharacterBehavior,
         autoHyphenation: Bool = false,
         hyphenationZone: Length? = nil,
-        embedFonts: Bool = false
+        embedFonts: Bool = false,
+        addParagraphSpacing: Bool = false
     ) throws {
         writer.startElement("w", "settings", DocxConstants.wordprocessingML)
 
@@ -44,6 +45,11 @@ enum DocxSettingsWriter {
         }
 
         writer.startElement("w", "compat", DocxConstants.wordprocessingML)
+        if addParagraphSpacing {
+            // The spaces between paragraphs add up; without this Word uses the larger of the two.
+            writer.startElement("w", "doNotUseHTMLParagraphAutoSpacing", DocxConstants.wordprocessingML)
+            writer.endElement()
+        }
         writer.startElement("w", "compatSetting", DocxConstants.wordprocessingML)
         DocxXml.wAttribute(writer, "name", "compatibilityMode")
         DocxXml.wAttribute(writer, "uri", DocxConstants.wordCompatibilityUri)

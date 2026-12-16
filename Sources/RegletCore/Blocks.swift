@@ -120,7 +120,11 @@ public final class ListBlock: Block {
     }
 }
 
-/// An item of a list.
+/// An item of a list. The indents of its paragraphs are relative to the list level's: a paragraph's
+/// `ParagraphStyle.leftIndent` adds to the level's `NumberingLevel.leftIndent`, and the first paragraph's
+/// `ParagraphStyle.firstLineIndent`, where set, replaces the level's `NumberingLevel.firstLineIndent`. The DOCX, RTF,
+/// ODT and PDF writers all lay an item out so (up to 1.15 the DOCX writer took a numbered paragraph's own left indent
+/// as the whole indent).
 public final class ListItem {
     /// The blocks of the item.
     public let blocks: [Block]
