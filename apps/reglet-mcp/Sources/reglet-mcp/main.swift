@@ -35,7 +35,7 @@ do {
 let tools = DocumentTools(paths: policy)
 let server = Server(
     name: "reglet",
-    version: "1.16.0",
+    version: "1.16.1",
     instructions: "Reglet creates, converts, reads, fills and validates DOCX, ODT, PDF, HTML and XLSX files without Office or LibreOffice. "
         + "Paths are relative to, and must stay inside: " + policy.roots.joined(separator: ", ") + ".",
     capabilities: .init(tools: .init(listChanged: false)))

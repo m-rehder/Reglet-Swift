@@ -56,10 +56,10 @@ final class CssLayout {
     private var bookmarks: [(page: Int, name: String, y: Double, set: CssStringSet?)] = []
 
     /// The named destinations of ids: page, name and y on the paper.
-    var destinations: [(page: Int, name: String, y: Double)] { bookmarks.filter { $0.set == nil }.map { ($0.page, $0.name, $0.y) } }
+    var destinations: [(page: Int, name: String, y: Double)] { bookmarks.filter { $0.set == nil }.map { (min($0.page, lastPage), $0.name, $0.y) } }
 
     /// The string-set assignments with their page and y on the paper.
-    var strings: [(page: Int, y: Double, set: CssStringSet)] { bookmarks.compactMap { place in place.set.map { (place.page, place.y, $0) } } }
+    var strings: [(page: Int, y: Double, set: CssStringSet)] { bookmarks.compactMap { place in place.set.map { (min(place.page, lastPage), place.y, $0) } } }
 
     /// The paper and margins of a laid out page.
     func pageBox(_ page: Int) -> CssPageBox { pageAt(page).box }
@@ -74,6 +74,9 @@ final class CssLayout {
     private let sizing: CssTableSizing
     // Inside a table cell: forced page breaks do not apply (CSS 2.1 §13.3.1 allows breaks between rows only).
     private var cellDepth = 0
+    // How many of those levels are flex items in the flow: in them forced page breaks do apply.
+    private var flexItemDepth = 0
+    private var forcedBreaks: Bool { cellDepth == flexItemDepth }
     private var floats = FloatList()
     private var stacks = [StackContext(parent: -1, z: 0, order: 0)]
     private var clips = [ClipArea(parent: -1, stack: 0)]
@@ -99,10 +102,16 @@ final class CssLayout {
     private var flexBaseline: Double?
     // The height layoutOwnBox gives the flex container it lays out next (a stretched or flexed item); nil without one.
     private var flexDefinite: Double?
+    // The part of that height its content takes by moving down at page breaks (.NET `_flexGrowth`).
+    private var flexGrowth = 0.0
     // Flex items laid out once to see how far they grow across page breaks, nested (14c; .NET `_flexProbes`).
     private var flexProbes = 0
-    // Heights found by those trial layouts, by box, place and remaining depth (.NET `_probed`).
+    private var deepFlexProbes = 0
+    private var tried: Set<ObjectIdentifier> = []
+    // Heights found by those trial layouts, by box and place (.NET `_probed`).
     private var probed: [ProbeKey: Double] = [:]
+    // The forced page breaks of a box (.NET `_breaks`).
+    private var breaksOf: [ObjectIdentifier: BoxBreaks] = [:]
 
     /// What a layout pass changes, to go back to and lay out again (a box or row moved to the next page).
     private struct Snapshot {
@@ -168,8 +177,8 @@ final class CssLayout {
         self.isCancelled = isCancelled
     }
 
-    /// The drawings in painting order.
-    var operations: [CssOperation] { canvas + painted() }
+    /// The drawings in painting order, without those clipped away on pages the document does not have.
+    var operations: [CssOperation] { (canvas + painted()).filter { $0.page <= lastPage } }
 
     var pageCount: Int { lastPage + 1 }
 
@@ -439,7 +448,7 @@ final class CssLayout {
     private func flowBlock(_ box: CssBlock, _ containingLeft: Double, _ containingWidth: Double) throws {
         if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
         let style = box.style
-        if cellDepth == 0 && (breakPending || style.breakBefore == .page) { forcedBreak() }
+        if forcedBreaks && (breakPending || breaks(box).before) { forcedBreak() }
         var (containingLeft, containingWidth) = (containingLeft, containingWidth)
         if style.clear != "none" && floatBottom(style.clear) > y + Self.epsilon {
             // Clearance: the box starts below the floats (shortcut: its top margin is taken into the clearance).
@@ -497,6 +506,7 @@ final class CssLayout {
         // overflow other than visible clips what is inside to the padding box.
         let clips = style.overflow != "visible" && box.image == nil
         let outerClip = clip
+        let pagesBefore = lastPage
         func openClip() {
             guard clips else { return }
             clip = newClip()
@@ -538,9 +548,10 @@ final class CssLayout {
         if clips {
             setClip(clip, paddingBox)
             clip = outerClip
+            dropClippedPages(pagesBefore, bottom)
         }
         try paint(slot, style, borderBoxLeft, frame.top!, borderBoxWidth, bottom)
-        if style.breakAfter == .page && cellDepth == 0 { breakPending = true }
+        if forcedBreaks && (style.flexContainer ? breaks(box).after : style.breakAfter == .page) { breakPending = true }
     }
 
     /// A list item's marker waits for the first line inside the item: an outside marker beside it (the markers of items
@@ -1073,7 +1084,7 @@ extension CssLayout {
         paddingBox = (tableLeft, outerTop, width, y)
         try anchor(box, outerTop, atPageStart(flowBefore) || atPageStart(outerTop) || page(outerTop) > page(flowBefore))
         margin(style.margin[2].resolve(containingWidth))
-        if style.breakAfter == .page && cellDepth == 0 { breakPending = true }
+        if style.breakAfter == .page && forcedBreaks { breakPending = true }
     }
 
     /// The captions, the table box and its rows from `outerTop`. False when the table should start on the next page.
@@ -1167,7 +1178,7 @@ extension CssLayout {
             if isCancelled() { throw RegletError.write("The write operation was cancelled.") }
             let end = grid.blockEnd[r]
             let header = r < grid.headerRows
-            if !header && cellDepth == 0 && (breakAfter || grid.rows[r].row.style.breakBefore == .page) && !atPageStart(y) && lastPage >= 0 {
+            if !header && forcedBreaks && (breakAfter || grid.rows[r].row.style.breakBefore == .page) && !atPageStart(y) && lastPage >= 0 {
                 y = nextPageStart(y)
             }
             breakAfter = false
@@ -1549,7 +1560,7 @@ extension CssLayout {
     /// flow's, its content a context of its own. Returns the height of its margin box.
     private func layoutOwnBox(
         _ box: CssBlock, _ left: Double, _ top: Double, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges,
-        layer ownLayer: Int = 1, fixedHeight: Double? = nil
+        layer ownLayer: Int = 1, fixedHeight: Double? = nil, breaks: Bool = false, growth: Double = 0
     ) throws -> Double {
         let style = box.style
         let saved = (layer, markers, insideMarker)
@@ -1572,13 +1583,14 @@ extension CssLayout {
             // An absolute box holds the absolute boxes inside it; overflow other than visible clips its content.
             let container = style.outOfFlow ? pushContainer() : nil
             let outerClip = clip
+            let pagesBefore = lastPage
             let clips = style.overflow != "visible"
             if clips { clip = newClip() }
             container?.clip = clip
             // A flex container stretched or flexed to a height lays its items out in it (css-flexbox-1 §9.8).
-            flexDefinite = style.flexContainer ? fixedHeight : nil
-            height = try contained(box, contentLeft, contentWidth, contentTop)
-            flexDefinite = nil
+            (flexDefinite, flexGrowth) = style.flexContainer ? (fixedHeight, growth) : (nil, 0)
+            height = try contained(box, contentLeft, contentWidth, contentTop, breaks: breaks)
+            (flexDefinite, flexGrowth) = (nil, 0)
             let inside = style.borderBox ? edges.vertical : 0
             if let fixedHeight {
                 height = fixedHeight
@@ -1593,6 +1605,7 @@ extension CssLayout {
             if clips { setClip(clip, padding) }
             clip = outerClip
             if let container { try popContainer(container, padding) }
+            if clips { dropClippedPages(pagesBefore, padding.3) }
         }
         if let own = box.marker, markers.contains(where: { $0.marker === own }) || insideMarker === own {
             try drawMarker(own, contentLeft, contentTop + inline.strut(own.style).top)
@@ -1641,8 +1654,11 @@ extension CssLayout {
     }
 
     /// Content laid out in a block formatting context of its own (a table cell, a float, an inline-block): margins stay
-    /// inside, forced page breaks do not apply, and its floats are held in it. Returns its height; the flow position is kept.
-    private func contained(_ block: CssBlock, _ left: Double, _ width: Double, _ top: Double) throws -> Double {
+    /// inside, forced page breaks do not apply (but with `breaks`, in a flex item in the flow), and its floats are held in
+    /// it. Returns its height; the flow position is kept.
+    private func contained(_ block: CssBlock, _ left: Double, _ width: Double, _ top: Double, breaks: Bool = false) throws -> Double {
+        let itemDepth = flexItemDepth
+        if breaks && forcedBreaks { flexItemDepth += 1 }
         let saved = (y, positive, negative, breakPending, floats, waiting)
         waiting.removeAll()
         positive = 0
@@ -1652,6 +1668,7 @@ extension CssLayout {
         cellDepth += 1
         defer {
             cellDepth -= 1
+            flexItemDepth = itemDepth
             (y, positive, negative, breakPending, floats, waiting) = saved
         }
         y = top
@@ -1822,6 +1839,9 @@ extension CssLayout {
 
     private func setClip(_ clip: Int, _ box: (Double, Double, Double, Double)) { clips[clip].box = box }
 
+    /// Content clipped away below a box's bottom takes no pages: the last page is the box's, or the one used before it.
+    private func dropClippedPages(_ before: Int, _ bottom: Double) { lastPage = max(before, min(lastPage, endPage(bottom))) }
+
     private func pushContainer() -> Container {
         let container = Container()
         container.clip = clip
@@ -1859,7 +1879,9 @@ extension CssLayout {
         let container = pushContainer()
         let marks = bookmarks.count
         try flowBlock(box, containingLeft, containingWidth)
-        try popContainer(container, paddingBox)
+        let (pagesBefore, box4) = (lastPage, paddingBox)
+        try popContainer(container, box4)
+        if style.overflow != "visible" && box.table == nil { dropClippedPages(pagesBefore, box4.3) }
         stack = outer
 
         // A sticky box keeps its place: a printed page does not scroll.
@@ -2091,29 +2113,71 @@ extension CssLayout {
 /// Flex containers (ADR-0053 phase 14, steps 14a to 14c; .NET `CssLayout.Flex.cs`): lines of items along a row or a
 /// column, sized by css-flexbox-1 §9. The items are laid out as inline-blocks are (their own context, painted above the
 /// flow); their sizes come from the measurement of floats and inline-blocks, once per box and width. Across page breaks
-/// (14c) a line moves whole when it fits on the next page, else breaks inside its items; a column item breaks as a block.
+/// (14c) a line moves whole when it fits on the next page, else breaks inside its items, as it does at a forced break; a
+/// column item breaks as a block.
 /// Shortcut: several columns side by side move together, they do not break.
 extension CssLayout {
     // Each round of resolving the flexible lengths freezes at least one item; past this many the rest keep their sizes.
     private static let maxFlexRounds = 1000
-    // Items laid out once to see how far they grow across page breaks, nested: past this depth they are not, so that
-    // nested containers on a page break are laid out a bounded number of times (each level costs about eight times more: 30 nested containers over
-    // 400 lines take 0.14 s at depth 2, 1.1 s at 3 and 7 s at 4 in .NET); deeper items keep their measured height.
+    // Items laid out once to see how far they grow across page breaks, nested. With the cache below a chain of nested
+    // containers tries each item once at any depth; where the place of an item differs between the trial and the final
+    // layout, each level can double the trials of the one below. So only this many repeated trials are made deeper than
+    // the first three levels; after that an item keeps its measured height.
     private static let maxFlexProbeDepth = 3
+    private static let maxDeepFlexProbes = 1000
 
-    // In a chain of nested containers the outer trial and the final layout put an inner item at the same place, so each
-    // item is tried once a depth, not once per layout of every container around it. The place decides the pages.
+    // In a chain of nested containers the outer trial and the final layout put an inner item at the same place. The place
+    // decides the pages, so the height is the same each time.
     private struct ProbeKey: Hashable {
-        let box: ObjectIdentifier, y: Double, width: Double, edges: BoxEdges, fixed: Double?, depth: Int
+        let box: ObjectIdentifier, y: Double, width: Double, edges: BoxEdges, fixed: Double?
     }
 
-    /// Lays an item out at its place to see how high it grows across page breaks, and undoes the layout.
-    private func probe(_ box: CssBlock, _ x: Double, _ y: Double, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges, _ fixedHeight: Double?) throws -> Double {
-        let key = ProbeKey(box: ObjectIdentifier(box), y: (y * 1000).rounded() / 1000, width: (contentWidth * 1000).rounded() / 1000, edges: edges, fixed: fixedHeight, depth: flexProbes)
+    /// The forced page breaks of a box: before it, between its parts, and after it.
+    private struct BoxBreaks { var before: Bool, inside: Bool, after: Bool }
+
+    /// The forced page breaks of a box. A flex container takes over the breaks before its first line and after its last
+    /// (css-flexbox-1 §10), a block those after its last child.
+    private func breaks(_ box: CssBlock) -> BoxBreaks {
+        if let known = breaksOf[ObjectIdentifier(box)] { return known }
+        let style = box.style
+        var result = BoxBreaks(before: style.breakBefore == .page, inside: false, after: style.breakAfter == .page)
+        if let table = box.table {
+            let rows = table.groups.flatMap(\.rows)
+            result.inside = rows.dropFirst().contains { $0.style.breakBefore == .page } || rows.dropLast().contains { $0.style.breakAfter == .page }
+        } else if box.inlines == nil {
+            var children = box.children.filter { !$0.outsideFlex }
+            let row = style.flexDirection == "row" || style.flexDirection == "row-reverse"
+            if style.flexContainer {
+                children = children.enumerated().sorted { ($0.element.style.order, $0.offset) < ($1.element.style.order, $1.offset) }.map(\.element)
+                if style.flexDirection == "column-reverse" || (style.flexWrap == "wrap-reverse" && row) { children.reverse() }
+            }
+            // The items of one line break together. Shortcut: which items share the first and last line of a wrapping row is
+            // not known before its layout, so only its first and last item count for the container.
+            let oneLine = style.flexContainer && style.flexWrap == "nowrap" && row
+            for (index, child) in children.enumerated() {
+                let inner = breaks(child)
+                let (first, last) = (oneLine || index == 0, oneLine || index == children.count - 1)
+                if style.flexContainer && first && inner.before { result.before = true }
+                if last && inner.after { result.after = true }
+                if inner.inside || (inner.before && !(style.flexContainer && first)) || (inner.after && !last) { result.inside = true }
+            }
+        }
+        breaksOf[ObjectIdentifier(box)] = result
+        return result
+    }
+
+    /// Lays an item out at its place to see how high it grows across page breaks, and undoes the layout; nil past the
+    /// limit of trials.
+    private func probe(_ box: CssBlock, _ x: Double, _ y: Double, _ contentWidth: Double, _ containingWidth: Double, _ edges: BoxEdges, _ fixedHeight: Double?) throws -> Double? {
+        let key = ProbeKey(box: ObjectIdentifier(box), y: (y * 1000).rounded() / 1000, width: (contentWidth * 1000).rounded() / 1000, edges: edges, fixed: fixedHeight)
         if let known = probed[key] { return known }
+        if !tried.insert(ObjectIdentifier(box)).inserted && flexProbes >= Self.maxFlexProbeDepth {
+            deepFlexProbes += 1
+            if deepFlexProbes > Self.maxDeepFlexProbes { return nil }
+        }
         flexProbes += 1
         let start = save()
-        let height = try layoutOwnBox(box, x, y, contentWidth, containingWidth, edges, fixedHeight: fixedHeight)
+        let height = try layoutOwnBox(box, x, y, contentWidth, containingWidth, edges, fixedHeight: fixedHeight, breaks: true)
         restore(start)
         flexProbes -= 1
         probed[key] = height
@@ -2141,6 +2205,12 @@ extension CssLayout {
         var ascent: Double?
         /// Held to its max-height, so laid out at that height.
         var clamped = false
+        /// In a row: the height of its margin box before it is stretched.
+        var natural = 0.0
+        /// How far its content grows across page breaks: no free space to share out when it is a container itself.
+        var growth = 0.0
+        /// Its forced breaks fell at the top of a page: they stay without effect where the item is aligned.
+        var unbroken = false
 
         init(_ box: CssBlock, _ edges: BoxEdges, _ index: Int) {
             self.box = box
@@ -2164,8 +2234,8 @@ extension CssLayout {
     /// The content of a flex container: its items on one line; out-of-flow children stand where the container starts.
     private func flex(_ box: CssBlock, _ contentLeft: Double, _ contentWidth: Double) throws {
         // Taken before anything else is laid out, so that only this container gets it.
-        let stretchedTo = flexDefinite
-        flexDefinite = nil
+        let (stretchedTo, growth) = (flexDefinite, flexGrowth)
+        (flexDefinite, flexGrowth) = (nil, 0)
         try resolve()
         let style = box.style
         let top = y
@@ -2199,8 +2269,8 @@ extension CssLayout {
         let outerFlex = flexBaseline
         flexBaseline = nil
         let used = style.flexDirection == "row" || style.flexDirection == "row-reverse"
-            ? try flexRow(items, style, contentLeft, contentWidth, top, range, reverse)
-            : try flexColumn(items, style, contentLeft, contentWidth, top, range, reverse)
+            ? try flexRow(items, style, contentLeft, contentWidth, top, range, reverse, growth)
+            : try flexColumn(items, style, contentLeft, contentWidth, top, range, reverse, growth)
         y = top + used
 
         // The container's baseline is its first item's (css-flexbox-1 §8.5), for an inline-flex box on its line.
@@ -2230,7 +2300,7 @@ extension CssLayout {
     /// Items side by side, on one line or wrapped onto several (css-flexbox-1 §9.3); returns the height the lines take
     /// (with the moves to later pages). The places are found in the order the items show; the items are laid out in the
     /// order of the document, so that the text of the page keeps it.
-    private func flexRow(_ items: [FlexItem], _ style: CssStyle, _ left: Double, _ width: Double, _ top: Double, _ height: FlexHeight, _ reverse: Bool) throws -> Double {
+    private func flexRow(_ items: [FlexItem], _ style: CssStyle, _ left: Double, _ width: Double, _ top: Double, _ height: FlexHeight, _ reverse: Bool, _ growth: Double) throws -> Double {
         let gap = style.columnGap.resolve(width)
         let wrap = style.flexWrap != "nowrap"
         for item in items {
@@ -2279,7 +2349,7 @@ extension CssLayout {
                     item.clamped = true
                 }
                 let outer = item.cross + edges.vertical + edges.marginTop + edges.marginBottom
-                item.ascent = nil
+                (item.ascent, item.natural) = (nil, outer)
                 if item.align == "baseline" && !item.style.margin[0].isAuto && !item.style.margin[2].isAuto {
                     // Its first line's baseline, or its bottom border edge without a line (css-align-3 §9.1).
                     let first = item.box.image == nil ? try measureContent(item.box, item.target).first : nil
@@ -2301,7 +2371,7 @@ extension CssLayout {
         let wrapReverse = style.flexWrap == "wrap-reverse"
         var positions: [Double] = [0]
         if wrap {
-            positions = Self.placeLines(&sizes, total, lineGap, style.alignContent, wrapReverse)
+            positions = Self.placeLines(&sizes, total - Swift.min(growth, Swift.max(0, total - natural)), lineGap, style.alignContent, wrapReverse)
         } else {
             sizes[0] = total
         }
@@ -2319,12 +2389,18 @@ extension CssLayout {
             var lineTop = top + positions[index] + shift
 
             // break-before and break-after of the items are the line's (css-flexbox-1 §10).
-            if cellDepth == 0, let previous, !atPageStart(lineTop),
-               line.contains(where: { $0.style.breakBefore == .page }) || previous.contains(where: { $0.style.breakAfter == .page }) {
+            if forcedBreaks, let previous, !atPageStart(lineTop),
+               line.contains(where: { breaks($0.box).before }) || previous.contains(where: { breaks($0.box).after }) {
                 shift += nextPageStart(lineTop) - lineTop
                 lineTop = nextPageStart(lineTop)
             }
-            if page(lineTop) != endPage(lineTop + size) && fitsNextPage(size, lineTop) && !atPageStart(lineTop) {
+            // A line with a forced break inside an item breaks there: it does not move as a whole, unless an item that does
+            // not break would cross the page end.
+            let forced = forcedBreaks && line.contains { breaks($0.box).inside }
+            let whole = !forced || line.contains {
+                ($0.box.image != nil || ($0.style.avoidBreakInside && !breaks($0.box).inside)) && page(lineTop) != endPage(lineTop + $0.natural)
+            }
+            if whole && page(lineTop) != endPage(lineTop + size) && fitsNextPage(size, lineTop) && !atPageStart(lineTop) {
                 shift += nextPageStart(lineTop) - lineTop
                 lineTop = nextPageStart(lineTop)
             }
@@ -2335,7 +2411,8 @@ extension CssLayout {
 
             // A line still crossing a page break is laid out once to see how far its items grow on the pages (lines
             // moved down inside them); it grows to the tallest, its items stand at its top or stretch to it.
-            let breaking = page(lineTop) != endPage(lineTop + size)
+            let crosses = page(lineTop) != endPage(lineTop + size)
+            var breaking = forced || crosses
             func placeLine(_ size: Double) throws -> [FlexPlacement] {
                 var placed: [FlexPlacement] = []
                 // The baseline-aligned items stand flush with the line's cross start: its bottom with wrap-reverse.
@@ -2374,15 +2451,24 @@ extension CssLayout {
             // A definite height or a max-height holds the growth (max is the definite height when there is one).
             let baselineBefore = flexBaseline
             var linePlacements = try placeLine(size)
-            if breaking && measuring == 0 && flexProbes < Self.maxFlexProbeDepth {
+            if breaking && measuring == 0 {
                 var tallest = size
                 for place in linePlacements {
-                    tallest = Swift.max(tallest, try probe(place.item.box, place.x, place.y, place.contentWidth, width, place.edges, place.item.clamped ? place.fixedHeight : nil))
+                    let (item, edges) = (place.item, place.edges)
+                    guard let height = try probe(item.box, place.x, place.y, place.contentWidth, width, edges, item.clamped ? place.fixedHeight : nil) else { continue }
+                    tallest = Swift.max(tallest, height)
+                    item.growth = Swift.max(0, height - item.natural - (edges.marginTop - item.edges.marginTop) - (edges.marginBottom - item.edges.marginBottom))
                 }
                 tallest = Swift.min(tallest, size + Swift.max(0, height.max - total - grown))
                 if tallest > size + Self.epsilon {
                     (shift, grown) = (shift + tallest - size, grown + tallest - size)
                     size = tallest
+                    flexBaseline = baselineBefore
+                    linePlacements = try placeLine(size)
+                } else if !crosses && line.allSatisfy({ $0.growth <= Self.epsilon }) {
+                    // Its breaks fell at a page start: an ordinary line, aligned as one.
+                    breaking = false
+                    for item in line { item.unbroken = true }
                     flexBaseline = baselineBefore
                     linePlacements = try placeLine(size)
                 }
@@ -2398,7 +2484,7 @@ extension CssLayout {
 
     /// Items one below the other, in one column or wrapped into several where the height ends (css-flexbox-1 §9.3);
     /// returns the height the column takes (with the moves to later pages).
-    private func flexColumn(_ items: [FlexItem], _ style: CssStyle, _ left: Double, _ width: Double, _ top: Double, _ height: FlexHeight, _ reverse: Bool) throws -> Double {
+    private func flexColumn(_ items: [FlexItem], _ style: CssStyle, _ left: Double, _ width: Double, _ top: Double, _ height: FlexHeight, _ reverse: Bool, _ growth: Double) throws -> Double {
         if items.isEmpty { return height.definite ?? height.min }
         let gap = Self.rowGap(style, height, width)
         let wrap = style.flexWrap != "nowrap"
@@ -2445,8 +2531,10 @@ extension CssLayout {
 
         // The columns across the width: a single one fills it, several share it by align-content.
         var sizes = [Double](repeating: 0, count: lines.count)
+        // What the content takes at page breaks is not free space: the items share out the rest, and are pushed into it below.
+        let growth = wrap ? 0 : Swift.min(growth, Swift.max(0, main - longest))
         for (index, line) in lines.enumerated() {
-            Self.resolveFlexible(line, main - gaps(line))
+            Self.resolveFlexible(line, main - growth - gaps(line))
             sizes[index] = line.map { $0.cross + $0.edges.horizontal + $0.edges.margins }.max() ?? 0
         }
         let wrapReverse = style.flexWrap == "wrap-reverse"
@@ -2460,7 +2548,7 @@ extension CssLayout {
         var placements: [FlexPlacement] = []
         for (index, line) in lines.enumerated() {
             let (lineLeft, lineWidth) = (left + positions[index], sizes[index])
-            let free = main - line.reduce(0) { $0 + $1.target + $1.extra } - gaps(line)
+            let free = main - growth - line.reduce(0) { $0 + $1.target + $1.extra } - gaps(line)
             let (lead, between, share) = Self.justify(Self.justification(style.justifyContent, row: false, reverse: reverse), line, free) {
                 ($0.style.margin[0].isAuto ? 1 : 0) + ($0.style.margin[2].isAuto ? 1 : 0)
             }
@@ -2473,7 +2561,7 @@ extension CssLayout {
                 let outer = item.target + edges.vertical + marginTop + marginBottom
                 let (marginLeft, marginRight) = Self.crossMargins(Self.crossAlign(item.align, wrapReverse), itemStyle.margin[3].isAuto, itemStyle.margin[1].isAuto,
                                                                   edges.marginLeft, edges.marginRight, lineWidth - item.cross - edges.horizontal - edges.margins)
-                placements.append(FlexPlacement(item: item, x: lineLeft, y: reverse ? top + main - offset - outer : top + offset, contentWidth: item.cross,
+                placements.append(FlexPlacement(item: item, x: lineLeft, y: reverse ? top + main - growth - offset - outer : top + offset, contentWidth: item.cross,
                                                 edges: Self.edges(edges, marginTop: marginTop, marginRight: marginRight, marginBottom: marginBottom, marginLeft: marginLeft),
                                                 fixedHeight: item.target))
                 offset += outer + gap + between
@@ -2496,27 +2584,30 @@ extension CssLayout {
                 var place = placements[index]
                 let (item, edges) = (place.item, place.edges)
                 let autoTop = edges.marginTop - item.edges.marginTop
-                if index > 0 { shift = Swift.max(0, shift - (place.y + autoTop - end - gap)) }
+                if index > 0 { shift -= Swift.min(Swift.max(0, shift - growth), Swift.max(0, place.y + autoTop - end - gap)) }
                 end = place.y + autoTop + item.edges.marginTop + item.target + edges.vertical + item.edges.marginBottom
                 var y = place.y + shift
-                if cellDepth == 0 && index > 0 && !atPageStart(y)
-                    && (item.style.breakBefore == .page || placements[index - 1].item.style.breakAfter == .page) {
+                if forcedBreaks && index > 0 && !atPageStart(y) && (breaks(item.box).before || breaks(placements[index - 1].item.box).after) {
                     shift += nextPageStart(y) - y
                     y = nextPageStart(y)
                 }
                 let outer = item.target + edges.vertical + edges.marginTop + edges.marginBottom
-                if page(y) != endPage(y + outer) {
-                    if (item.box.image != nil || item.style.avoidBreakInside) && fitsNextPage(outer, y) && !atPageStart(y) {
+                let forced = forcedBreaks && breaks(item.box).inside
+                if forced || page(y) != endPage(y + outer) {
+                    if !forced && (item.box.image != nil || item.style.avoidBreakInside) && fitsNextPage(outer, y) && !atPageStart(y) {
                         shift += nextPageStart(y) - y
                         y = nextPageStart(y)
-                    } else if item.box.image == nil && measuring == 0 && flexProbes < Self.maxFlexProbeDepth,
-                              try item.target >= contentHeight(item.box, place.contentWidth, width, item.edges) - Self.epsilon {
+                    } else if item.box.image == nil && measuring == 0,
+                              case let content = try contentHeight(item.box, place.contentWidth, width, item.edges), item.target >= content - Self.epsilon {
                         // An item held below its content (max-height, shrunk) keeps its height; any other grows by what
                         // its content takes beyond its height across the breaks.
-                        let growth = try probe(item.box, place.x, y, place.contentWidth, width, edges, nil) - outer
-                        if growth > Self.epsilon {
-                            shift += growth
-                            place.fixedHeight = (place.fixedHeight ?? 0) + growth
+                        if let height = try probe(item.box, place.x, y, place.contentWidth, width, edges, nil) {
+                            let more = height - outer
+                            item.growth = Swift.max(0, more + item.target - content)
+                            if more > Self.epsilon {
+                                shift += more
+                                place.fixedHeight = (place.fixedHeight ?? 0) + more
+                            }
                         }
                     }
                 }
@@ -2531,7 +2622,7 @@ extension CssLayout {
         // What is still pushed past the column's end makes it longer.
         if !wrap { shift = Swift.max(0, shift - (top + main - end)) }
         try use(endPage(top + main + shift))
-        try layOut(placements, width)
+        try layOut(placements, width, breaks: !wrap)
         return main + shift
     }
 
@@ -2546,10 +2637,11 @@ extension CssLayout {
     }
 
     /// Lays the placed items out in the order of the document (tagged PDF and text order follow it, not `order`).
-    private func layOut(_ placements: [FlexPlacement], _ containingWidth: Double) throws {
+    private func layOut(_ placements: [FlexPlacement], _ containingWidth: Double, breaks: Bool = true) throws {
         guard measuring == 0 else { return }
         for place in placements.sorted(by: { $0.item.index < $1.item.index }) {
-            _ = try layoutOwnBox(place.item.box, place.x, place.y, place.contentWidth, containingWidth, place.edges, fixedHeight: place.fixedHeight)
+            _ = try layoutOwnBox(place.item.box, place.x, place.y, place.contentWidth, containingWidth, place.edges, fixedHeight: place.fixedHeight,
+                                  breaks: breaks && !place.item.unbroken, growth: place.item.growth)
         }
     }
 

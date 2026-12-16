@@ -246,8 +246,9 @@ final class CssBoxBuilder {
         }
         if style.display == .none { return ordinal }
 
-        if blockify && !style.outOfFlow {
-            // A flex item is a block whatever its display, and does not float (css-flexbox-1 §4).
+        if blockify && !style.outOfFlow && name != "br" {
+            // A flex item is a block whatever its display, and does not float (css-flexbox-1 §4). A line break is no item:
+            // it belongs to the text around it, as in browsers.
             if style.display == .inline || style.display == .inlineBlock { style.display = .block }
             style.inlineTable = false
             style.float = "none"

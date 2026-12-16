@@ -420,6 +420,85 @@ final class CssChecks: XCTestCase {
             && Date().timeIntervalSince(start) < 30, "nested containers over pages: \(Date().timeIntervalSince(start))")
     }
 
+    /// After phase 14d (.NET 7952ea0): forced breaks inside flex items and at a container's ends, clipped content without pages.
+    func testBreaksInsideFlexItems() throws {
+        let square = Self.square
+        let red = "background: #f00", green = "background: #0f0"
+        let lines = (1...30).map { "line \($0)" }.joined(separator: "<br>") + "<br>END"
+        let before = "break-before: page", behind = "break-after: page"
+        func squeezed(_ text: String) -> String { String(text.filter { !$0.isWhitespace }) }
+        func order(_ html: String) throws -> [String] { try texts(write("<style>\(square)</style>\(html)").pdf).map(squeezed) }
+        func pages(_ what: String, _ html: String, _ expected: String...) throws { XCTAssertEqual(try order(html), expected.map(squeezed), what) }
+
+        // Text around a line break is one item, on two lines; the element after it is the next.
+        let next = "<div style='width: 20pt; \(red)'></div>"
+        func image(_ html: String) throws -> [UInt8] { try PdfRasterizer.renderPage(write("<style>\(square)</style><div style='display: flex'>\(html)</div>").pdf, pageNumber: 1, options: PdfRasterOptions(resolution: 72)).png }
+        XCTAssertEqual(try image("AA<br>BB\(next)"), try image("<div>AA<br>BB</div>\(next)"), "a line break in a container's text")
+
+        // The container takes over the breaks at its ends; in wrapping and reversed order too. Nothing else moves.
+        try pages("the first item's break-before", "<p>A</p><div style='display: flex; padding: 5pt'><div style='\(before)'>B</div><div>C</div></div><p>D</p>", "A", "B C D")
+        try pages("any item of a single line", "<p>A</p><div style='display: flex'><div>B</div><div style='\(before)'>C</div></div>", "A", "B C")
+        try pages("the last item's break-after", "<p>A</p><div style='display: flex; flex-direction: column'><div>B</div><div style='\(behind)'>C</div></div><p>D</p>", "A B C", "D")
+        try pages("the visual last item's break-after", "<div style='display: flex; flex-direction: column-reverse'><div style='\(behind)'>B</div><div>C</div></div><p>D</p>", "C B", "D")
+        try pages("through a nested container", "<p>A</p><div style='display: flex; flex-direction: column'><div>B</div><div style='display: flex'><div style='\(before)'>C</div></div></div>", "A B", "C")
+
+        // Forced breaks inside an item: it breaks there, beside its neighbour, and what follows comes after it.
+        try pages("a break inside a row item", "<div style='display: flex'><div>A<p style='\(before)'>B</p></div><div>C</div></div><p>D</p>", "A C", "B D")
+        try pages("a break inside a column item", "<div style='display: flex; flex-direction: column'><div><p style='\(behind)'>A</p><p>B</p></div><div>C</div></div><p>D</p>", "A", "B C D")
+        try pages("a break in nested containers", "<div style='display: flex'><div style='display: flex; flex-direction: column'><div><p>A</p><p style='\(before)'>B</p></div><div>C</div></div></div><p>D</p>", "A", "B C D")
+        for direction in ["row", "column"] {
+            let open = String(repeating: "<div style='display: flex; flex-direction: \(direction)'><div>", count: 12), close = String(repeating: "</div></div>", count: 12)
+            try pages("breaks in twelve nested containers (\(direction))", "\(open)<p>A</p><p style='\(before)'>B</p><p style='\(before)'>C</p>\(close)<p>D</p>", "A", "B", "C D")
+        }
+        try pages("a break after an item's last child", "<div style='display: flex; flex-direction: column'><div><p style='\(behind)'>A</p></div><div>B</div></div>", "A", "B")
+        try pages("a break between table rows in an item", "<div style='display: flex'><table><tr><td>A</td></tr><tr style='\(before)'><td>B</td></tr></table></div><p>D</p>", "A", "B D")
+        try pages("no break in a table cell or float in an item", "<div style='display: flex'><div><table><tr><td><p>A</p><p style='\(before)'>B</p></td></tr></table><div style='float: left'><p style='\(before)'>C</p></div></div></div>", "A B C")
+        try pages("a line with a break inside does not move whole", "<style>p { margin: 0 }</style><div style='height: 150pt'></div><div style='display: flex'><div><p>A</p><div style='height: 30pt'></div><p style='\(before)'>B</p></div></div><p>D</p>", "A", "B D")
+
+        // Audit: the rest of a page before a break is no free space to share out in a container stretched over it: its
+        // content starts where it did, and a footer still ends at the bottom, beside a higher neighbour too.
+        let steps = "<div>" + (1...4).map { "<div style='height: 20pt; \(red); \($0 > 1 ? before : "")'>\($0)</div>" }.joined() + "</div>"
+        for (outer, inside) in [("", "justify-content: center"), ("", "justify-content: flex-end"), ("", "flex-direction: column-reverse"), ("", "justify-content: space-around"), ("flex-direction: column", "justify-content: center")] {
+            let nested = try write("<style>\(square)</style><div style='display: flex; \(outer)'><div style='display: flex; flex-direction: column; \(inside)'>\(steps)</div></div><p>D</p>").pdf
+            let found = try texts(nested)
+            XCTAssertTrue(try found.count == 4 && page(nested).isColor(5, 1, 255, 0, 0) && page(nested, 4).isColor(5, 18, 255, 0, 0) && found[3].contains("D"), "breaks in a stretched column (\(outer) \(inside)): \(found.count)")
+        }
+        let footer = "<div style='margin-top: auto; height: 10pt; \(green)'></div>"
+        let high = try write("<style>\(square)</style><div style='display: flex'><div style='display: flex; flex-direction: column; width: 60pt'>\(steps)\(footer)</div><div style='width: 50pt; height: 700pt'></div></div>").pdf
+        XCTAssertTrue(try page(high).isColor(5, 1, 255, 0, 0) && page(high, 4).isColor(5, 98, 0, 255, 0) && page(high, 4).isColor(5, 88, 255, 255, 255), "a footer beside a higher neighbour")
+        let held = try write("<style>\(square)</style><div style='height: 100pt'></div><div style='display: flex; height: 60pt'><div style='display: flex; flex-direction: column; justify-content: center; width: 60pt'>\(steps)</div></div>").pdf
+        XCTAssertTrue(try page(held).isColor(5, 92, 255, 0, 0) && page(held).isColor(5, 80, 255, 255, 255) && page(held, 4).isColor(5, 18, 255, 0, 0), "breaks in a row of definite height")
+
+        // A picture beside an item with a break is not cut: its line moves. A break that falls at a page top changes no alignment.
+        let picture = "<img style='width: 50pt; height: 100pt' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='20'%3E%3Crect width='10' height='20' fill='red'/%3E%3C/svg%3E\">"
+        let beside = try write("<style>\(square)</style><div style='height: 150pt'></div><div style='display: flex'>\(picture)<div>A<p style='\(before)'>B</p></div></div>").pdf
+        XCTAssertTrue(try page(beside, 2).isColor(25, 2, 255, 0, 0) && page(beside, 2).isColor(25, 97, 255, 0, 0) && texts(beside).count == 3, "a picture beside a break")
+        let centred = try write("<style>\(square)</style><div style='display: flex; align-items: center'><div style='height: 100pt; width: 50pt'></div><div><div style='height: 20pt; width: 20pt; \(before); \(red)'></div></div></div>").pdf
+        XCTAssertTrue(try page(centred).isColor(60, 42, 255, 0, 0) && page(centred).isColor(60, 38, 255, 255, 255), "a break at a page top keeps the alignment")
+
+        try pages("wrap-reverse: the first line shown is the last of the document", "<p>A</p><div style='display: flex; flex-wrap: wrap-reverse'><div style='width: 100%; \(before)'>B</div><div style='width: 100%'>C</div></div><p>D</p>", "A C", "B D")
+        try pages("a table's first row has no break before it", "<style>p { margin: 0 }</style><div style='height: 150pt'></div><div style='display: flex'><table><tr style='\(before)'><td>A</td></tr></table><div style='height: 100pt'></div></div><p>D</p>", "", "A D")
+        try pages("a positioned table is not clipped", "<table style='position: relative; overflow: hidden'><tr><td>A<div style='position: absolute; top: 250pt'>B</div></td></tr></table><p>D</p>", "A D", "B")
+        let many = String(repeating: "<div style='display: flex; flex-direction: column'>", count: 5) + String(repeating: "<div><p>A</p><p style='\(before)'>B</p></div>", count: 1100) + String(repeating: "</div>", count: 5)
+        let all = try order(many + "<p>END</p>")
+        XCTAssertTrue(all.count == 1101 && all.last == "BEND", "more items with breaks than trials in nested containers: \(all.count)")
+
+        // Clipped content takes no pages, and links to it still have a target; content that is not clipped keeps its own.
+        let clipped = try order("<div style='height: 50pt; overflow: hidden'>\(lines)<p id='x'>X</p></div><p>D</p><a href='#x'>E</a>")
+        XCTAssertTrue(clipped.count == 1 && clipped[0].contains("D") && clipped[0].contains("E"), "a clipped block: " + clipped.joined(separator: " | "))
+        let tall = "<div style='height: 900pt'></div>"
+        try pages("clipped items", "<div style='display: flex'><div style='height: 50pt; overflow: hidden'>A\(tall)</div></div><p>D</p>", "A D")
+        try pages("a clipped absolute box", "<div style='position: relative; height: 50pt; overflow: hidden'>A<div style='position: absolute'>\(tall)B</div></div><p>D</p>", "A D")
+        try pages("a clipped column item", "<div style='display: flex; flex-direction: column'><div style='max-height: 50pt; overflow: hidden'>A\(tall)</div><div>B</div></div>", "A B")
+        XCTAssertEqual(try order("<div style='overflow: hidden'>A\(tall)</div>").count, 5, "an unclipped block keeps its pages")
+
+        // Hostile input: places that differ between the trial and the final layout on every level.
+        let start = Date()
+        let long = (1...400).map { "l\($0)" }.joined(separator: "<br>")
+        _ = try write(String(repeating: "<div style='display: flex; flex-direction: column; min-height: 300pt; justify-content: center'><div style='display: flex; margin: auto 0'>", count: 40) + "<div>\(long)<p style='\(before)'>B</p></div>")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 30, "nested containers with different places")
+    }
+
     /// Phase 14b: several lines (flex-wrap, align-content), order and baseline alignment, on a 200pt square page.
     func testWrapsFlexLines() throws {
         let square = Self.square
