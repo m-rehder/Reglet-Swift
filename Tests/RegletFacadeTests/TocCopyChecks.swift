@@ -84,7 +84,9 @@ final class TocCopyChecks: XCTestCase {
         let elapsed = Date().timeIntervalSince(started)
         XCTAssertTrue(!blocks.contains { $0 is TableOfContents } && blocks.filter { $0 is Paragraph }.count == 32_000,
                       "the unfinished fields' paragraphs as they are: \(blocks.count)")
-        XCTAssertLessThan(elapsed, 5, "read in linear time: \(elapsed) s")
+        // Linear: 8,000, 16,000 and 32,000 fields take 0.7, 1.4 and 2.8 s on a Mac in a debug build, a shared macOS CI
+        // runner about twice that; scanning forward from every field would take far longer.
+        XCTAssertLessThan(elapsed, 20, "read in linear time: \(elapsed) s")
     }
 
     func testWritesRtfEntriesInsideTheField() throws {
