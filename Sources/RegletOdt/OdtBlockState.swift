@@ -32,14 +32,13 @@ final class OdtBlockState {
         return "List\(listId)"
     }
 
-    /// The id of the last list with the given definition and level, or nil when this is the
-    /// first list of that definition.
-    func lastListId(_ definitionName: String, _ level: Int) -> String? {
-        lastListIds["\(level)\u{0}\(definitionName)"]
-    }
+    /// How many lists are open around the block being written.
+    var listDepth = 0
+
+    /// The id of the last outermost list with the given definition, or nil when this is the first
+    /// list of that definition.
+    func lastListId(_ definitionName: String) -> String? { lastListIds[definitionName] }
 
     /// Remembers the id of a written list, so the next one can continue it.
-    func setLastListId(_ definitionName: String, _ level: Int, _ id: String) {
-        lastListIds["\(level)\u{0}\(definitionName)"] = id
-    }
+    func setLastListId(_ definitionName: String, _ id: String) { lastListIds[definitionName] = id }
 }

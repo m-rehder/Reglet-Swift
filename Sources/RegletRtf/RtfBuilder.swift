@@ -896,6 +896,11 @@ final class RtfBuilder {
                         try self.paragraph(try Self.listStyle(effectiveStyle(of: paragraph), spec, ilvl, hanging: true), paragraph.inlines,
                                            compact: spacing.isCompact(paragraph), marker)
                         marked = true
+                    } else if !marked, let heading = block as? Heading {
+                        let marker = Marker(list: index, level: ilvl, text: counters.next(definition, ilvl, bullet: Self.bulletText(ilvl)), spec: spec)
+                        try self.paragraph(try Self.listStyle(Self.headingStyle(heading.style, heading.level), spec, ilvl, hanging: true), heading.inlines,
+                                           compact: false, marker, outline: heading.level.rawValue - 1)
+                        marked = true
                     } else if let continuation = block as? Paragraph {
                         // Further paragraphs of the item line up with its text.
                         try paragraph(try Self.listStyle(effectiveStyle(of: continuation), spec, ilvl, hanging: false), continuation.inlines,

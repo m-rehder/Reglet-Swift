@@ -456,7 +456,7 @@ enum OdtTemplateWriter {
 
     private static func containsPageBreak(_ block: Block) -> Bool {
         switch block {
-        case is PageBreak: return true
+        case is PageBreak, is ColumnBreak: return true
         case let list as ListBlock:
             return list.items.contains { $0.blocks.contains(where: containsPageBreak) }
         case let table as TableBlock:

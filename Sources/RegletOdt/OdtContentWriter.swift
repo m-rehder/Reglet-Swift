@@ -337,7 +337,7 @@ enum OdtContentWriter {
             if let styleName = key.styleName, !styleName.isEmpty {
                 // The named character style provides the base; the properties below are the
                 // direct formatting of the run.
-                writer.attribute("style", "parent-style-name", OdtNamespaces.style, styleName)
+                writer.attribute("style", "parent-style-name", OdtNamespaces.style, OdtStyleNames.of(styleName))
             }
             writer.startElement("style", "text-properties", OdtNamespaces.style)
 
@@ -467,7 +467,7 @@ enum OdtContentWriter {
             writer.attribute("style", "name", OdtNamespaces.style, name)
             writer.attribute("style", "family", OdtNamespaces.style, "paragraph")
             if let styleName = style.styleName, !styleName.isEmpty {
-                writer.attribute("style", "parent-style-name", OdtNamespaces.style, styleName)
+                writer.attribute("style", "parent-style-name", OdtNamespaces.style, OdtStyleNames.of(styleName))
             }
             if let masterPage = key.breakBefore?.masterPage {
                 writer.attribute("style", "master-page-name", OdtNamespaces.style, masterPage)
@@ -738,9 +738,7 @@ enum OdtContentWriter {
 
     private static func writeColumnBreak(_ writer: XmlWriter) {
         writer.startElement("text", "p", OdtNamespaces.text)
-        writer.startElement("text", "br", OdtNamespaces.text)
-        writer.attribute("text", "type", OdtNamespaces.text, "column")
-        writer.endElement()
+        writer.attribute("text", "style-name", OdtNamespaces.text, "ColumnBreak")
         writer.endElement()
     }
 
@@ -767,8 +765,8 @@ enum OdtContentWriter {
                 guard let name = breaks.tableStyleName(table),
                       let tableBreak = breaks.breakBefore(table) else { continue }
 
-                let columns = table.rows.isEmpty ? 0 : table.rows.map { $0.cells.count }.max() ?? 0
-                let width = try TableLayout.resolveColumnWidths(
+                let columns = TableLayout.logicalColumns(table)
+                let width = try TableLayout.resolveColumnWidthsWithPercent(
                     table, columnCount: columns, availablePoints: available).reduce(0, +)
 
                 writer.startElement("style", "style", OdtNamespaces.style)
@@ -789,16 +787,18 @@ enum OdtContentWriter {
     }
 
     private static func writePageBreakStyleIfNeeded(_ writer: XmlWriter, _ document: PortableDocument) {
-        if !containsPageBreak(document) { return }
-        writePageBreakStyle(writer)
+        if containsPageBreak(document) { writeBreakStyle(writer, "PageBreak", "page") }
+        if document.sections.contains(where: { containsBreak($0.blocks) { $0 is ColumnBreak } }) {
+            writeBreakStyle(writer, "ColumnBreak", "column")
+        }
     }
 
-    private static func writePageBreakStyle(_ writer: XmlWriter) {
+    private static func writeBreakStyle(_ writer: XmlWriter, _ name: String, _ value: String) {
         writer.startElement("style", "style", OdtNamespaces.style)
-        writer.attribute("style", "name", OdtNamespaces.style, "PageBreak")
+        writer.attribute("style", "name", OdtNamespaces.style, name)
         writer.attribute("style", "family", OdtNamespaces.style, "paragraph")
         writer.startElement("style", "paragraph-properties", OdtNamespaces.style)
-        writer.attribute("fo", "break-before", OdtNamespaces.fo, "page")
+        writer.attribute("fo", "break-before", OdtNamespaces.fo, value)
         writer.endElement()
         writer.endElement()
     }
@@ -807,21 +807,16 @@ enum OdtContentWriter {
         document.sections.contains { containsPageBreak($0.blocks) }
     }
 
-    static func containsPageBreak(_ blocks: [Block]) -> Bool {
-        for block in blocks {
+    static func containsPageBreak(_ blocks: [Block]) -> Bool { containsBreak(blocks) { $0 is PageBreak } }
+
+    private static func containsBreak(_ blocks: [Block], _ isBreak: (Block) -> Bool) -> Bool {
+        blocks.contains { block in
             switch block {
-            case is PageBreak:
-                return true
-            case let list as ListBlock where list.items.contains(where: { containsPageBreak($0.blocks) }):
-                return true
-            case let table as TableBlock
-                where table.rows.contains(where: { $0.cells.contains(where: { containsPageBreak($0.blocks) }) }):
-                return true
-            default:
-                break
+            case let list as ListBlock: return list.items.contains { containsBreak($0.blocks, isBreak) }
+            case let table as TableBlock: return table.rows.contains { $0.cells.contains { containsBreak($0.blocks, isBreak) } }
+            default: return isBreak(block)
             }
         }
-        return false
     }
 
     /// A shape or text box (ADR-0022) in a paragraph of its own: the basic draw elements for lines,
@@ -857,13 +852,20 @@ enum OdtContentWriter {
     ) throws {
         writer.startElement("text", "p", OdtNamespaces.text)
         writer.startElement("draw", "g", OdtNamespaces.draw)
-        writer.attribute("text", "anchor-type", OdtNamespaces.text, "as-char")
+        let floating = diagram.wrap != .none
+        if floating { writer.attribute("draw", "style-name", OdtNamespaces.draw, OdtShapes.groupStyleName(diagram)) }
+        writer.attribute("text", "anchor-type", OdtNamespaces.text, floating ? "paragraph" : "as-char")
         if let altText = diagram.altText, !altText.isEmpty {
             let cleaned = try XmlText.clean(altText, xmlBehavior)
             writer.element("svg", "title", OdtNamespaces.svg, cleaned)
             writer.element("svg", "desc", OdtNamespaces.svg, cleaned)
         }
-        for placed in OdtDiagrams.shapes(diagram) {
+        // A draw:g has no position of its own: its members carry the offset of a floating group.
+        let offsetX = diagram.placement.offsetX?.points ?? 0, offsetY = diagram.placement.offsetY?.points ?? 0
+        for member in OdtDiagrams.shapes(diagram) {
+            let placed = floating
+                ? PlacedShape(shape: member.shape, x: try Length(points: member.x.points + offsetX), y: try Length(points: member.y.points + offsetY))
+                : member
             // A box that holds only a field is the control itself (ADR-0051): LibreOffice drops a control inside a text
             // box of a group, but takes a draw:control as a member of the group.
             if placed.shape.kind == .textBox, let content = placed.shape.content, content.count == 1, let field = content[0] as? FormField,
@@ -914,6 +916,9 @@ enum OdtContentWriter {
         if let content = shape.content {
             writer.startElement("draw", "text-box", OdtNamespaces.draw)
             let scope = paragraphStyles.spacing.enterCompact()
+            let listDepth = state.listDepth
+            state.listDepth = 0 // the lists of a box are its own
+            defer { state.listDepth = listDepth }
             for block in content {
                 try writeBlock(writer, block, textStyles, paragraphStyles, images, shape.width.points, xmlBehavior, state)
             }
@@ -1129,24 +1134,34 @@ enum OdtContentWriter {
         _ state: OdtBlockState
     ) throws {
         let scope = paragraphStyles.spacing.enterList(list)
-        let level = try state.numbering.level(list, list.nestingLevel)
+        // The level follows the actual nesting; nestingLevel can increase it, as in the other writers. ODF only knows
+        // nesting, so a list that starts deeper stands in lists with one item each, as LibreOffice writes it.
+        let depth = state.listDepth
+        let target = min(max(list.nestingLevel, depth + 1), max(ListBlock.maxNestingLevel, depth + 1))
+        let level = try state.numbering.level(list, target)
         let definitionName = try state.numbering.definition(list).name
         let listId = state.nextListId()
-        let previousId = state.lastListId(definitionName, list.nestingLevel)
+        let previousId = depth == 0 ? state.lastListId(definitionName) : nil
         writer.startElement("text", "list", OdtNamespaces.text)
         writer.attribute("text", "style-name", OdtNamespaces.text, definitionName)
         writer.attribute("xml", "id", "http://www.w3.org/XML/1998/namespace", listId)
-        state.setLastListId(definitionName, list.nestingLevel, listId)
+        if depth == 0 { state.setLastListId(definitionName, listId) }
 
         // OF-B02: lists that share a definition continue each other. ODF starts a list at the
         // start value of its style unless text:continue-list names the list that is continued.
         // The attribute is meant for top-level lists (the counter domain of a list and its
         // sub-lists), so a nested list never continues a sibling.
-        let continues = list.nestingLevel == 1 && previousId != nil
+        let continues = previousId != nil
         if continues, let previousId {
             writer.attribute("text", "continue-list", OdtNamespaces.text, previousId)
         }
 
+        for _ in 0..<(target - depth - 1) {
+            writer.startElement("text", "list-item", OdtNamespaces.text)
+            writer.startElement("text", "list", OdtNamespaces.text)
+        }
+        state.listDepth = target
+        defer { state.listDepth = depth }
         var firstItem = true
         for item in list.items {
             writer.startElement("text", "list-item", OdtNamespaces.text)
@@ -1162,6 +1177,10 @@ enum OdtContentWriter {
             writer.endElement()
         }
 
+        for _ in 0..<(target - depth - 1) {
+            writer.endElement()
+            writer.endElement()
+        }
         writer.endElement()
         _ = scope
     }
@@ -1251,7 +1270,7 @@ enum OdtContentWriter {
         _ xmlBehavior: InvalidXmlCharacterBehavior
     ) throws {
         writer.startElement("text", "p", OdtNamespaces.text)
-        writer.attribute("text", "style-name", OdtNamespaces.text, styleName)
+        writer.attribute("text", "style-name", OdtNamespaces.text, OdtStyleNames.of(styleName))
         writer.writeString(try XmlText.clean(text, xmlBehavior))
         writer.endElement()
     }
@@ -1288,12 +1307,10 @@ enum OdtContentWriter {
         _ xmlBehavior: InvalidXmlCharacterBehavior,
         _ state: OdtBlockState
     ) throws {
-        let columns = table.rows.isEmpty
-            ? 0
-            : table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max() ?? 0
+        let columns = TableLayout.logicalColumns(table)
         if columns == 0 { return }
 
-        let widths = try TableLayout.resolveColumnWidths(
+        let widths = try TableLayout.resolveColumnWidthsWithPercent(
             table, columnCount: columns, availablePoints: availableWidth)
         var remaining = [Int](repeating: 0, count: columns)
 
@@ -1512,10 +1529,8 @@ enum OdtContentWriter {
         var styleNames = Set<String>()
         for (blocks, available) in groups {
             for table in enumerateTables(blocks) {
-                let columns = table.rows.isEmpty
-                    ? 0
-                    : table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max() ?? 0
-                let resolved = try TableLayout.resolveColumnWidths(
+                let columns = TableLayout.logicalColumns(table)
+                let resolved = try TableLayout.resolveColumnWidthsWithPercent(
                     table, columnCount: columns, availablePoints: available)
                 for width in resolved where styleNames.insert(columnStyleName(width)).inserted {
                     widths.append(width)
@@ -1579,7 +1594,8 @@ enum OdtContentWriter {
             paragraphStyles.cellStyles.write(writer)
         }
         if needsPageBreakStyle {
-            writePageBreakStyle(writer)
+            writeBreakStyle(writer, "PageBreak", "page")
+            writeBreakStyle(writer, "ColumnBreak", "column")
         }
     }
 
@@ -1624,7 +1640,7 @@ enum OdtContentWriter {
             referenceOnly: referenceOnly, forceStyle: forceStyle) {
             writer.attribute("text", "style-name", OdtNamespaces.text, name)
         } else if let styleName = style.styleName, !styleName.isEmpty {
-            writer.attribute("text", "style-name", OdtNamespaces.text, styleName)
+            writer.attribute("text", "style-name", OdtNamespaces.text, OdtStyleNames.of(styleName))
         }
 
         // The paragraph style (automatic or named) carries the run formatting; the spans state
@@ -1793,7 +1809,7 @@ enum OdtContentWriter {
                     }
                 } else {
                     writer.startElement("text", "user-defined", OdtNamespaces.text)
-                    writer.attribute("meta", "name", OdtNamespaces.meta, docProperty.name)
+                    writer.attribute("text", "name", OdtNamespaces.text, docProperty.name)
                 }
                 if let value = paragraphStyles?.fields?.property(docProperty.name) {
                     writer.writeString(try XmlText.clean(value, xmlBehavior))
@@ -1862,7 +1878,7 @@ enum OdtContentWriter {
         if let key = OdtAutomaticStyles.keyOf(textRun, effectiveFontSize: fontSizeForPosition),
            let styleName = textStyles[key] {
             writer.startElement("text", "span", OdtNamespaces.text)
-            writer.attribute("text", "style-name", OdtNamespaces.text, styleName)
+            writer.attribute("text", "style-name", OdtNamespaces.text, OdtStyleNames.of(styleName))
             try writeText(writer, textRun.text, xmlBehavior)
             writer.endElement()
         } else {

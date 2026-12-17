@@ -330,7 +330,7 @@ enum OdtPreservation {
         }
 
         let mediaTypes = readManifestMediaTypes(source)
-        let mediaType = mediaTypes[partName] ?? OdtNamespaces.xmlContentType
+        let mediaType = mediaTypes[partName].flatMap { $0.isEmpty ? nil : $0 } ?? OdtNamespaces.xmlContentType
         var data = try TemplatePackage.readEntry(source, entry)
         if autoHyphenation && partName == "styles.xml" {
             let styles = TemplateXmlElement.from(try TemplatePackage.loadXml(data))
@@ -395,7 +395,7 @@ enum OdtPreservation {
             // Pictures and embedded objects come from the model; a source copy nothing points to any
             // more would keep removed content in the package.
             if isModelPart(name), !referenced.contains(where: { name == $0 || name.hasPrefix($0 + "/") }) { continue }
-            let mediaType = mediaTypes[name] ?? "application/octet-stream"
+            let mediaType = mediaTypes[name].flatMap { $0.isEmpty ? nil : $0 } ?? "application/octet-stream"
             try package.addBinaryPart(
                 name, mediaType: mediaType, content: try TemplatePackage.readEntry(source, entry))
         }

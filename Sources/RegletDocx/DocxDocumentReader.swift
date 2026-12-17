@@ -84,11 +84,16 @@ public enum DocxDocumentReader {
         keepMacros: Bool,
         isCancelled: () -> Bool
     ) throws -> PortableDocument {
-        let metadata = try readMetadata(zip, keepMacros, warnings)
         guard let documentXml = try readXml(zip, DocxConstants.documentPart) else {
             throw RegletError.validation(
                 "The DOCX package contains no word/document.xml.")
         }
+        if documentXml.name.namespace == DocxStrict.wordNamespace {
+            let transitional = try DocxStrict.toTransitional(zip)
+            return try parse(
+                try ZipReader(transitional), warnings, sourcePackage: transitional, keepMacros: keepMacros, isCancelled: isCancelled)
+        }
+        let metadata = try readMetadata(zip, keepMacros, warnings)
         if isCancelled() { throw RegletError.write("The read operation was cancelled.") }
 
         let (numbering, numberingOrder) = try readNumbering(zip)
@@ -105,6 +110,7 @@ public enum DocxDocumentReader {
             relationships: try readRelationships(zip),
             externalRelationships: try readExternalRelationships(zip))
         resources.headingStyles = try readHeadingStyles(zip)
+        resources.defaultFontSize = try DocxStyleReading.readDocumentDefaults(stylesPart).fontSize
         resources.tableStyles = readTableStyles(stylesPart)
         resources.paragraphDefaults = paragraphDefaults
         resources.defaultParagraphStyleId = defaultStyleId(stylesPart, "paragraph", paragraphLinks)
@@ -162,6 +168,9 @@ public enum DocxDocumentReader {
         /// Paragraph style id → heading level 1–6 (from styles.xml).
         var headingStyles: [String: Int] = [:]
         var tableStyles: [String: TableStyle] = [:]
+        var defaultFontSize = DocumentDefaults.default.fontSize
+        /// Whether the content being read stands in a table cell.
+        var inTableCell = false
         /// `w:pPrDefault/w:pPr` without the writer's own defaults.
         var paragraphDefaults: XmlElement?
         /// The id of the default paragraph style (`w:default="1"`, usually Normal): a paragraph without `w:pStyle` has
@@ -1332,7 +1341,7 @@ public enum DocxDocumentReader {
                     }
                 } else if childName == wFldSimple {
                     if let field = fieldFor(child.attribute(w, "instr")) as? Field, !inMappedFieldResult {
-                        let result = child.text
+                        let result = child.allText
                         guard result.count <= ReaderGuard.maxTextLength else {
                             throw RegletError.validation("DOCX: the cached field result exceeds the text limit.")
                         }
@@ -1457,7 +1466,7 @@ public enum DocxDocumentReader {
                         try readDrawing(drawing)
                     }
                 } else if childName == wPict || childName == wObject {
-                    let handled = childName == wObject ? try readEmbeddedObject(child) : false
+                    let handled = childName == wObject ? try readEmbeddedObject(child) : try readVmlTextBox(child)
                     if !handled { warnings.warn(InlineReader.embeddedObjectMessage(child)) }
                 } else if childName.namespace == w, childName.localName == "commentReference",
                           inMappedFieldResult || child.attribute(w, "id").map({ resources.comments[$0] != nil }) == true {
@@ -1550,15 +1559,29 @@ public enum DocxDocumentReader {
                 return parts[index].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
             }
 
+            /// The first argument; in quotation marks it may hold spaces and escaped characters.
+            func firstArgument() -> String? {
+                guard parts.count > 1, parts[1].hasPrefix("\""), let quote = instruction.firstIndex(of: "\"") else { return argument(1) }
+                var result = ""
+                var escaped = false
+                for character in instruction[instruction.index(after: quote)...] {
+                    if !escaped, character == "\"" { break }
+                    if !escaped, character == "\\" { escaped = true; continue }
+                    result.append(character)
+                    escaped = false
+                }
+                return result
+            }
+
             switch first.uppercased() {
             case "PAGE": return PageNumberField()
             case "NUMPAGES": return PageCountField()
             case "DATE", "CREATEDATE", "SAVEDATE": return DateField(format: InlineReader.datePicture(instruction))
             case "DOCPROPERTY":
-                if let property = argument(1) { return try? DocPropertyField(name: property) }
+                if let property = firstArgument() { return try? DocPropertyField(name: property) }
                 return nil
             case "DOCVARIABLE":
-                if let variable = argument(1) { return try? DocVariableField(name: variable) }
+                if let variable = firstArgument() { return try? DocVariableField(name: variable) }
                 return nil
             case "PAGEREF":
                 if let bookmark = argument(1) { return try? PageRefField(bookmarkName: bookmark) }
@@ -1749,7 +1772,7 @@ public enum DocxDocumentReader {
 
         /// The wrap of an anchored image (OF-B06); an inline image does not wrap.
         private func imageWrap(_ anchor: XmlElement?) -> ImageWrap {
-            guard let anchor else { return .none }
+            guard let anchor, !inGroup else { return .none }
             let wp = DocxDocumentReader.wp
             if let square = anchor.firstElement(wp, "wrapSquare") {
                 if let sides = square.attribute("", "wrapText"), sides != "bothSides" {
@@ -1770,12 +1793,17 @@ public enum DocxDocumentReader {
 
         /// Reads a `w:drawing`: media part via the blip relationship, extent in EMU.
         private func readDrawing(_ drawing: XmlElement) throws {
+            if let group = drawing.descendants().first(where: { $0.name == DocxDocumentReader.name(a, "graphicData") })?.elements.first(where: {
+                $0.name == DocxDocumentReader.name(InlineReader.wpg, "wgp") || $0.name == DocxDocumentReader.name(InlineReader.wpc, "wpc")
+            }) {
+                try readGroup(drawing, group)
+                return
+            }
+
             if let graphicData = drawing.descendants().first(where: { $0.name == DocxDocumentReader.name(a, "graphicData") }),
                graphicData.attribute("", "uri") == DocxConstants.wordprocessingShapeNamespace {
                 if let wsp = graphicData.firstElement(InlineReader.wps, "wsp") {
                     try readShape(drawing, wsp)
-                } else {
-                    warnings.warn("DOCX: a shape group or canvas is not mapped when reading.")
                 }
                 return
             }
@@ -1913,7 +1941,262 @@ public enum DocxDocumentReader {
         }
 
         private static let wps = DocxConstants.wordprocessingShapeNamespace
+        private static let wpg = DocxConstants.wordprocessingGroupNamespace
+        private static let wpc = DocxConstants.wordprocessingCanvasNamespace
         private static let mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+        /// The place of a group's coordinates in points, seen from the top left corner of the outermost group.
+        private struct GroupScale {
+            var x = 0.0, y = 0.0, scaleX = 1.0, scaleY = 1.0
+
+            func left(_ value: Double) -> Double { x + value * scaleX }
+            func top(_ value: Double) -> Double { y + value * scaleY }
+
+            /// The scale inside a group at this place whose own coordinates start at `origin` and span `span`.
+            static func inside(
+                left: Double, top: Double, width: Double, height: Double, origin: (x: Double, y: Double), span: (x: Double, y: Double)
+            ) -> GroupScale {
+                let scaleX = span.x > 0 ? width / span.x : 1, scaleY = span.y > 0 ? height / span.y : 1
+                return GroupScale(x: left - origin.x * scaleX, y: top - origin.y * scaleY, scaleX: scaleX, scaleY: scaleY)
+            }
+        }
+
+        private static let maxGroupDepth = 32
+
+        /// Whether the drawing being read is the member of a group: its offsets count from the group, and it has no wrapping.
+        private var inGroup = false
+
+        /// Reads a group (`wpg:wgp`) or canvas (`wpc:wpc`) as a `PositionedArea` that stands in the text flow or floats as
+        /// the group does.
+        private func readGroup(_ drawing: XmlElement, _ group: XmlElement) throws {
+            let extent = drawing.descendants().first { $0.name == DocxDocumentReader.name(wp, "extent") }
+            guard let width = InlineReader.emu(extent?.attribute("", "cx")), let height = InlineReader.emu(extent?.attribute("", "cy")) else {
+                warnings.warn("DOCX: a shape group without a size is not mapped when reading.")
+                return
+            }
+            let anchor = drawing.firstElement(DocxDocumentReader.wp, "anchor")
+            let altText = drawing.descendants().first { $0.name == DocxDocumentReader.name(wp, "docPr") }?.attribute("", "descr")
+            let wrap = imageWrap(anchor)
+            let placement = imagePlacement(anchor)
+            let first = images.count
+            inGroup = true
+            try readGroupMembers(group, GroupScale(scaleX: 1 / 12700, scaleY: 1 / 12700), 0, (width.points, height.points))
+            inGroup = false
+            try finishGroup(first, width, height, wrap, placement, altText)
+        }
+
+        private func readGroupMembers(_ parent: XmlElement, _ outer: GroupScale, _ depth: Int, _ size: (width: Double, height: Double)) throws {
+            func pair(_ element: XmlElement?, _ first: String, _ second: String) -> (x: Double, y: Double) {
+                func number(_ name: String) -> Double { element?.attribute("", name).flatMap { Int64($0) }.map(Double.init) ?? 0 }
+                return (number(first), number(second))
+            }
+            var scale = outer
+            if let xfrm = parent.firstElement(InlineReader.wpg, "grpSpPr")?.firstElement(a, "xfrm") {
+                let offset = pair(xfrm.firstElement(a, "off"), "x", "y")
+                let extent = pair(xfrm.firstElement(a, "ext"), "cx", "cy")
+                let origin = pair(xfrm.firstElement(a, "chOff") ?? xfrm.firstElement(a, "off"), "x", "y")
+                let span = pair(xfrm.firstElement(a, "chExt") ?? xfrm.firstElement(a, "ext"), "cx", "cy")
+                // The outermost group fills the drawing, whatever its own offset says.
+                scale = depth == 0
+                    ? .inside(left: 0, top: 0, width: size.width, height: size.height, origin: origin, span: span)
+                    : .inside(left: outer.left(offset.x), top: outer.top(offset.y), width: extent.x * outer.scaleX,
+                              height: extent.y * outer.scaleY, origin: origin, span: span)
+                if (xfrm.attribute("", "rot") ?? "0") != "0" || InlineReader.isFlipped(xfrm, "flipH") || InlineReader.isFlipped(xfrm, "flipV") {
+                    warnings.warn("DOCX: the rotation or flip of a shape group is not mapped when reading.")
+                }
+            }
+
+            for member in parent.elements {
+                if member.name.namespace == InlineReader.wpg, ["grpSp", "wgp"].contains(member.name.localName) {
+                    if depth < InlineReader.maxGroupDepth {
+                        try readGroupMembers(member, scale, depth + 1, size)
+                    } else {
+                        warnings.warn("DOCX: shape groups nested too deep are not mapped when reading.")
+                    }
+                } else if member.name == DocxDocumentReader.name(InlineReader.wps, "wsp") || member.name.localName == "pic" {
+                    // The member as a floating drawing of its own, read like any other.
+                    let xfrm = member.elements.first { $0.name.localName == "spPr" }?.firstElement(a, "xfrm")
+                    let offset = pair(xfrm?.firstElement(a, "off"), "x", "y")
+                    let extent = pair(xfrm?.firstElement(a, "ext"), "cx", "cy")
+                    try readDrawing(InlineReader.memberDrawing(
+                        member, x: max(0, scale.left(offset.x)), y: max(0, scale.top(offset.y)),
+                        width: extent.x * scale.scaleX, height: extent.y * scale.scaleY))
+                } else if ["graphicFrame", "contentPart"].contains(member.name.localName) {
+                    warnings.warn("DOCX: a chart, ink or other object in a shape group is not mapped when reading.")
+                }
+            }
+        }
+
+        private static func memberDrawing(_ member: XmlElement, x: Double, y: Double, width: Double, height: Double) -> XmlElement {
+            func emu(_ points: Double) -> String {
+                let value = (points * 12700).rounded(.toNearestOrEven)
+                return value.isNaN ? "0" : String(Int64(min(max(value, -1e12), 1e12)))
+            }
+            func element(_ namespace: String, _ name: String, _ attributes: [(String, String)] = [], _ children: [XmlNode] = []) -> XmlElement {
+                let result = XmlElement(
+                    name: DocxDocumentReader.name(namespace, name),
+                    attributes: attributes.map { XmlAttribute(name: DocxDocumentReader.name("", $0.0), value: $0.1) })
+                result.children = children
+                return result
+            }
+            func position(_ name: String, _ points: Double) -> XmlNode {
+                .element(element(wp, name, [], [.element(element(wp, "posOffset", [], [.text(emu(points))]))]))
+            }
+            let graphicData = element(a, "graphicData", [("uri", member.name.namespace)], [.element(member)])
+            return element(DocxConstants.wordprocessingML, "drawing", [], [.element(element(wp, "anchor", [], [
+                position("positionH", x), position("positionV", y),
+                .element(element(wp, "extent", [("cx", emu(width)), ("cy", emu(height))])),
+                .element(element(a, "graphic", [], [.element(graphicData)])),
+            ]))])
+        }
+
+        /// Makes the shapes read for a group, from `first` on, one `PositionedArea`, in which a picture is the content of a
+        /// text box.
+        private func finishGroup(
+            _ first: Int, _ width: Length, _ height: Length, _ wrap: ImageWrap, _ placement: FloatPlacement, _ altText: String?
+        ) throws {
+            let items = try images[first...].compactMap { block -> DrawingShape? in
+                guard let image = block as? ImageBlock else { return block as? DrawingShape }
+                return try DrawingShape(
+                    .textBox, width: image.width ?? width, height: image.height ?? height,
+                    content: [Paragraph(inlines: [InlineImage(image)])], offsetX: image.offsetX, offsetY: image.offsetY)
+            }
+            images.removeSubrange(first...)
+            if items.isEmpty { return }
+            if items.count > PositionedArea.maxItems {
+                warnings.warn("DOCX: only the first \(PositionedArea.maxItems) shapes of a shape group are mapped when reading.")
+            }
+            images.append(try PositionedArea(
+                width: width, height: height, items: Array(items.prefix(PositionedArea.maxItems)), altText: altText, wrap: wrap,
+                horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
+                horizontalAlignment: placement.horizontalAlignment, verticalAlignment: placement.verticalAlignment,
+                offsetX: placement.offsetX, offsetY: placement.offsetY))
+        }
+
+        private static func isFlipped(_ xfrm: XmlElement?, _ name: String) -> Bool {
+            let value = xfrm?.attribute("", name)
+            return value == "1" || value == "true"
+        }
+
+        /// Word does not break the lines of a text box with `wrap="none"`; they run over its edge. The model breaks and
+        /// clips them, so an invisible box is made wide enough for its longest paragraph, to the side its alignment leaves.
+        // shortcut: the width is estimated (0.75 em a character, a full em for East Asian text); measure it when a wide font loses text.
+        private func fitUnwrapped(_ blocks: [Block], _ width: Length, _ placement: FloatPlacement) -> (Length, FloatPlacement) {
+            var needed = 0.0
+            var alignment = TextAlignment.left
+            for case let paragraph as Paragraph in blocks {
+                let text = paragraph.inlines.reduce(0.0) { sum, inline in
+                    guard let run = inline as? TextRun else { return sum }
+                    let size = (run.fontSize ?? paragraph.style.fontSize ?? resources.defaultFontSize).points
+                    return sum + size * run.text.utf16.reduce(0.0) { $0 + ($1 >= 0x1100 ? 1 : 0.75) }
+                }
+                if text > needed { (needed, alignment) = (text, paragraph.style.alignment ?? .left) }
+            }
+            let left = placement.offsetX?.points ?? 0
+            let extra = min(needed, 2000) - width.points
+            guard extra > 0 else { return (width, placement) }
+            var shift = alignment == .center ? extra / 2 : alignment == .right ? extra : 0
+            // A member of a group cannot start left of it.
+            if inGroup { shift = min(shift, max(0, left)) }
+            let grown = alignment == .center ? 2 * shift : alignment == .right ? shift : extra
+            guard let wider = try? Length(points: width.points + grown), let moved = try? Length(points: left - shift) else { return (width, placement) }
+            var result = placement
+            result.offsetX = moved
+            return (wider, result)
+        }
+
+        private func readTextBoxContent(_ content: XmlElement) throws -> [Block] {
+            let collector = BlockCollector()
+            for child in content.elements {
+                try DocxDocumentReader.parseBodyElement(child, collector, [:], resources, warnings)
+            }
+            let all = collector.toList()
+            let kept = all.filter { $0 is Paragraph || $0 is Heading }
+            if kept.count != all.count {
+                warnings.warn("DOCX: a text box holds only paragraphs when read; other content in it is not mapped.")
+            }
+            return kept
+        }
+
+        /// Reads a text box as Word 2007 and older write it (VML: a shape in `w:pict` with `v:textbox`): its size, position,
+        /// wrapping, fill and outline, and the text boxes of a group. False for any other picture.
+        private func readVmlTextBox(_ pict: XmlElement) throws -> Bool {
+            let vml = DocxVml.namespace
+            if let group = pict.firstElement(vml, "group") { return try readVmlGroup(group) }
+            let shapes = pict.elements.filter { $0.firstElement(vml, "textbox")?.firstElement(w, "txbxContent") != nil }
+            guard shapes.count == 1 else { return false }
+            return try readVmlShape(shapes[0], DocxVml.style(shapes[0]))
+        }
+
+        private func readVmlShape(_ shape: XmlElement, _ style: [String: String]) throws -> Bool {
+            guard let content = shape.firstElement(DocxVml.namespace, "textbox")?.firstElement(w, "txbxContent"),
+                  let width = DocxVml.length(style["width"]), width > 0, let height = DocxVml.length(style["height"]), height > 0 else {
+                return false
+            }
+            let placement = DocxVml.placement(shape, style, inTableCell: resources.inTableCell)
+            let fill = DocxVml.isOff(shape.attribute("", "filled"))
+                ? (color: nil, ok: true) : DocxVml.color(shape.attribute("", "fillcolor") ?? "white")
+            let outline = DocxVml.isOff(shape.attribute("", "stroked"))
+                ? (color: nil, ok: true) : DocxVml.color(shape.attribute("", "strokecolor") ?? "black")
+            if !fill.ok || !outline.ok {
+                warnings.warn("DOCX: a shape color that is not a plain RGB value is not mapped when reading.")
+            }
+            let blocks = try readTextBoxContent(content)
+            let weight = DocxVml.length(shape.attribute("", "strokeweight")) ?? 0
+            do {
+                images.append(try DrawingShape(
+                    .textBox, width: Length(points: width), height: Length(points: height), content: blocks,
+                    fill: fill.color, outline: outline.color, outlineWidth: Length(points: weight > 0 ? weight : 0.75),
+                    wrap: inGroup ? .none : DocxVml.wrap(shape, style),
+                    offsetX: placement.offsetX, offsetY: placement.offsetY,
+                    horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
+                    horizontalAlignment: placement.horizontalAlignment, verticalAlignment: placement.verticalAlignment,
+                    altText: shape.attribute("", "alt")))
+                return true
+            } catch is RegletError {
+                return false
+            }
+        }
+
+        /// Reads the text boxes of a VML group, placed as `readGroup` does; other members are reported. False without any.
+        private func readVmlGroup(_ group: XmlElement) throws -> Bool {
+            let style = DocxVml.style(group)
+            guard let width = DocxVml.length(style["width"]), width > 0, let height = DocxVml.length(style["height"]), height > 0 else { return false }
+            let first = images.count
+            inGroup = true
+            try readVmlMembers(group, InlineReader.vmlScale(group, 0, 0, width, height), 0)
+            inGroup = false
+            if images.count == first { return false }
+            try finishGroup(
+                first, Length(points: width), Length(points: height), DocxVml.wrap(group, style),
+                DocxVml.placement(group, style, inTableCell: resources.inTableCell), group.attribute("", "alt"))
+            return true
+        }
+
+        private static func vmlScale(_ element: XmlElement, _ left: Double, _ top: Double, _ width: Double, _ height: Double) -> GroupScale {
+            .inside(left: left, top: top, width: width, height: height,
+                    origin: DocxVml.pair(element.attribute("", "coordorigin"), missing: 0),
+                    span: DocxVml.pair(element.attribute("", "coordsize"), missing: 1000))
+        }
+
+        private func readVmlMembers(_ parent: XmlElement, _ scale: GroupScale, _ depth: Int) throws {
+            for member in parent.elements where member.name.namespace == DocxVml.namespace && member.name.localName != "shapetype" {
+                let place = DocxVml.style(member)
+                let left = scale.left(DocxVml.number(place["left"])), top = scale.top(DocxVml.number(place["top"]))
+                let width = DocxVml.number(place["width"]) * scale.scaleX, height = DocxVml.number(place["height"]) * scale.scaleY
+                if member.name.localName == "group", depth < InlineReader.maxGroupDepth {
+                    try readVmlMembers(member, InlineReader.vmlScale(member, left, top, width, height), depth + 1)
+                    continue
+                }
+                let style = [
+                    "position": "absolute", "margin-left": "\(max(0, left))pt", "margin-top": "\(max(0, top))pt",
+                    "width": "\(width)pt", "height": "\(height)pt",
+                ]
+                if try !readVmlShape(member, style) {
+                    warnings.warn("DOCX: a shape without text in a VML group is not mapped when reading.")
+                }
+            }
+        }
 
         /// Reads a shape or text box (`wps:wsp`, ADR-0022): preset geometries and custom paths with a
         /// solid fill and outline. Anything else is reported and left out.
@@ -1940,28 +2223,21 @@ public enum DocxDocumentReader {
                 default: kind = nil
                 }
             }
-            guard let kind, let width, let height else {
+            // A line of the model falls to the right; flipped in one direction it rises.
+            let xfrm = spPr?.firstElement(a, "xfrm")
+            let rising = kind == .line && InlineReader.isFlipped(xfrm, "flipH") != InlineReader.isFlipped(xfrm, "flipV")
+                && (width?.points ?? 0) > 0 && (height?.points ?? 0) > 0
+            guard let kind = rising ? .freeform : kind, var width, let height else {
                 warnings.warn("DOCX: the shape geometry '\(preset ?? "custom")' is not mapped when reading.")
                 return
             }
 
-            var blocks: [Block]?
-            if let content {
-                let collector = BlockCollector()
-                for child in content.elements {
-                    try DocxDocumentReader.parseBodyElement(child, collector, [:], resources, warnings)
-                }
-                let all = collector.toList()
-                let kept = all.filter { $0 is Paragraph || $0 is Heading }
-                if kept.count != all.count {
-                    warnings.warn("DOCX: a text box holds only paragraphs when read; other content in it is not mapped.")
-                }
-                blocks = kept
-            }
+            let blocks = try content.map(readTextBoxContent)
 
             var steps: [ShapePathStep]?
             if kind == .freeform {
-                steps = InlineReader.readPath(custom!, width, height)
+                steps = custom.map { InlineReader.readPath($0, width, height) }
+                    ?? [ShapePathStep(.moveTo, x: .zero, y: height), ShapePathStep(.lineTo, x: width, y: .zero)]
                 if steps == nil {
                     warnings.warn("DOCX: a custom shape path is not mapped when reading.")
                     return
@@ -1995,7 +2271,11 @@ public enum DocxDocumentReader {
                 .flatMap { try? Length(points: Double($0) / 12700.0) }
             let rotation = spPr?.firstElement(a, "xfrm")?.attribute("", "rot").flatMap { Int64($0) }.map { Double($0) / 60000.0 } ?? 0
             let docPr = drawing.descendants().first { $0.name == DocxDocumentReader.name(wp, "docPr") }
-            let placement = imagePlacement(anchor)
+            var placement = imagePlacement(anchor)
+            if let blocks, fill == nil, outline == nil, rotation == 0, placement.offsetX != nil,
+               wsp.firstElement(wps, "bodyPr")?.attribute("", "wrap") == "none" {
+                (width, placement) = fitUnwrapped(blocks, width, placement)
+            }
             do {
                 images.append(try DrawingShape(
                     kind, width: width, height: height, content: blocks, path: steps,
@@ -2063,7 +2343,7 @@ public enum DocxDocumentReader {
                 default: break
                 }
             }
-            let hex = channels.map { String(format: "%02X", Int(min(max($0, 0), 255).rounded())) }.joined()
+            let hex = channels.map { String(format: "%02X", Int(min(max($0, 0), 255).rounded(.toNearestOrEven))) }.joined()
             return ((try? Color(hex: hex)), true)
         }
 
@@ -2220,24 +2500,28 @@ public enum DocxDocumentReader {
             return try Length(points: twips / 20.0)
         }
 
-        let rowElements = tbl.elements(w, "tr")
+        let rowElements = tableChildren(tbl, "tr")
         // What a cell gets from the table when it has no margins of its own.
         let tableStyle = styleId.flatMap { resources.tableStyles[$0] }
         let tablePadding = (
             horizontal: horizontalPadding ?? tableStyle?.cellPadding ?? Typography.tableCellPaddingHorizontal,
             vertical: verticalPadding ?? tableStyle?.cellPadding ?? Typography.tableCellPaddingVertical)
         // Every cell width "auto" outside a fixed layout: Word sizes the columns by their content, the grid is an estimate.
-        let cellWidths = rowElements.flatMap { $0.elements(w, "tc") }.map { $0.firstElement(w, "tcPr")?.firstElement(w, "tcW") }
+        let cellWidths = rowElements.flatMap { tableChildren($0, "tc") }.map { $0.firstElement(w, "tcPr")?.firstElement(w, "tcW") }
         let autoFit = !fixedLayout && widthPercent == nil && !cellWidths.isEmpty
             && cellWidths.allSatisfy { $0?.attribute(w, "type") == "auto" }
         if autoFit { columnWidths = [] }
         let parsedRows = try rowElements.map { try readTableCells($0, numbering, resources, warnings) }
         var rows: [TableRow] = []
+        var covered: [Int: Int] = [:] // grid column of a merged cell: the first row below it
         for (rowIndex, tr) in rowElements.enumerated() {
             var cells: [TableCell] = []
-            for parsed in parsedRows[rowIndex] where parsed.verticalMerge != .continue {
-                // A continued cell is covered by the row span of the cell above.
-                let rowSpan = parsed.verticalMerge == .restart ? min(countRowSpan(parsedRows, rowIndex, parsed.gridStart), TableCell.maxSpan) : 1
+            for parsed in parsedRows[rowIndex] {
+                // A continued cell is covered by the row span of the cell above; without one to continue it starts the
+                // merge itself, as in Word.
+                if parsed.verticalMerge == .continue, (covered[parsed.gridStart] ?? 0) > rowIndex { continue }
+                let rowSpan = parsed.verticalMerge == .none ? 1 : min(countRowSpan(parsedRows, rowIndex, parsed.gridStart), TableCell.maxSpan)
+                covered[parsed.gridStart] = rowIndex + rowSpan
                 let cell = parsed.cell
                 // A side equal to what the table gives is left to the table, so a table whose writer repeats its padding
                 // on every cell reads back as it was; equal axes become `padding`.
@@ -2255,6 +2539,16 @@ public enum DocxDocumentReader {
             rows.append(try TableRow(cells: cells, isHeader: height.isHeader, height: height.height, heightRule: height.rule, keepTogether: keep))
         }
 
+        // The writers take a width for every column: grid columns no cell reaches are left out, and columns missing in the
+        // grid get the average width (a partial set wider than the page could not be laid out).
+        if !columnWidths.isEmpty {
+            let columns = TableLayout.logicalColumns(try TableBlock(rows: rows))
+            if columnWidths.count != columns {
+                let average = try Length(points: columnWidths.reduce(0) { $0 + $1.points } / Double(columnWidths.count))
+                columnWidths = columnWidths.prefix(columns) + Array(repeating: average, count: max(0, columns - columnWidths.count))
+            }
+        }
+
         return try TableBlock(
             rows: rows, columnWidths: columnWidths.isEmpty ? nil : columnWidths, border: border,
             cellPadding: uniformPadding ? horizontalPadding : nil, widthPercent: widthPercent,
@@ -2270,7 +2564,7 @@ public enum DocxDocumentReader {
     private static func readColumnPercents(_ firstRow: XmlElement?, _ columns: Int) -> [Double]? {
         guard let firstRow, columns > 0 else { return nil }
         var percents: [Double] = []
-        for tc in firstRow.elements(w, "tc") {
+        for tc in tableChildren(firstRow, "tc") {
             let tcPr = tc.firstElement(w, "tcPr")
             guard tcPr?.firstElement(w, "gridSpan") == nil, let width = tcPr?.firstElement(w, "tcW"),
                   width.attribute(w, "type") == "pct",
@@ -2328,6 +2622,15 @@ public enum DocxDocumentReader {
         return (height, rule, isHeader)
     }
 
+    /// The rows of a table or the cells of a row, also those inside content controls and custom XML.
+    private static func tableChildren(_ parent: XmlElement, _ localName: String) -> [XmlElement] {
+        parent.elements.flatMap { child -> [XmlElement] in
+            if child.name == name(w, localName) { return [child] }
+            if child.name == wSdt { return child.elements(w, "sdtContent").flatMap { tableChildren($0, localName) } }
+            return child.name == wCustomXml ? tableChildren(child, localName) : []
+        }
+    }
+
     /// The vertical merge of a cell (the row span).
     private enum VerticalMerge { case none, restart, `continue` }
 
@@ -2358,7 +2661,9 @@ public enum DocxDocumentReader {
     ) throws -> [ParsedCell] {
         var cells: [ParsedCell] = []
         var column = 0
-        for tc in tr.elements(w, "tc") {
+        var resources = resources
+        resources.inTableCell = true
+        for tc in tableChildren(tr, "tc") {
             let cellBlocks = BlockCollector()
             for cellChild in tc.elements where !isClosingParagraph(cellChild, in: tc) {
                 try parseBodyElement(cellChild, cellBlocks, numbering, resources, warnings)
@@ -2632,8 +2937,10 @@ public enum DocxDocumentReader {
 
         let titlePage = sectPr.firstElement(w, "titlePg").map(DocxStyleReading.isOn) ?? false
         return SectionProps(
-            pageSize: try! PageSize(
-                width: Length(points: width), height: Length(points: height)),
+            // Word states the page as it lies; the model turns pageSize for landscape.
+            pageSize: try! orient == "landscape"
+                ? PageSize(width: Length(points: height), height: Length(points: width))
+                : PageSize(width: Length(points: width), height: Length(points: height)),
             margins: margin,
             orientation: orient == "landscape" ? .landscape : .portrait,
             headerReference: bandReference(sectPr, "headerReference", "default"),

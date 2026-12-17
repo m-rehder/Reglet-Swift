@@ -6,7 +6,7 @@ LibreOffice Calc (ODS), validates these files and fills existing PDF forms. Opti
 a browser prints it (`RegletCss`), draw PDF pages and documents as **PNG images** and write **XPS** (`RegletImaging`) —
 all using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.16.1. The .NET
+This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.17.0. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -87,7 +87,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDo
 `RegletMarkdown`, `RegletRtf`, `RegletDoc` (Word 97–2003 read), `RegletHyphenation`, `RegletImaging` (PDF pages and documents as images, documents as XPS), `RegletCss` (HTML to PDF with a CSS layout), and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.16.1")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.17.0")
 ```
 
 ## Five-minute example
@@ -204,7 +204,7 @@ from `MergeDataSource.fromCsvFile`, `fromJsonFile`, `fromXmlFile(_:rowElement:)`
   template's unknown parts survive a write.
 - **No pixel-identical** rendering between Word, LibreOffice and PDF.
 - **PDF:** no page breaks or notes in headers/footers (they are reported); images as PNG,
-  grayscale/RGB JPEG (CMYK JPEG is refused) and SVG (a documented subset).
+  grayscale/RGB/CMYK JPEG (no CMYK in PDF/A) and SVG (a documented subset).
 - **DOCX and ODT:** no page breaks in headers/footers.
 - Details and the exact state per feature: the [feature matrix](https://github.com/m-rehder/Reglet/blob/main/docs/feature-matrix.md)
   of the .NET library, where each feature also notes its Swift port.

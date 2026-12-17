@@ -26,6 +26,7 @@ enum DocxConstants {
     static let markupCompatibilityNamespace = "http://schemas.openxmlformats.org/markup-compatibility/2006"
     static let word2010Namespace = "http://schemas.microsoft.com/office/word/2010/wordml"
     static let wordprocessingGroupNamespace = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+    static let wordprocessingCanvasNamespace = "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas"
 
     /// Declares the Word 2010 extension namespaces a story part may use (w14 attributes and check boxes,
     /// wps shapes, wpg groups) at its root and marks them ignorable (ECMA-376 part 3), so readers that do

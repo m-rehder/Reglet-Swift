@@ -386,7 +386,7 @@ enum DocxStyleReading {
             let alignment: TextAlignment
             switch jc {
             case "center": alignment = .center
-            case "right": alignment = .right
+            case "right", "end": alignment = .right
             case "both": alignment = .justify
             default: alignment = .left
             }
@@ -487,7 +487,7 @@ enum DocxStyleReading {
             guard let position = tryPoints(tab.attribute(w, "pos")), position >= 0 else { continue }
             let alignment: TabStopAlignment
             switch value {
-            case "right": alignment = .right
+            case "right", "end": alignment = .right
             case "center": alignment = .center
             case "decimal": alignment = .decimal
             default: alignment = .left

@@ -35,10 +35,11 @@ enum OdtStylesWriter {
             if let spaceBefore = paragraphDefaults.spaceBefore {
                 writer.attribute("fo", "margin-top", OdtNamespaces.fo, OdtFormat.points(spaceBefore))
             }
-            OdtContentWriter.writeParagraphFormat(writer, paragraphDefaults)
             // On unless switched off, as in Word; LibreOffice takes missing fo:widows/fo:orphans as none.
             if paragraphDefaults.widowControl == nil { OdtContentWriter.writeWidowControl(writer, true) }
             if autoHyphenation { writer.attribute("fo", "hyphenate", OdtNamespaces.fo, "true") }
+            // (last: it may write child elements, after which no attribute can follow)
+            OdtContentWriter.writeParagraphFormat(writer, paragraphDefaults)
             writer.endElement()
             writer.startElement("style", "text-properties", OdtNamespaces.style)
             writer.attribute(
@@ -119,7 +120,7 @@ enum OdtStylesWriter {
         for style in styles {
             guard let styleName = style.styleName, !styleName.isEmpty else { continue }
             writer.startElement("style", "style", OdtNamespaces.style)
-            writer.attribute("style", "name", OdtNamespaces.style, styleName)
+            OdtStyleNames.write(writer, styleName)
             writer.attribute("style", "family", OdtNamespaces.style, "paragraph")
             writer.startElement("style", "paragraph-properties", OdtNamespaces.style)
             OdtContentWriter.writeNullableLengthIfDifferent(writer, "margin-top", style.spaceBefore, nil)
@@ -143,7 +144,7 @@ enum OdtStylesWriter {
     ) {
         for style in styles {
             writer.startElement("style", "style", OdtNamespaces.style)
-            writer.attribute("style", "name", OdtNamespaces.style, style.name)
+            OdtStyleNames.write(writer, style.name)
             writer.attribute("style", "family", OdtNamespaces.style, "text")
             writer.startElement("style", "text-properties", OdtNamespaces.style)
             writeTextProperties(writer, RunFormat.of(style), defaultFontSize: defaultFontSize)
@@ -359,6 +360,15 @@ enum OdtStylesWriter {
         writer.endElement()
     }
 
+    /// The general header or footer of a section that has none: hidden, with the paragraph LibreOffice needs to keep the others.
+    private static func writeHiddenBand(_ writer: XmlWriter, _ localName: String) {
+        writer.startElement("style", localName, OdtNamespaces.style)
+        writer.attribute("style", "display", OdtNamespaces.style, "false")
+        writer.startElement("text", "p", OdtNamespaces.text)
+        writer.endElement()
+        writer.endElement()
+    }
+
     private static func writeMasterPage(
         _ writer: XmlWriter,
         _ index: Int,
@@ -372,8 +382,11 @@ enum OdtStylesWriter {
         writer.attribute("style", "name", OdtNamespaces.style, OdtSectionNames.masterPage(index))
         writer.attribute("style", "page-layout-name", OdtNamespaces.style, OdtSectionNames.pageLayout(index))
 
+        // The bands of the first and the left pages are only allowed after the general one; LibreOffice drops them without it.
         if let header = section.header {
             try OdtContentWriter.writeBand(writer, "header", header, section, bandStyles, images, xmlBehavior, state)
+        } else if section.evenHeader != nil || section.firstHeader != nil {
+            writeHiddenBand(writer, "header")
         }
         if let header = section.evenHeader {
             try OdtContentWriter.writeBand(writer, "header-left", header, section, bandStyles, images, xmlBehavior, state)
@@ -383,6 +396,8 @@ enum OdtStylesWriter {
         }
         if let footer = section.footer {
             try OdtContentWriter.writeBand(writer, "footer", footer, section, bandStyles, images, xmlBehavior, state)
+        } else if section.evenFooter != nil || section.firstFooter != nil {
+            writeHiddenBand(writer, "footer")
         }
         if let footer = section.evenFooter {
             try OdtContentWriter.writeBand(writer, "footer-left", footer, section, bandStyles, images, xmlBehavior, state)

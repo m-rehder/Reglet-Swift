@@ -227,6 +227,7 @@ final class PdfBlockRenderer {
             try renderChart(chart)
         case let group as ShapeGroup:
             try renderShapeGroup(group)
+            try renderAnchorParagraph(group.wrap, indent, listLevel, next)
         case let equation as Equation:
             try renderEquation(equation)
         case let figures as TableOfFigures:

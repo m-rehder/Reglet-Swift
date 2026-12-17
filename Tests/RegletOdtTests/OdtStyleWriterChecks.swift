@@ -75,7 +75,7 @@ final class OdtStyleWriterChecks: XCTestCase {
             styleName: "Heading1", spaceBefore: try Length(points: 0), spaceAfter: try Length(points: 0)))
         let (content, styles) = try write(try PortableDocument(
             DocumentMetadata(), sections: [try Section(blocks: [heading])], defaults: defaults))
-        XCTAssertTrue(styles.contains("fo:margin-bottom=\"4pt\" fo:text-align=\"justify\""), styles)
+        XCTAssertTrue(styles.contains("fo:margin-bottom=\"4pt\" fo:widows=\"2\" fo:orphans=\"2\" fo:text-align=\"justify\""), styles)
         XCTAssertTrue(styles.contains("fo:color=\"#202020\""))
         XCTAssertTrue(content.contains("fo:margin-top=\"0pt\" fo:margin-bottom=\"0pt\""), content)
     }

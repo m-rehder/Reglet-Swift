@@ -103,7 +103,7 @@ public enum TextDocumentWriter {
                         depth = parent
                     case let table as TableBlock:
                         for row in table.rows {
-                            text += prefix + (try row.cells.map { try cell($0, report) }.joined(separator: "\t")) + "\n"
+                            text += prefix + (try row.cells.map(cell).joined(separator: "\t")) + "\n"
                         }
                     case is PageBreak:
                         text += "\u{0C}"
@@ -111,10 +111,29 @@ public enum TextDocumentWriter {
                         break
                     case is ImageBlock:
                         try report("an image")
+                    case let field as FormField where field.kind == .text || field.kind == .dropDown:
+                        if let value = field.value, !value.isEmpty { text += prefix + lineFeeds(value) + "\n" }
+                    case let shape as DrawingShape where shape.content != nil:
+                        try blocks(shape.content ?? [], continuation(prefix))
+                    case let group as ShapeGroup:
+                        try blocks(group.shapes.map(\.shape), continuation(prefix))
+                    case let contents as TableOfContents where contents.entries != nil:
+                        if let title = contents.title, !title.isEmpty { text += prefix + title + "\n" }
+                        try blocks(contents.entries ?? [], continuation(prefix))
                     default:
                         try report(String(describing: type(of: block)))
                     }
                 }
+            }
+            // A cell is one line: its paragraphs, lists, nested tables and boxes one after the other.
+            func cell(_ cell: TableCell) throws -> String {
+                let outer = text
+                text = ""
+                try blocks(cell.blocks, "")
+                let lines = text.replacingOccurrences(of: "\t", with: " ").unicodeScalars
+                    .split { $0 == "\n" || $0 == "\u{0C}" }.map { String($0) }
+                text = outer
+                return lines.joined(separator: " ")
             }
             for section in document.sections { try blocks(section.blocks, "") }
             return Array(text.utf8)
@@ -143,20 +162,8 @@ public enum TextDocumentWriter {
         String(repeating: "\t", count: prefix.filter { $0 == "\t" }.count)
     }
 
-    private static func cell(_ cell: TableCell, _ report: (String) throws -> Void) throws -> String {
-        var parts: [String] = []
-        for block in cell.blocks {
-            let text: String
-            switch block {
-            case let paragraph as Paragraph: text = try inlines(paragraph.inlines, report)
-            case let heading as Heading: text = try inlines(heading.inlines, report)
-            default:
-                try report("a list, table or image in a table cell")
-                text = ""
-            }
-            if !text.isEmpty { parts.append(text) }
-        }
-        return parts.joined(separator: " ").replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ")
+    private static func lineFeeds(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
     private static func inlines(_ list: [Inline], _ report: (String) throws -> Void) throws -> String {
@@ -165,6 +172,8 @@ public enum TextDocumentWriter {
             switch inline {
             case let run as TextRun: text += run.text.replacingOccurrences(of: "\r\n", with: "\n")
             case let link as Hyperlink: text += try inlines(link.inlines, report)
+            case let field as Field where field.result != nil: text += lineFeeds(field.result ?? "")
+            case is AlignmentTab: text += "\t"
             case is Bookmark, is BookmarkEnd: break
             case is InlineImage: try report("an image")
             default: try report(String(describing: type(of: inline)))

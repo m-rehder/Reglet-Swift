@@ -32,6 +32,7 @@ enum DocxPackageBuilder {
         let relationshipId: String
         let content: HeaderFooter
         let imageRelationships: [ObjectIdentifier: String]
+        let hyperlinkRelationships: [String: String]
     }
 
     static func build(
@@ -134,6 +135,9 @@ enum DocxPackageBuilder {
             nextRelationshipIndex += 1
         }
 
+        let footnoteTargets = try registerNoteTargets(package, DocxConstants.footnotesPart, context.footnoteList, media)
+        let endnoteTargets = try registerNoteTargets(package, DocxConstants.endnotesPart, context.endnoteList, media)
+
         let revisionInfo = RevisionScan.collect(document)
         DocxRevisions.prepare(context, revisionInfo)
         if revisionInfo.elsewhere > 0 {
@@ -192,18 +196,23 @@ enum DocxPackageBuilder {
                 try writeHeaderFooter(
                     writer, entry.resource.content, isHeader: entry.key.band.isHeader,
                     availableWidth: contentWidthTwips(section),
-                    imageRelationships: entry.resource.imageRelationships, context)
+                    imageRelationships: entry.resource.imageRelationships,
+                    hyperlinkRelationships: entry.resource.hyperlinkRelationships, context)
             }
         }
 
         if context.hasFootnotes {
             try package.writeXmlPart(DocxConstants.footnotesPart) { writer in
+                (context.hyperlinkRelationships, context.imageRelationships) = footnoteTargets
+                defer { (context.hyperlinkRelationships, context.imageRelationships) = (hyperlinks, bodyImages) }
                 try DocxContentWriter.writeNotes(
                     writer, context.footnoteList, isEndnote: false, context)
             }
         }
         if context.hasEndnotes {
             try package.writeXmlPart(DocxConstants.endnotesPart) { writer in
+                (context.hyperlinkRelationships, context.imageRelationships) = endnoteTargets
+                defer { (context.hyperlinkRelationships, context.imageRelationships) = (hyperlinks, bodyImages) }
                 try DocxContentWriter.writeNotes(
                     writer, context.endnoteList, isEndnote: true, context)
             }
@@ -534,6 +543,7 @@ enum DocxPackageBuilder {
         isHeader: Bool,
         availableWidth: Int64,
         imageRelationships: [ObjectIdentifier: String],
+        hyperlinkRelationships: [String: String],
         _ context: DocxWriteContext
     ) throws {
         writer.startElement("w", isHeader ? "hdr" : "ftr", DocxConstants.wordprocessingML)
@@ -546,7 +556,7 @@ enum DocxPackageBuilder {
         let bodyHyperlinks = context.hyperlinkRelationships
         context.bandName = isHeader ? "header" : "footer"
         context.imageRelationships = imageRelationships
-        context.hyperlinkRelationships = [:]
+        context.hyperlinkRelationships = hyperlinkRelationships
         let scope = context.spacing.enterCompact()
         for block in content.blocks {
             try DocxContentWriter.writeBlock(
@@ -765,20 +775,17 @@ enum DocxPackageBuilder {
                 elementName == "header"
                     ? DocxConstants.headerRelationship : DocxConstants.footerRelationship,
                 "\(elementName)\(index).xml"))
+        // The part has relationships of its own, with IDs from rId1.
+        var bandRelationshipIndex = 1
+        let images = try registerImageRelationships(
+            package, partName, DocxContentWriter.enumerateImages(content.blocks), media, &bandRelationshipIndex)
+        let hyperlinks = try registerHyperlinkRelationships(
+            package, partName, DocxContentWriter.enumerateHyperlinks(content.blocks), &bandRelationshipIndex)
         resources.append((
             key: BandKey(sectionIndex: sectionIndex, band: band),
             resource: HeaderFooterResource(
                 partName: partName, relationshipId: relationshipId, content: content,
-                imageRelationships: try registerBandImages(package, partName, content, media))))
-    }
-
-    /// Image relationships of a header/footer (own .rels, IDs from rId1).
-    private static func registerBandImages(
-        _ package: OpcPackageWriter, _ partName: String, _ band: HeaderFooter, _ media: MediaRegistry
-    ) throws -> [ObjectIdentifier: String] {
-        var relationshipIndex = 1
-        return try registerImageRelationships(
-            package, partName, DocxContentWriter.enumerateImages(band.blocks), media, &relationshipIndex)
+                imageRelationships: images, hyperlinkRelationships: hyperlinks)))
     }
 
     private static func registerHyperlinks(
@@ -786,22 +793,37 @@ enum DocxPackageBuilder {
         _ document: PortableDocument,
         _ relationshipIndex: inout Int
     ) throws -> [String: String] {
+        try registerHyperlinkRelationships(
+            package, DocxConstants.documentPart,
+            document.sections.flatMap { DocxContentWriter.enumerateHyperlinks($0.blocks) }, &relationshipIndex)
+    }
+
+    private static func registerHyperlinkRelationships(
+        _ package: OpcPackageWriter, _ sourcePart: String, _ targets: [String], _ relationshipIndex: inout Int
+    ) throws -> [String: String] {
         var relationships: [String: String] = [:]
-        for section in document.sections {
-            for target in DocxContentWriter.enumerateHyperlinks(section.blocks) {
-                // "#name" jumps to a bookmark (w:anchor) and needs no relationship.
-                if relationships[target] != nil || DocxContentWriter.isInternalTarget(target) {
-                    continue
-                }
-                let relationshipId = "rId\(relationshipIndex)"
-                relationshipIndex += 1
-                try package.addRelationship(
-                    DocxConstants.documentPart,
-                    OpcRelationship(
-                        relationshipId, DocxConstants.hyperlinkRelationship, target, "External"))
-                relationships[target] = relationshipId
-            }
+        for target in targets {
+            // "#name" jumps to a bookmark (w:anchor) and needs no relationship.
+            if relationships[target] != nil || DocxContentWriter.isInternalTarget(target) { continue }
+            let relationshipId = "rId\(relationshipIndex)"
+            relationshipIndex += 1
+            try package.addRelationship(
+                sourcePart, OpcRelationship(relationshipId, DocxConstants.hyperlinkRelationship, target, "External"))
+            relationships[target] = relationshipId
         }
         return relationships
+    }
+
+    /// The links and images of the notes; a notes part has relationships of its own.
+    private static func registerNoteTargets(
+        _ package: OpcPackageWriter, _ partName: String, _ notes: [(id: Int, note: Footnote)], _ media: MediaRegistry
+    ) throws -> (hyperlinks: [String: String], images: [ObjectIdentifier: String]) {
+        var relationshipIndex = 1
+        let blocks = notes.flatMap(\.note.blocks)
+        let links = try registerHyperlinkRelationships(
+            package, partName, DocxContentWriter.enumerateHyperlinks(blocks), &relationshipIndex)
+        // Only the images in the text: an image block in a note is not written (writeNoteBlocks reports it).
+        let images = DocxContentWriter.enumerateImages(blocks.filter { $0 is Paragraph || $0 is Heading })
+        return (links, try registerImageRelationships(package, partName, images, media, &relationshipIndex))
     }
 }

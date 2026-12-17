@@ -375,7 +375,10 @@ if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "convert" {
             for target in ["docx", "odt", "pdf"] where target != source {
                 let name = (path as NSString).lastPathComponent + "." + target
                 do {
-                    _ = try DocumentWriter.write(read, toFile: (directory as NSString).appendingPathComponent(name))
+                    // (not toFile: its atomic write needs a temporary file, which a sandbox may refuse)
+                    var bytes: [UInt8] = []
+                    _ = try DocumentWriter.write(read, to: &bytes, format: target == "docx" ? .docx : target == "odt" ? .odt : .pdf)
+                    try Data(bytes).write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
                 } catch {
                     print("convert error \((path as NSString).lastPathComponent) -> \(target): \(error)")
                 }

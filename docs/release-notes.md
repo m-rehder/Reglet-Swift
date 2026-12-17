@@ -1,5 +1,72 @@
 # Release notes
 
+## 1.17.0
+
+Faults found by reading about 5,000 real files (the test files of Apache POI, the Open XML SDK and LibreOffice).
+
+### Landscape pages
+
+- **Fixed:** landscape pages of DOCX and ODT files were read turned twice: converted to PDF, or written again after a
+  change, they came out in portrait. `Section.pageSize` of a document read is now the upright size, with
+  `orientation` saying how it lies, as for documents built in code.
+
+### Shape groups
+
+- Groups of shapes and drawing canvases in DOCX (also those of Word 2007 and older, from which only the text boxes are
+  read) are read as a `PositionedArea` with their text, shapes and pictures; they were dropped.
+- **New:** a `PositionedArea` can float: `wrap`, `offsetX`, `offsetY`, the anchors and the alignments of `DrawingShape`.
+  PDF, DOCX and ODT write it so; HTML keeps it in the text flow (reported).
+- The lines of an invisible text box Word does not break are no longer broken and cut off. Lines that rise from left to
+  right keep their direction. Two floating shapes in ODT that differ only in their alignment keep their own places.
+
+### Reading DOCX
+
+- Table rows and cells inside content controls (`w:sdt`) or custom XML are read; they were dropped, mostly without a
+  warning. A template table whose rows all stand in content controls is no longer removed as empty.
+- "Strict Open XML" documents are read (they were refused with "contains no w:body"). A changed document is written
+  as an ordinary (transitional) DOCX.
+- Text boxes of Word 2007 and older (VML) are read with their size, position, wrapping and colours.
+- A vertically merged cell without a cell above it keeps its content, and grid columns no cell reaches no longer stop
+  the table from being written to ODT, RTF and PDF.
+- `w:jc` and tab stops with the value `end` are right-aligned.
+- A table whose grid has fewer columns than its rows gets a width for every column; it could not be written to ODT, RTF
+  and PDF.
+
+### DOCX and RTF
+
+- A heading as the first block of a list item (numbered headings from ODT) carries the number; it had none, and an empty
+  numbered paragraph followed. A picture in the text of a note or text box no longer stops DOCX or ODT from being written.
+
+### ODT
+
+- A list that starts at level 2 or deeper, as Word's numbered headings do, is written and read at its level ("1.1.1"
+  had become "1"). Paragraphs of a `text:list-header` are read.
+- Headers and footers of the first or of left pages show in LibreOffice also when the section has no general one.
+- Style names ODF does not allow ("1Char") are encoded with the name itself as display name; a field holds only text; a
+  table with merged cells after a page break is written.
+- A column break is written as `fo:break-before="column"` and a property field with `text:name`; both were invalid.
+- The text of a rectangle is read (as a text box), and so are lists and tables in notes, as their paragraphs; text in
+  other shapes is reported.
+- Documents with tab stops or borders among their defaults, and changed ODT files with parts of no media type, are written.
+
+### PDF and plain text
+
+- CMYK JPEGs are embedded (not in PDF/A, whose output intent is sRGB).
+- **Changed:** plain text also holds the text of lists, nested tables and boxes in table cells, of text boxes,
+  form fields, field results and the entries of a table of contents.
+
+### Found by comparing with the .NET library
+
+The models both libraries read from 3,723 DOCX and ODT files and the packages they write were compared.
+
+- **Fixed:** the result of a simple field (`w:fldSimple`) was lost when reading DOCX; property and variable names with
+  spaces were cut at the first one, when reading and when writing.
+- **Fixed:** links in headers, footers and notes were not links in DOCX.
+- **Fixed:** a cell merged over columns and rows continued in DOCX with one cell per column instead of one of its width,
+  and tables in which only a row below a merged cell reaches the last column could not be written to DOCX, ODT and PDF.
+- Tables with both a percent width and column widths get the widths of the .NET library in DOCX and ODT.
+- Line ends inside XML text (CR LF) are read as one line feed, as XML says.
+
 ## 1.16.1
 
 ### HTML to PDF: line breaks, clipping and page breaks

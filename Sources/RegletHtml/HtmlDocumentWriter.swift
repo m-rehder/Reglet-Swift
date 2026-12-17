@@ -311,6 +311,7 @@ private final class HtmlBuilder {
     /// A positioned area (ADR-0048): a box of its size whose items are placed absolutely, text boxes with their text,
     /// rectangles and ellipses with outline and fill, straight horizontal and vertical lines as borders.
     private func writeArea(_ area: PositionedArea) throws {
+        if area.wrap != .none { try report("The floating of a positioned area (it stands in the text flow)") }
         out += "<div class=\"area\" style=\"position:relative;width:\(Self.pt(area.width));height:\(Self.pt(area.height))\">\n"
         for item in area.items {
             var css = "position:absolute;box-sizing:border-box;overflow:hidden;left:\(Self.pt(item.offsetX ?? .zero))"

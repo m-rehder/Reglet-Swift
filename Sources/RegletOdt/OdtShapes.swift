@@ -66,16 +66,20 @@ enum OdtShapes {
         case .solid: dash = "S"
         }
         let kind = shape.kind == .textBox ? "B" : "G"
-        // The placement lives in the style too; only a non-default one is named, so the default names
-        // stay those of .NET (which shares one style between shapes of different placement).
-        let placement = FloatPlacement(shape)
-        var anchor = ""
-        if placement.horizontalRelativeTo != .column || placement.verticalRelativeTo != .paragraph
-            || placement.horizontalAlignment != nil || placement.verticalAlignment != nil {
-            anchor = "_A\(placement.horizontalRelativeTo)\(placement.verticalRelativeTo)"
-                + "\(placement.horizontalAlignment.map { "\($0)" } ?? "o")\(placement.verticalAlignment.map { "\($0)" } ?? "o")"
-        }
-        return "PDShape_\(kind)_\(fill)_\(outline)_\(dash)_\(wrapIndex(shape.wrap))" + (centered ? "_M" : "") + anchor
+        return "PDShape_\(kind)_\(fill)_\(outline)_\(dash)_\(wrapName(shape.wrap, FloatPlacement(shape)))" + (centered ? "_M" : "")
+    }
+
+    /// The graphic style name of a floating group; it holds only the wrapping and the position.
+    static func groupStyleName(_ group: ShapeGroup) -> String { "PDGroup_" + wrapName(group.wrap, group.placement) }
+
+    /// The wrapping and, when it is not the default, what the position counts from and the alignment (as numbers, like .NET).
+    private static func wrapName(_ wrap: ImageWrap, _ at: FloatPlacement) -> String {
+        let horizontal = [HorizontalAnchor.column, .page, .margin, .character].firstIndex(of: at.horizontalRelativeTo) ?? 0
+        let vertical = [VerticalAnchor.paragraph, .page, .margin, .line].firstIndex(of: at.verticalRelativeTo) ?? 0
+        let across = at.horizontalAlignment.flatMap { [.left, .center, .right].firstIndex(of: $0) } ?? 9
+        let down = at.verticalAlignment.flatMap { [.top, .center, .bottom].firstIndex(of: $0) } ?? 9
+        let place = "\(horizontal)\(vertical)\(across)\(down)"
+        return wrap == .none || place == "0099" ? String(wrapIndex(wrap)) : "\(wrapIndex(wrap))_\(place)"
     }
 
     /// Writes one graphic style per distinct look into the automatic styles.
@@ -111,22 +115,41 @@ enum OdtShapes {
                     writer.attribute("draw", "textarea-vertical-align", OdtNamespaces.draw, "middle")
                 }
             }
-            if shape.wrap != .none {
-                // As for images (OF-B06): ODF has no top-and-bottom wrap, so no wrap does that.
-                let wrap: String
-                switch shape.wrap {
-                case .square: wrap = "parallel"
-                case .through, .behind, .inFront: wrap = "run-through"
-                default: wrap = "none"
-                }
-                writer.attribute("style", "wrap", OdtNamespaces.style, wrap)
-                if shape.wrap == .through || shape.wrap == .behind || shape.wrap == .inFront {
-                    writer.attribute("style", "run-through", OdtNamespaces.style, shape.wrap == .inFront ? "foreground" : "background")
-                }
-                OdtContentWriter.writeFramePosition(writer, FloatPlacement(shape))
+            writeWrap(writer, shape.wrap, FloatPlacement(shape))
+            writer.endElement()
+            writer.endElement()
+        }
+
+        for section in document.sections {
+            let bands = [section.header, section.footer, section.firstHeader, section.firstFooter,
+                         section.evenHeader, section.evenFooter].compactMap { $0?.blocks }
+            let areas: [PositionedArea] = BlockScan.enumerate(bands.flatMap { $0 } + section.blocks)
+            for area in areas where area.wrap != .none && written.insert(groupStyleName(area)).inserted {
+                writer.startElement("style", "style", OdtNamespaces.style)
+                writer.attribute("style", "name", OdtNamespaces.style, groupStyleName(area))
+                writer.attribute("style", "family", OdtNamespaces.style, "graphic")
+                writer.startElement("style", "graphic-properties", OdtNamespaces.style)
+                writeWrap(writer, area.wrap, area.placement)
+                writer.endElement()
+                writer.endElement()
             }
-            writer.endElement()
-            writer.endElement()
+        }
+    }
+
+    private static func writeWrap(_ writer: XmlWriter, _ wrap: ImageWrap, _ placement: FloatPlacement) {
+        if wrap != .none {
+            // As for images (OF-B06): ODF has no top-and-bottom wrap, so no wrap does that.
+            let name: String
+            switch wrap {
+            case .square: name = "parallel"
+            case .through, .behind, .inFront: name = "run-through"
+            default: name = "none"
+            }
+            writer.attribute("style", "wrap", OdtNamespaces.style, name)
+            if wrap == .through || wrap == .behind || wrap == .inFront {
+                writer.attribute("style", "run-through", OdtNamespaces.style, wrap == .inFront ? "foreground" : "background")
+            }
+            OdtContentWriter.writeFramePosition(writer, placement)
         }
     }
 

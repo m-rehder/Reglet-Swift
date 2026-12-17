@@ -225,7 +225,7 @@ enum PdfDocumentBuilder {
         // warnings are collected here and reported once each.
         let pageHandler = UnsupportedFeatureHandler(handler.behavior)
 
-        let images = PdfImageManager(file, resources, options.limits)
+        let images = PdfImageManager(file, resources, options.limits, pdfA: options.pdfA != .none)
         var pictureExtGState: String?
         var pictureImage: ImageBlock?
         var pictureHandle: PdfImageHandle?

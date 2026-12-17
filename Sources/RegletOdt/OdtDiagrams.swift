@@ -28,13 +28,12 @@ enum OdtDiagrams {
         for block in blocks {
             switch block {
             case let diagram as ShapeGroup where map[ObjectIdentifier(diagram)] == nil:
-                map[ObjectIdentifier(diagram)] = try DiagramLayout.scale(
+                map[ObjectIdentifier(diagram)] = diagram.wrap != .none ? diagram.shapes : try DiagramLayout.scale(
                     diagram.shapes, min(1, max(1, available) / diagram.width.points))
             case let list as ListBlock:
                 for item in list.items { try collect(item.blocks, available, &map, depth + 1) }
             case let table as TableBlock:
-                let columns = table.rows.isEmpty
-                    ? 0 : table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max() ?? 0
+                let columns = TableLayout.logicalColumns(table)
                 if columns == 0 { break }
                 let widths = try TableLayout.resolveColumnWidthsWithPercent(
                     table, columnCount: columns, availablePoints: max(1, available))

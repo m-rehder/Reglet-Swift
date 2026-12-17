@@ -120,7 +120,7 @@ public final class XmlPullParser {
             while offset < bytes.count && bytes[offset] != UInt8(ascii: "<") {
                 offset += 1
             }
-            appendText(try decodeText(Array(bytes[start..<offset])))
+            appendText(try decodeText(Self.withLineFeeds(bytes[start..<offset])))
             return .text
         }
     }
@@ -146,7 +146,7 @@ public final class XmlPullParser {
         guard let end = indexOf("]]>") else {
             throw XmlError("Unterminated CDATA section.", offset: offset)
         }
-        appendText(String(decoding: bytes[offset..<end], as: UTF8.self))
+        appendText(String(decoding: Self.withLineFeeds(bytes[offset..<end]), as: UTF8.self))
         offset = end + 3
     }
 
@@ -376,6 +376,19 @@ public final class XmlPullParser {
     }
 
     // MARK: - Text and entities
+
+    /// The text with the line ends of XML 1.0, 2.11: CR LF and a lone CR are one line feed ("&#13;" stays).
+    private static func withLineFeeds(_ raw: ArraySlice<UInt8>) -> [UInt8] {
+        guard raw.contains(0x0D) else { return Array(raw) }
+        var result: [UInt8] = []
+        result.reserveCapacity(raw.count)
+        var afterReturn = false
+        for byte in raw {
+            if !(afterReturn && byte == 0x0A) { result.append(byte == 0x0D ? 0x0A : byte) }
+            afterReturn = byte == 0x0D
+        }
+        return result
+    }
 
     private func decodeText(_ raw: [UInt8]) throws -> String {
         guard raw.contains(UInt8(ascii: "&")) else {

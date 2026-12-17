@@ -127,6 +127,12 @@ package struct PlacedShape {
     package let shape: DrawingShape
     package let x: Length
     package let y: Length
+
+    package init(shape: DrawingShape, x: Length, y: Length) {
+        self.shape = shape
+        self.x = x
+        self.y = y
+    }
 }
 
 /// A flow diagram (ADR-0030): nodes with fixed positions and connectors between them, in an area of fixed size. It is
@@ -187,6 +193,8 @@ public final class Diagram: Block {
 
 extension Diagram: ShapeGroup {
     package var isFigure: Bool { true }
+    package var wrap: ImageWrap { .none }
+    package var placement: FloatPlacement { FloatPlacement() }
 }
 
 /// A block drawn as shapes at fixed places in a box of its own size: a `Diagram` or a `PositionedArea`. The writers
@@ -203,4 +211,8 @@ package protocol ShapeGroup: Block {
     /// A figure (a diagram): tagged as a figure, its text boxes inset by 4 pt, followed by a small space. Otherwise a
     /// part of the text (a positioned area): its text sits exactly where it is placed and the box takes its own height.
     var isFigure: Bool { get }
+    /// The wrapping when the box floats; `.none` stands in the text flow.
+    var wrap: ImageWrap { get }
+    /// The position of a floating box.
+    var placement: FloatPlacement { get }
 }

@@ -75,13 +75,17 @@ enum OdtImageResources {
             case let image as ImageBlock:
                 images.append(image)
             case let paragraph as Paragraph:
-                images.append(contentsOf: InlineImage.images(in: paragraph.inlines))
+                images.append(contentsOf: InlineImage.images(in: paragraph.inlines) + inNotes(paragraph.inlines))
             case let heading as Heading:
-                images.append(contentsOf: InlineImage.images(in: heading.inlines))
+                images.append(contentsOf: InlineImage.images(in: heading.inlines) + inNotes(heading.inlines))
             case let list as ListBlock:
                 for item in list.items {
                     images.append(contentsOf: enumerateImages(item.blocks))
                 }
+            case let shape as DrawingShape:
+                images.append(contentsOf: enumerateImages(shape.content ?? []))
+            case let group as ShapeGroup:
+                images.append(contentsOf: enumerateImages(group.shapes.map(\.shape)))
             case let table as TableBlock:
                 for row in table.rows {
                     for cell in row.cells {
@@ -93,5 +97,15 @@ enum OdtImageResources {
             }
         }
         return images
+    }
+
+    private static func inNotes(_ inlines: [Inline]) -> [ImageBlock] {
+        inlines.flatMap { inline -> [ImageBlock] in
+            switch inline {
+            case let note as Footnote: return enumerateImages(note.blocks)
+            case let link as Hyperlink: return inNotes(link.inlines)
+            default: return []
+            }
+        }
     }
 }

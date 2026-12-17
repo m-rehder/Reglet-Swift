@@ -43,7 +43,7 @@ enum DocxContentWriter {
             try DocxMath.write(writer, equation)
         case is Equation:
             try context.handler.report("DOCX: an equation in a header or footer is not written.")
-        case let group as ShapeGroup where context.bandName == nil:
+        case let group as ShapeGroup where context.bandName == nil || group.wrap != .none:
             try DocxShapeWriter.writeShapeGroup(writer, group, availableWidth: availableWidth, context)
         case let group as ShapeGroup:
             try context.handler.report(
@@ -178,6 +178,13 @@ enum DocxContentWriter {
                         writer, itemStyle, paragraph.inlines, context,
                         numbering: Numbering(ilvl: ilvl, numId: numId),
                         compact: context.spacing.isCompact(paragraph))
+                    wroteContent = true
+                } else if !wroteContent, let heading = block as? Heading {
+                    let headingStyle = heading.style.leftIndent == nil
+                        ? heading.style
+                        : heading.style.with(leftIndent: try Length(points: ListIndents.itemLeft(spec, ilvl, heading.style)))
+                    try writeParagraph(
+                        writer, headingStyle, heading.inlines, context, numbering: Numbering(ilvl: ilvl, numId: numId))
                     wroteContent = true
                 } else if let continuation = block as? Paragraph {
                     // Further paragraphs of the item line up with its text.
@@ -619,9 +626,9 @@ enum DocxContentWriter {
                 writer, " " + DatePicture.instruction(dateField) + " ",
                 result: dateField.value.map { DatePicture.format($0, dateField.format) }, context)
         case let docProperty as DocPropertyField:
-            try writeField(writer, " DOCPROPERTY \(docProperty.name) ", result: context.fields?.property(docProperty.name), context)
+            try writeField(writer, " DOCPROPERTY \(fieldArgument(docProperty.name)) ", result: context.fields?.property(docProperty.name), context)
         case let docVariable as DocVariableField:
-            try writeField(writer, " DOCVARIABLE \(docVariable.name) ", result: context.fields?.variable(docVariable.name), context)
+            try writeField(writer, " DOCVARIABLE \(fieldArgument(docVariable.name)) ", result: context.fields?.variable(docVariable.name), context)
         case let entry as IndexEntry:
             writeIndexEntry(writer, entry)
         case let tab as AlignmentTab:
@@ -1118,6 +1125,10 @@ enum DocxContentWriter {
                 for item in list.items {
                     images.append(contentsOf: enumerateImages(item.blocks))
                 }
+            case let shape as DrawingShape:
+                images.append(contentsOf: enumerateImages(shape.content ?? []))
+            case let group as ShapeGroup:
+                images.append(contentsOf: enumerateImages(group.shapes.map(\.shape)))
             case let table as TableBlock:
                 for row in table.rows {
                     for cell in row.cells {
@@ -1156,6 +1167,12 @@ enum DocxContentWriter {
             }
         }
         return targets
+    }
+
+    /// A name as the argument of a field: in quotation marks when it holds a space or one itself.
+    private static func fieldArgument(_ name: String) -> String {
+        guard name.contains(where: { $0.isWhitespace || $0 == "\"" }) else { return name }
+        return "\"" + name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     static func hyperlinkTargets(_ inlines: [Inline]) -> [String] {

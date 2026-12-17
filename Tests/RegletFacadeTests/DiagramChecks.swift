@@ -94,7 +94,7 @@ final class DiagramChecks: XCTestCase {
         XCTAssertEqual(elbowLine.path!.count, 3)
     }
 
-    func testWritesDocxOdtAndPdfAndReportsOnRead() throws {
+    func testWritesAndReadsDocxOdtAndPdf() throws {
         let doc = try document()
         let docx = try write(doc, .docx)
         let xml = try part(docx, "word/document.xml")
@@ -113,7 +113,14 @@ final class DiagramChecks: XCTestCase {
 
         for (bytes, format) in [(docx, DocumentFormat.docx), (odt, .odt)] {
             let read = try DocumentReader.read(bytes, format: format)
-            XCTAssertEqual(read.document.sections[0].blocks.count, 2, "\(format)")
+            // The parts of the group do not turn into loose shapes or paragraphs: DOCX reads it as one area, ODT reports it.
+            let blocks = read.document.sections[0].blocks
+            if format == .docx {
+                XCTAssertEqual(blocks.count, 3)
+                XCTAssertEqual(blocks.compactMap { $0 as? PositionedArea }.map(\.items.count), [try Self.sample().shapes.count])
+                continue
+            }
+            XCTAssertEqual(blocks.count, 2, "\(format)")
             XCTAssertTrue(read.warnings.contains { $0.message.contains("not mapped") }, "\(format)")
         }
     }

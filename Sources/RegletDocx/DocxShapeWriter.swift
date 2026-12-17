@@ -16,30 +16,7 @@ enum DocxShapeWriter {
         writer.startElement("w", "r", DocxConstants.wordprocessingML)
         writer.startElement("w", "drawing", DocxConstants.wordprocessingML)
 
-        let anchored = shape.wrap != .none
-        writer.startElement("wp", anchored ? "anchor" : "inline", wp)
-        DocxImageWriter.writeImageDistances(writer)
-        if anchored {
-            writer.attribute("", "simplePos", "", "0")
-            writer.attribute("", "relativeHeight", "", "251658240")
-            writer.attribute("", "behindDoc", "", shape.wrap == .behind ? "1" : "0")
-            writer.attribute("", "locked", "", "0")
-            writer.attribute("", "layoutInCell", "", "1")
-            writer.attribute("", "allowOverlap", "", "1")
-            writer.startElement("wp", "simplePos", wp)
-            writer.attribute("", "x", "", "0")
-            writer.attribute("", "y", "", "0")
-            writer.endElement()
-            DocxImageWriter.writeImagePositions(writer, FloatPlacement(shape))
-        }
-        DocxImageWriter.writeImageExtent(writer, shape.width, shape.height)
-        if anchored {
-            writer.startElement("wp", "effectExtent", wp)
-            for side in ["l", "t", "r", "b"] { writer.attribute("", side, "", "0") }
-            writer.endElement()
-            DocxImageWriter.writeImageWrap(writer, shape.wrap)
-        }
-
+        writeDrawingStart(writer, shape.wrap, FloatPlacement(shape), shape.width, shape.height)
         writer.startElement("wp", "docPr", wp)
         writer.attribute("", "id", "", String(drawingId))
         writer.attribute("", "name", "", "Shape \(drawingId)")
@@ -53,6 +30,35 @@ enum DocxShapeWriter {
         writer.attribute("", "uri", "", wps)
         try writeShapeBody(writer, shape, 0, 0, context)
         for _ in 0..<6 { writer.endElement() }
+    }
+
+    /// The start of a `wp:inline`, or of a `wp:anchor` with its position and wrapping, up to its `wp:docPr`.
+    private static func writeDrawingStart(
+        _ writer: XmlWriter, _ wrap: ImageWrap, _ placement: FloatPlacement, _ width: Length, _ height: Length
+    ) {
+        let anchored = wrap != .none
+        writer.startElement("wp", anchored ? "anchor" : "inline", wp)
+        DocxImageWriter.writeImageDistances(writer)
+        if anchored {
+            writer.attribute("", "simplePos", "", "0")
+            writer.attribute("", "relativeHeight", "", "251658240")
+            writer.attribute("", "behindDoc", "", wrap == .behind ? "1" : "0")
+            writer.attribute("", "locked", "", "0")
+            writer.attribute("", "layoutInCell", "", "1")
+            writer.attribute("", "allowOverlap", "", "1")
+            writer.startElement("wp", "simplePos", wp)
+            writer.attribute("", "x", "", "0")
+            writer.attribute("", "y", "", "0")
+            writer.endElement()
+            DocxImageWriter.writeImagePositions(writer, placement)
+        }
+        DocxImageWriter.writeImageExtent(writer, width, height)
+        if anchored {
+            writer.startElement("wp", "effectExtent", wp)
+            for side in ["l", "t", "r", "b"] { writer.attribute("", side, "", "0") }
+            writer.endElement()
+            DocxImageWriter.writeImageWrap(writer, wrap)
+        }
     }
 
     /// The `wps:wsp` of a shape at an offset (EMU) in its parent: the drawing itself or a group.
@@ -132,11 +138,11 @@ enum DocxShapeWriter {
         _ writer: XmlWriter, _ diagram: ShapeGroup, availableWidth: Int64, _ context: DocxWriteContext
     ) throws {
         let drawingId = context.takeDrawingId()
-        let scale = min(1.0, Double(max(1, availableWidth)) / Double(DocxXml.twips(diagram.width)))
+        let scale = diagram.wrap != .none ? 1 : min(1.0, Double(max(1, availableWidth)) / Double(DocxXml.twips(diagram.width)))
         let extentX = DocxXml.roundAway(Double(DocxXml.emu(diagram.width)) * scale)
         let extentY = DocxXml.roundAway(Double(DocxXml.emu(diagram.height)) * scale)
         writer.startElement("w", "p", DocxConstants.wordprocessingML)
-        if !diagram.isFigure {
+        if !diagram.isFigure, diagram.wrap == .none {
             writer.startElement("w", "pPr", DocxConstants.wordprocessingML)
             writer.startElement("w", "spacing", DocxConstants.wordprocessingML)
             writer.attribute("w", "before", DocxConstants.wordprocessingML, "0")
@@ -148,13 +154,8 @@ enum DocxShapeWriter {
         }
         writer.startElement("w", "r", DocxConstants.wordprocessingML)
         writer.startElement("w", "drawing", DocxConstants.wordprocessingML)
-        writer.startElement("wp", "inline", wp)
-        DocxImageWriter.writeImageDistances(writer)
-        // wp:extent, not a:extent: Word rejects an inline drawing without its own extent.
-        writer.startElement("wp", "extent", wp)
-        writer.attribute("", "cx", "", String(extentX))
-        writer.attribute("", "cy", "", String(extentY))
-        writer.endElement()
+        writeDrawingStart(
+            writer, diagram.wrap, diagram.placement, try Length(points: Double(extentX) / 12700), try Length(points: Double(extentY) / 12700))
         writer.startElement("wp", "docPr", wp)
         writer.attribute("", "id", "", String(drawingId))
         writer.attribute("", "name", "", "\(diagram.isFigure ? "Diagram" : "Area") \(drawingId)")

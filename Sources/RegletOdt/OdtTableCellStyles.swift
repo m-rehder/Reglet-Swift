@@ -170,9 +170,7 @@ final class OdtTableCellStyles {
                 }
             case let table as TableBlock:
                 styles.registerTable(table, parent: breaks.tableStyleName(table))
-                let columnCount = table.rows.isEmpty
-                    ? 0
-                    : table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max() ?? 0
+                let columnCount = TableLayout.logicalColumns(table)
                 var rowIndex = 0
                 for row in table.rows {
                     styles.registerRow(table, row, lastRow: rowIndex == table.rows.count - 1)

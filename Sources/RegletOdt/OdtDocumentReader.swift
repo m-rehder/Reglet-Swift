@@ -264,6 +264,9 @@ public enum OdtDocumentReader {
     /// The label of a numbered ODT level as the model's pattern: num-prefix, the numbers of the display-levels last
     /// levels joined by dots, num-suffix ("Section " 2 levels "" is "Section %1.%2").
     private static func labelPattern(_ level: XmlElement, _ number: Int) -> String {
+        let around = (level.attribute(style, "num-prefix") ?? "") + (level.attribute(style, "num-suffix") ?? "")
+        // An empty format shows no number, only the text around it.
+        if !around.isEmpty, (level.attribute(style, "num-format") ?? "").isEmpty { return around }
         let shown = asciiNumber(level.attribute(text, "display-levels")).map { min(max($0, 1), number) } ?? 1
         let numbers = (number - shown + 1...number).map { "%" + String($0) }.joined(separator: ".")
         return (level.attribute(style, "num-prefix") ?? "") + numbers + (level.attribute(style, "num-suffix") ?? "")
@@ -323,25 +326,27 @@ public enum OdtDocumentReader {
         /// first item; the definition is created once, so all lists that use the style share it
         /// (OF-B01). A start value that differs from the style needs a definition of its own,
         /// because the model keeps the start value on the level.
-        func name(_ styleName: String, _ start: Int) throws -> String {
-            let key = "\(start)\u{0}\(styleName)"
-            if let existing = names[key] { return existing }
-
+        func name(_ styleName: String, _ start: Int, level: Int) throws -> String {
             let template = try definitions[styleName] ?? NumberingDefinition(
                 name: "ListFallback",
                 levels: [NumberingLevel(kind: styleName.contains("Bullet") ? .bullet : .number)])
+            // The style as it is has one name for all its levels; only another start value belongs to a level.
+            let asItIs = start == template.levels[level].start
+            let key = asItIs ? styleName : "\(level)\u{0}\(start)\u{0}\(styleName)"
+            if let existing = names[key] { return existing }
+
             let definition: NumberingDefinition
-            if start == template.levels[0].start {
+            if asItIs {
                 definition = try NumberingDefinition(name: uniqueName(template.name), levels: template.levels)
             } else {
-                let first = template.levels[0]
-                definition = try NumberingDefinition(
-                    name: uniqueName(template.name + "_\(start)"),
-                    levels: [try NumberingLevel(
-                        kind: first.kind, format: first.format, start: start,
-                        numberColor: first.numberColor, numberBold: first.numberBold, suffix: first.suffix,
-                        label: first.label, legalNumbering: first.legalNumbering,
-                        leftIndent: first.leftIndent, firstLineIndent: first.firstLineIndent)] + template.levels.dropFirst())
+                var levels = template.levels
+                let own = levels[level]
+                levels[level] = try NumberingLevel(
+                    kind: own.kind, format: own.format, start: start,
+                    numberColor: own.numberColor, numberBold: own.numberBold, suffix: own.suffix,
+                    label: own.label, legalNumbering: own.legalNumbering,
+                    leftIndent: own.leftIndent, firstLineIndent: own.firstLineIndent)
+                definition = try NumberingDefinition(name: uniqueName(template.name + "_\(start)"), levels: levels)
             }
             numbering.append(definition)
             names[key] = definition.name
@@ -403,11 +408,14 @@ public enum OdtDocumentReader {
             let right = try? OdtStyleReading.parseBorder(props.attribute(fo, "border-right"))
             let borders = [top, bottom, left, right].contains { $0 != nil }
                 ? PageBorders(top: top, right: right, bottom: bottom, left: left) : nil
+            // ODF states the page as it lies; the model turns pageSize for landscape.
+            let landscape = props.attribute(style, "print-orientation") == "landscape" || width > height
             result.append((name, SectionProps(
-                pageSize: try! PageSize(width: Length(points: width), height: Length(points: height)),
+                pageSize: try! landscape
+                    ? PageSize(width: Length(points: height), height: Length(points: width))
+                    : PageSize(width: Length(points: width), height: Length(points: height)),
                 margins: margins,
-                orientation: props.attribute(style, "print-orientation") == "landscape" || width > height
-                    ? .landscape : .portrait, pageBorders: borders)))
+                orientation: landscape ? .landscape : .portrait, pageBorders: borders)))
         }
         return result
     }
@@ -439,14 +447,21 @@ public enum OdtDocumentReader {
             context.availableWidth = layout.map { contentWidth($0.pageSize, $0.margins, $0.orientation) } ?? defaultWidth
             result.append(try MasterBands(
                 name: name,
-                header: readBand(master.firstElement(style, "header"), context),
-                footer: readBand(master.firstElement(style, "footer"), context),
+                header: readBand(generalBand(master, "header"), context),
+                footer: readBand(generalBand(master, "footer"), context),
                 firstHeader: readBand(master.firstElement(style, "header-first"), context),
                 firstFooter: readBand(master.firstElement(style, "footer-first"), context),
                 evenHeader: readBand(master.firstElement(style, "header-left"), context),
                 evenFooter: readBand(master.firstElement(style, "footer-left"), context)))
         }
         return result
+    }
+
+    /// The header or footer of all pages; a hidden one that only stands before a first or left one is none.
+    private static func generalBand(_ master: XmlElement, _ name: String) -> XmlElement? {
+        guard let band = master.firstElement(style, name) else { return nil }
+        let others = master.firstElement(style, name + "-first") != nil || master.firstElement(style, name + "-left") != nil
+        return band.attribute(style, "display") == "false" && others ? nil : band
     }
 
     /// A band element is a band even when it is empty; `style:display="false"` hides its content.
@@ -846,6 +861,8 @@ public enum OdtDocumentReader {
         /// The width of the text area of the current section in points. Relative column widths and
         /// a percent table width are resolved against it when the table states no absolute width.
         var availableWidth = contentWidth(.a4, .normal, .portrait)
+        /// How many lists are open around the element being read (a table cell and a text box start anew).
+        var listDepth = 0
         /// The form controls of `office:forms` by id (ADR-0024).
         var controls: [String: XmlElement] = [:]
         /// The bookmark names of `content.xml`: a table of contents entry linked to one gets a page reference.
@@ -983,6 +1000,8 @@ public enum OdtDocumentReader {
                 element, context, paragraphStyle.fontSize ?? context.defaultFontSize)
             if isPageBreakParagraph(element) {
                 blocks.append(PageBreak())
+            } else if paragraphStyleName == "ColumnBreak", inlines.isEmpty {
+                blocks.append(ColumnBreak())
             } else if !inlines.isEmpty {
                 let namedStyleName = context.namedStyleOf(paragraphStyleName)
                 blocks.append(Paragraph(
@@ -994,7 +1013,7 @@ public enum OdtDocumentReader {
             }
             try readFrames(context, element, &blocks)
         } else if element.name == textList {
-            blocks.append(try readList(context, element, listStyle))
+            blocks.append(contentsOf: try readList(context, element, listStyle))
         } else if element.name == name(text, "table-of-content") {
             blocks.append(try readTableOfContents(context, element))
         } else if element.name == name(text, "section") {
@@ -1239,11 +1258,20 @@ public enum OdtDocumentReader {
         let kind: ShapeKind
         var content: [Block]?
         var steps: [ShapePathStep]?
+        let shapeText = element.elements.filter { $0.name.namespace == text && !$0.allText.isEmpty }
+        if !shapeText.isEmpty, element.name.localName != "rect" {
+            warnings.warn("ODT: the text in a drawing object other than a rectangle is not mapped when reading.")
+        }
         switch element.name.localName {
-        case "frame":
+        // A rectangle with text is a text box, as in DOCX.
+        case "frame",
+             "rect" where !shapeText.isEmpty:
             kind = .textBox
+            let listDepth = context.listDepth
+            context.listDepth = 0 // the lists of a box are its own
+            defer { context.listDepth = listDepth }
             var collected: [Block] = []
-            for child in element.firstElement(draw, "text-box")?.elements ?? [] {
+            for child in element.firstElement(draw, "text-box")?.elements ?? shapeText {
                 var read: [Block] = []
                 try readBlock(context, child, &read)
                 collected.append(contentsOf: read.filter { $0 is Paragraph || $0 is Heading })
@@ -1340,29 +1368,56 @@ public enum OdtDocumentReader {
 
     // MARK: - Lists / tables
 
+    /// Reads a list. ODF puts a list that starts below level 1 into lists whose items hold nothing but the next list
+    /// (they take no number): the inner list is read with its level. Paragraphs of a `text:list-header` have no number
+    /// either and stand between the parts of the list, which continue each other.
     private static func readList(
         _ context: ReadContext, _ list: XmlElement, _ parentStyle: String?
-    ) throws -> ListBlock {
+    ) throws -> [Block] {
         ReaderGuard.ensureStack()
+        let depth = context.listDepth
+        context.listDepth += 1
+        defer { context.listDepth = depth }
         // A nested list without a style name continues the list of its parent.
         let styleName = list.attribute(text, "style-name") ?? parentStyle ?? ""
-        var start = context.listNames.definitions[styleName]?.levels[0].start ?? 1
+        let level = min(depth, NumberingDefinition.maxLevels - 1)
+        var start = context.listNames.definitions[styleName]?.levels[level].start ?? 1
         var startRead = false
+        var result: [Block] = []
         var items: [ListItem] = []
-        for item in list.elements(text, "list-item") {
+        // OF-B01: lists that use the same list style share one definition; the level follows
+        // from the nesting depth.
+        func closeList() throws {
+            if items.isEmpty { return }
+            result.append(try ListBlock(numberingName: context.listNames.name(styleName, start, level: level), items: items))
+            items = []
+        }
+
+        for item in list.elements {
+            if item.name == name(text, "list-header") {
+                try closeList()
+                result += try readBlocks(context, item.elements, listStyle: styleName)
+                continue
+            }
+            if item.name != name(text, "list-item") { continue }
             if !startRead, let parsed = asciiNumber(item.attribute(text, "start-value")), parsed >= 1 {
                 start = parsed
                 startRead = true
             }
             let itemBlocks = try readBlocks(context, item.elements, listStyle: styleName)
-            if !itemBlocks.isEmpty {
+            let inner = itemBlocks.compactMap { $0 as? ListBlock }
+            if !inner.isEmpty, inner.count == itemBlocks.count {
+                try closeList()
+                result += try inner.map {
+                    try ListBlock(numberingName: $0.numberingName, items: $0.items,
+                                  nestingLevel: min(max($0.nestingLevel, depth + 2), ListBlock.maxNestingLevel))
+                }
+            } else if !itemBlocks.isEmpty {
                 items.append(ListItem(blocks: itemBlocks))
             }
         }
-
-        // OF-B01: lists that use the same list style share one definition; the level follows
-        // from the nesting depth.
-        return try ListBlock(numberingName: context.listNames.name(styleName, start), items: items)
+        try closeList()
+        return result
     }
 
     private static func readTable(_ context: ReadContext, _ table: XmlElement) throws -> TableBlock {
@@ -1473,6 +1528,9 @@ public enum OdtDocumentReader {
     private static func readTableRow(
         _ context: ReadContext, _ tr: XmlElement, isHeader: Bool
     ) throws -> TableRow {
+        let listDepth = context.listDepth
+        context.listDepth = 0 // the lists of a cell are its own
+        defer { context.listDepth = listDepth }
         var cells: [TableCell] = []
         for tc in tr.elements(table, "table-cell") {
             let count = try repeatCount(tc, "number-columns-repeated")
@@ -1835,7 +1893,7 @@ public enum OdtDocumentReader {
                 // The model rejects empty names; .NET keeps an empty-name field.
                 // A missing name is malformed, so the field is dropped rather
                 // than fabricating a different inline type.
-                if let field = try? DocPropertyField(name: element.attribute(meta, "name") ?? "") {
+                if let field = try? DocPropertyField(name: element.attribute(text, "name") ?? element.attribute(meta, "name") ?? "") {
                     inlines.append(field)
                 }
             } else if childName == name(text, "user-field-get") {
@@ -1899,7 +1957,20 @@ public enum OdtDocumentReader {
                 let endnote = element.attribute(text, "note-class") == "endnote"
                 var noteBlocks: [Block] = []
                 if let body = element.firstElement(text, "note-body") {
-                    for child in body.elements where child.name == textP || child.name == textH {
+                    // Paragraphs in lists, tables or indexes of the note are read as paragraphs.
+                    var paragraphs: [XmlElement] = []
+                    func collect(_ parent: XmlElement, inParagraph: Bool) {
+                        for child in parent.elements {
+                            if child.name == textList || child.name == name(table, "table") {
+                                warnings.warn("ODT: a list or table in a note is read as its paragraphs.")
+                            }
+                            let isParagraph = child.name == textP || child.name == textH
+                            if isParagraph, !inParagraph { paragraphs.append(child) }
+                            collect(child, inParagraph: inParagraph || isParagraph)
+                        }
+                    }
+                    collect(body, inParagraph: false)
+                    for child in paragraphs {
                         // A note body is its own text flow: the style of the note's paragraph
                         // counts, not the style of the paragraph with the note.
                         let noteStyle = withoutBreak(try context.resolveParagraphStyle(child))

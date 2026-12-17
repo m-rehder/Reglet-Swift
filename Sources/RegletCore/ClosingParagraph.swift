@@ -18,6 +18,8 @@ package enum ClosingParagraph {
             return true
         case is ImageBlock, is DrawingShape, is FormField:
             return true
+        case let area as PositionedArea where area.wrap != .none:
+            return true
         // Written as field paragraphs, the last one closing the field.
         case is TableOfContents, is TableOfFigures, is AlphabeticalIndex:
             return true

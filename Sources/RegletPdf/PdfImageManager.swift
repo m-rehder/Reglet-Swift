@@ -14,12 +14,14 @@ final class PdfImageManager {
     private let file: PdfFileWriter
     private let resources: PdfResourceManager
     private let limits: ResourceLimits
+    private let pdfA: Bool
     private var images: [ObjectIdentifier: PdfImageHandle] = [:]
 
-    init(_ file: PdfFileWriter, _ resources: PdfResourceManager, _ limits: ResourceLimits) {
+    init(_ file: PdfFileWriter, _ resources: PdfResourceManager, _ limits: ResourceLimits, pdfA: Bool = false) {
         self.file = file
         self.resources = resources
         self.limits = limits
+        self.pdfA = pdfA
     }
 
     func getImage(_ image: ImageBlock) throws -> PdfImageHandle {
@@ -50,15 +52,34 @@ final class PdfImageManager {
         switch metadata.components {
         case 1: colorSpace = "/DeviceGray"
         case 3: colorSpace = "/DeviceRGB"
+        // The output intent of PDF/A is sRGB, which allows no DeviceCMYK. Adobe's programs store CMYK inverted and mark it
+        // (APP14).
+        case 4 where !pdfA:
+            colorSpace = "/DeviceCMYK" + (Self.hasAdobeMarker(data) ? " /Decode [1 0 1 0 1 0 1 0]" : "")
+        case 4:
+            throw RegletError.unsupported("A CMYK JPEG is not allowed in PDF/A with an sRGB output intent.")
         default:
             throw RegletError.unsupported(
-                "Only grayscale and RGB JPEG are supported (found: \(metadata.components) components).")
+                "Only grayscale, RGB and CMYK JPEG are supported (found: \(metadata.components) components).")
         }
 
         file.writeStreamObject(
             objectNumber, data,
             "/Type /XObject /Subtype /Image /Width \(metadata.pixelWidth) /Height \(metadata.pixelHeight) "
                 + "/ColorSpace \(colorSpace) /BitsPerComponent 8 /Filter /DCTDecode")
+    }
+
+    private static func hasAdobeMarker(_ data: [UInt8]) -> Bool {
+        var offset = 2
+        while offset + 9 <= data.count, data[offset] == 0xFF, data[offset + 1] != 0xDA {
+            if data[offset + 1] == 0xFF {
+                offset += 1 // a fill byte
+                continue
+            }
+            if data[offset + 1] == 0xEE, data[(offset + 4)..<(offset + 9)].elementsEqual("Adobe".utf8) { return true }
+            offset += 2 + (Int(data[offset + 2]) << 8 | Int(data[offset + 3]))
+        }
+        return false
     }
 
     private func writePng(_ objectNumber: Int, _ data: [UInt8]) throws {

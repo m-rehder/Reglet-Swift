@@ -22,7 +22,7 @@ func dumpModels(_ paths: [String]) {
         } catch {
             lines.append("error = \(error)")
         }
-        try? (lines.joined(separator: "\n") + "\n").write(toFile: path + ".swift.txt", atomically: true, encoding: .utf8)
+        try? (lines.joined(separator: "\n") + "\n").write(toFile: path + ".swift.txt", atomically: false, encoding: .utf8)
     }
 }
 

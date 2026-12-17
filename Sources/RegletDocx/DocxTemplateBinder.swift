@@ -987,7 +987,7 @@ final class DocxTemplateBinder {
     }
 
     private func removeEmptyTablesAndCloseCells(_ body: TemplateXmlElement) {
-        let empty = body.descendants(Self.w, "tbl").filter { $0.elements(Self.w, "tr").isEmpty }
+        let empty = body.descendants(Self.w, "tbl").filter { $0.descendants(Self.w, "tr").isEmpty }
         if !empty.isEmpty {
             TemplateBlockConditions.remove(empty)
             report("DOCX: a table without rows after binding is removed.")

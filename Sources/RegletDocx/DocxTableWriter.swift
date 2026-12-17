@@ -10,18 +10,15 @@ enum DocxTableWriter {
         availableWidth: Int64,
         _ context: DocxWriteContext
     ) throws {
-        let columns = table.rows.isEmpty
-            ? 0
-            : table.rows.map { $0.cells.reduce(0) { $0 + $1.columnSpan } }.max() ?? 0
+        let columns = TableLayout.logicalColumns(table)
         if columns == 0 { return }
         if let radius = table.cornerRadius, radius.points > 0 {
             try context.handler.report("DOCX: rounded table corners are not supported; the table is written with square corners.")
         }
 
         let availablePoints = Double(availableWidth) / 20.0
-        let tablePoints = availablePoints * Double(table.widthPercent ?? 100) / 100.0
-        let resolved = try TableLayout.resolveColumnWidths(
-            table, columnCount: columns, availablePoints: tablePoints)
+        let resolved = try TableLayout.resolveColumnWidthsWithPercent(
+            table, columnCount: columns, availablePoints: availablePoints)
         var widths = [Int64](repeating: 0, count: columns)
         for column in 0..<columns {
             widths[column] = DocxXml.roundAway(resolved[column] * 20.0)
@@ -88,13 +85,14 @@ enum DocxTableWriter {
 
         var rowIndex = 0
         var remaining = [Int](repeating: 0, count: widths.count)
+        var coveredSpans = remaining
         for row in table.rows {
             let conditional = row.isHeader
                 ? table.style?.headerBackground
                 : TableConditionalStyle.isBanded(table, rowIndex: rowIndex) ? table.style?.bandBackground : nil
             try writeTableRow(
                 writer, row, widths: widths, table, context,
-                conditionalBackground: conditional, remaining: &remaining,
+                conditionalBackground: conditional, remaining: &remaining, coveredSpans: &coveredSpans,
                 isLastRow: rowIndex == table.rows.count - 1)
             rowIndex += 1
         }
@@ -151,6 +149,7 @@ enum DocxTableWriter {
         _ context: DocxWriteContext,
         conditionalBackground: Color?,
         remaining: inout [Int],
+        coveredSpans: inout [Int],
         isLastRow: Bool
     ) throws {
         writer.startElement("w", "tr", DocxConstants.wordprocessingML)
@@ -172,9 +171,12 @@ enum DocxTableWriter {
         var column = 0
         while column < widths.count {
             if remaining[column] > 0 {
-                remaining[column] -= 1
-                writeMergedCell(writer, widths[column], widths.reduce(0, +), table)
-                column += 1
+                // The continuation spans the same columns as the cell it continues.
+                let covered = min(max(coveredSpans[column], 1), widths.count - column)
+                for offset in 0..<covered { remaining[column + offset] = max(0, remaining[column + offset] - 1) }
+                writeMergedCell(
+                    writer, widths[column..<(column + covered)].reduce(0, +), span: covered, widths.reduce(0, +), table)
+                column += covered
                 continue
             }
             if cellIndex >= row.cells.count {
@@ -191,6 +193,7 @@ enum DocxTableWriter {
             }
 
             if cell.rowSpan > 1 {
+                coveredSpans[column] = span
                 for offset in 0..<span where column + offset < widths.count {
                     remaining[column + offset] = cell.rowSpan - 1
                 }
@@ -233,10 +236,15 @@ enum DocxTableWriter {
         writer.endElement()
     }
 
-    private static func writeMergedCell(_ writer: XmlWriter, _ width: Int64, _ tableWidth: Int64, _ table: TableBlock) {
+    private static func writeMergedCell(_ writer: XmlWriter, _ width: Int64, span: Int, _ tableWidth: Int64, _ table: TableBlock) {
         writer.startElement("w", "tc", DocxConstants.wordprocessingML)
         writer.startElement("w", "tcPr", DocxConstants.wordprocessingML)
         writeCellWidth(writer, width, tableWidth, table)
+        if span > 1 {
+            writer.startElement("w", "gridSpan", DocxConstants.wordprocessingML)
+            DocxXml.wAttribute(writer, "val", String(span))
+            writer.endElement()
+        }
         DocxXml.empty(writer, "vMerge")
         writer.endElement()
         writer.startElement("w", "p", DocxConstants.wordprocessingML)

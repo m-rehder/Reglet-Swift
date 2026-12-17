@@ -8,6 +8,15 @@ extension PdfBlockRenderer {
     /// reserved area, scaled down to fit the page, text included. A diagram is a figure followed by a small space; an
     /// area takes exactly its height.
     func renderShapeGroup(_ group: ShapeGroup) throws {
+        if group.wrap != .none {
+            try renderFloatingShape(
+                wrap: group.wrap, placement: group.placement, altText: group.altText,
+                nominalWidth: group.width.points, nominalHeight: group.height.points, group.isFigure ? "Figure" : "Div") { width, height, x, y in
+                try self.drawShapeGroup(group, min(1, width / group.width.points), x, y + height)
+            }
+            return
+        }
+
         let spacing = group.isFigure ? min(6, page.height / 10) : 0
         let scale = min(1, min(max(1, page.width) / group.width.points,
                                max(1, page.height - spacing) / group.height.points))
@@ -79,7 +88,9 @@ extension PdfBlockRenderer {
         }
 
         if shape.wrap != .none {
-            try renderFloatingShape(shape, tag, draw)
+            try renderFloatingShape(
+                wrap: shape.wrap, placement: FloatPlacement(shape), altText: shape.altText,
+                nominalWidth: shape.width.points, nominalHeight: max(shape.height.points, 1), tag, draw)
             return
         }
 
@@ -97,30 +108,29 @@ extension PdfBlockRenderer {
     }
 
     private func renderFloatingShape(
-        _ shape: DrawingShape, _ tag: String, _ draw: @escaping (Double, Double, Double, Double) throws -> Void
+        wrap: ImageWrap, placement: FloatPlacement, altText: String?, nominalWidth: Double, nominalHeight: Double,
+        _ tag: String, _ draw: @escaping (Double, Double, Double, Double) throws -> Void
     ) throws {
         let spacing = 6.0
-        let nominalWidth = shape.width.points, nominalHeight = max(shape.height.points, 1)
         let scale = min(1, min(page.width / nominalWidth, max(1, page.height - spacing) / nominalHeight))
         let width = nominalWidth * scale
         let height = nominalHeight * scale
-        let placement = FloatPlacement(shape)
         let (x, top) = try floatingPosition(placement, width, height)
         let leftSide = x - page.left <= page.left + page.width - x - width
         let y = top - height
 
         let page = self.page
         let drawing = {
-            page.beginStructure(tag, shape.altText)
+            page.beginStructure(tag, altText)
             try draw(width, height, x, y)
             page.endStructure()
         }
-        if shape.wrap == .inFront {
+        if wrap == .inFront {
             page.drawDeferred { try? drawing() }
         } else {
             try drawing()
         }
-        switch shape.wrap {
+        switch wrap {
         case .square, .through:
             floatZones.append(FloatZone(
                 left: x, right: x + width, top: top, bottom: y, leftSide: leftSide,

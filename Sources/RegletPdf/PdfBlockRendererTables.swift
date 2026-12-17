@@ -156,9 +156,7 @@ extension PdfBlockRenderer {
     /// Lays out the rows of a table for the given width.
     func layoutTable(_ table: TableBlock, _ availableWidth: Double, depth: Int) throws -> [PdfRowLayout] {
         var result: [PdfRowLayout] = []
-        let logicalColumns = table.rows.isEmpty
-            ? 0
-            : table.rows.map { $0.cells.reduce(0) { $0 + max(1, $1.columnSpan) } }.max()!
+        let logicalColumns = TableLayout.logicalColumns(table)
         if logicalColumns == 0 { return result }
 
         // Outside a fixed layout Word widens a column to its longest word rather than breaking inside it.
