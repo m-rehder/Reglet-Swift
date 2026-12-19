@@ -236,6 +236,10 @@ the reporting path for security vulnerabilities and the supported versions are d
 The PDF/A test uses `verapdf` automatically when its CLI is on `PATH`. Set
 `REGLET_VERAPDF` to an executable path to use another installation.
 
+## Support
+
+Reglet is free and stays free. If it saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/mrehder).
+
 ## License
 
 Reglet is under the **MIT license** (see [`LICENSE`](LICENSE)).
