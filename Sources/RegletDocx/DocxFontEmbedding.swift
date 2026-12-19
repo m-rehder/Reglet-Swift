@@ -37,7 +37,7 @@ enum DocxFontEmbedding {
             let key = MD5.hash(Array("\(entry.family)|\(entry.face.postScriptName)|\(index)".utf8))
             let id = "rId\(index + 1)"
             let name = "fonts/font\(index + 1).odttf"
-            try package.addBinaryPart("word/" + name, obfuscate(entry.face.rawData, key))
+            try package.addBinaryPart("word/" + name, obfuscate(try entry.face.rawData, key))
             try package.addRelationship(fontTablePart, OpcRelationship(id, fontRelationship, name))
             entries.append((entry.family, entry.face, id, key))
         }

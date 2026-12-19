@@ -27,7 +27,12 @@ package final class BlockCollector {
     package func add(_ block: Block) throws {
         try closeLevels(0)
         blocks.append(block)
+        continuationLeft = nil
     }
+
+    /// The text indent (points) of the last list item a reader added, which a further paragraph of the item shares; nil
+    /// after a block of its own.
+    package var continuationLeft: Double?
 
     /// Adds a list item. The level is the depth of the item inside the numbering; the items of
     /// a deeper level become a nested list inside the last item of the level above.

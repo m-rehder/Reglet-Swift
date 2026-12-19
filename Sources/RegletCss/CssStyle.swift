@@ -119,19 +119,41 @@ final class CssStyle {
     var floats: Bool { (float == "left" || float == "right") && position != "absolute" && position != "fixed" }
 
     /// Lays out its content in a block formatting context of its own, which holds the floats inside it.
-    var ownContext: Bool { overflow != "visible" || flowRoot || flexContainer }
+    var ownContext: Bool { overflow != "visible" || flowRoot || itemContainer }
     /// The keyword of `vertical-align`, for table cells (top, middle, bottom; the others stand at the top).
     var verticalAlign = "baseline"
     var fixedTableLayout = false
     /// `display: flex` or `inline-flex` (with `.inlineBlock`): its children are flex items (phase 14).
     var flexContainer = false
+    /// `display: grid` or `inline-grid`: its children are grid items (phase 15).
+    var gridContainer = false
+    /// A flex or grid container: its children are items, blocks whatever their display.
+    var itemContainer: Bool { flexContainer || gridContainer }
+    /// `grid-template-columns` and `-rows`; nil for none.
+    var gridColumns: CssTrackList?
+    var gridRows: CssTrackList?
+    /// The names of `grid-template-areas`, row by row; nil for none.
+    var gridAreas: [[String]]?
+    /// The sizes of implicit tracks, taken in turn.
+    var gridAutoColumns = [CssTrack.auto]
+    var gridAutoRows = [CssTrack.auto]
+    /// `grid-auto-flow: column`.
+    var gridFlowColumn = false
+    /// `grid-auto-flow: dense`.
+    var gridDense = false
+    /// The lines of a grid item: row start, column start, row end, column end (the order of `grid-area`).
+    var gridLines = [CssGridLine](repeating: CssGridLine(), count: 4)
+    /// How a grid's items stand in the width of their areas, with the values of `alignItems`.
+    var justifyItems = "stretch"
+    /// auto (the container's `justifyItems`) or one of its values.
+    var justifySelf = "auto"
     /// row, row-reverse, column or column-reverse.
     var flexDirection = "row"
     /// nowrap, wrap or wrap-reverse.
     var flexWrap = "nowrap"
-    /// flex-start, flex-end, start, end, left, right, center, space-between, space-around or space-evenly (normal is flex-start).
-    var justifyContent = "flex-start"
-    /// stretch, flex-start, flex-end, center or baseline (normal is stretch).
+    /// flex-start, flex-end, start, end, left, right, center, space-between, space-around, space-evenly or
+    /// normal (flex-start; the columns of a grid stretch).
+    var justifyContent = "normal"
     /// stretch, flex-start, flex-end, start, end, center or baseline (normal is stretch).
     var alignItems = "stretch"
     /// How the lines of a wrapping flex container share its cross size: stretch (normal), flex-start, flex-end, start,
@@ -149,8 +171,6 @@ final class CssStyle {
     /// The gaps between rows and between columns of a flex container (normal is 0).
     var rowGap = CssLength.zero
     var columnGap = CssLength.zero
-    /// The original display when it is one 10a lays out as a block (a table part, inline-block, grid).
-    var displayAsBlock: String?
 
     var bold: Bool { fontWeight >= 600 }
 
@@ -211,6 +231,17 @@ final class CssStyle {
         copy.verticalAlign = verticalAlign
         copy.fixedTableLayout = fixedTableLayout
         copy.flexContainer = flexContainer
+        copy.gridContainer = gridContainer
+        copy.gridColumns = gridColumns
+        copy.gridRows = gridRows
+        copy.gridAreas = gridAreas
+        copy.gridAutoColumns = gridAutoColumns
+        copy.gridAutoRows = gridAutoRows
+        copy.gridFlowColumn = gridFlowColumn
+        copy.gridDense = gridDense
+        copy.gridLines = gridLines
+        copy.justifyItems = justifyItems
+        copy.justifySelf = justifySelf
         copy.flexDirection = flexDirection
         copy.flexWrap = flexWrap
         copy.justifyContent = justifyContent
@@ -224,7 +255,6 @@ final class CssStyle {
         copy.order = order
         copy.rowGap = rowGap
         copy.columnGap = columnGap
-        copy.displayAsBlock = displayAsBlock
         return copy
     }
 

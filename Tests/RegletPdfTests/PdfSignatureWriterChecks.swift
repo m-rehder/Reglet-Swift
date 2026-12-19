@@ -172,6 +172,23 @@ final class PdfSignatureWriterChecks: XCTestCase {
         XCTAssertThrowsError(try sign(pades: false) { $0.longTermValidation = material })
     }
 
+    /// The copies break the signature: it is left out (with the DSS), not kept for viewers to report as tampered with
+    /// (.NET ceba156).
+    func testCopiesLeaveOutBrokenSignatures() throws {
+        let material = try PdfValidationData(certificates: [certificate()], ocspResponses: [[1, 2, 3]], crls: [[4, 5]])
+        let data = try sign(pades: true) { $0.longTermValidation = material }
+        let copies = [
+            ("extracted", try PdfPageOperations.extract(data, fromPage: 1, toPage: 1)),
+            ("merged", try PdfPageOperations.merge([data, data])),
+            ("rewritten", try PdfRewriter.rewrite(data)),
+        ]
+        for (label, copy) in copies {
+            XCTAssertTrue(try PdfSignatureReader.read(copy).isEmpty, "no broken signature is left in the \(label) file")
+            XCTAssertFalse(String(decoding: copy, as: UTF8.self).contains("/DSS"), "the \(label) file has no DSS")
+            XCTAssertTrue(try PdfDocumentReader.readPageTexts(copy).joined().contains("signed document"), "the \(label) file is readable")
+        }
+    }
+
     func testAddsDocumentTimestamp() throws {
         let signed = try sign(pades: true)
         let stamped = try PdfDocumentTimestamp.add(to: signed, timestamp: authority())

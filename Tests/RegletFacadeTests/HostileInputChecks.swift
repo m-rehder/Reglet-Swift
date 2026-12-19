@@ -246,8 +246,8 @@ final class HostileInputChecks: XCTestCase {
         XCTAssertTrue(read.warnings.contains { $0.message.contains("formula has more than") }, "\(read.warnings.map(\.message))")
     }
 
-    /// A blank style font name trapped the run resolver (`try!`), a PNG with damaged zlib data must be an
-    /// image error, and a block inside an HTML link trapped the reader (.NET 1d02dc1).
+    /// A blank style font name trapped the run resolver (`try!`), a PNG with damaged zlib data stopped the
+    /// whole PDF (left out and reported since .NET fcc961f), and a block inside an HTML link trapped the reader (.NET 1d02dc1).
     func testWritersRaiseNoRawErrors() throws {
         let paragraph = Paragraph(
             inlines: [try TextRun(text: "x", characterStyleName: "Blank")],
@@ -269,8 +269,13 @@ final class HostileInputChecks: XCTestCase {
         let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] + chunk("IHDR", [0, 0, 0, 10, 0, 0, 0, 10, 8, 2, 0, 0, 0])
             + chunk("IDAT", idat) + chunk("IEND", [])
         let image = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: [try ImageBlock(png, mediaType: .png)])])
-        XCTAssertThrowsError(try write(image, .pdf)) { error in
-            guard case RegletError.image = error else { return XCTFail("\(error)") }
+        var output: [UInt8] = []
+        let damaged = try PdfDocumentWriter.write(image, to: &output)
+        XCTAssertEqual(damaged.warnings.filter { $0.message.contains("damaged PNG") }.count, 1)
+        var strict = PdfWriteOptions()
+        strict.unsupportedContent = .fail
+        XCTAssertThrowsError(try PdfDocumentWriter.write(image, to: &output, options: strict)) { error in
+            guard case RegletError.unsupported = error else { return XCTFail("\(error)") }
         }
 
         for source in ["<div>x<a href=\"https://example.com\"><div>in</div></a></div>",
@@ -320,6 +325,48 @@ final class HostileInputChecks: XCTestCase {
         let pages = try DocumentReader.readPdfPages(pdf)
         XCTAssertGreaterThanOrEqual(pages.count, 20)
         XCTAssertTrue(pages.allSatisfy { $0.contains("HEAD") }, "every page has the header")
+    }
+
+    /// A link or a form field made a header page-dependent (.NET 1a7cf27); cached, it keeps both on every page.
+    func testCachedBandKeepsItsLinksAndFields() throws {
+        let header = HeaderFooter(blocks: [
+            try FormField(.text, name: "name", value: "value"),
+            try Paragraph(inlines: [try Hyperlink(target: "https://example.org/", text: "Link"), TextRun(text: " HEAD")]),
+        ])
+        let blocks: [Block] = (0..<20).flatMap { [Paragraph(TextRun(text: "page \($0)")), PageBreak()] as [Block] }
+        let document = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: blocks, header: header)])
+        let pdf = try write(document, .pdf)
+        let pages = try DocumentReader.readPdfPages(pdf).count
+        let text = String(decoding: pdf, as: UTF8.self)
+        let links = text.components(separatedBy: "/Subtype /Link").count - 1
+        let widgets = text.components(separatedBy: "/Subtype /Widget").count - 1
+        XCTAssertGreaterThanOrEqual(pages, 20)
+        XCTAssertEqual(links, pages, "a link on every page")
+        XCTAssertEqual(widgets, pages, "a widget on every page")
+    }
+
+    /// A footer with a page number is laid out on every page; a long text in it was wrapped whole each time (.NET 77e4a1b).
+    func testLongPageNumberFooterStopsAtTheClip() throws {
+        let footer = HeaderFooter(Paragraph(inlines: [
+            PageNumberField(), TextRun(text: " FOOT " + String(repeating: "ab ", count: 3_000) + "TAIL"), PageCountField(),
+        ]))
+        let blocks: [Block] = (0..<5).flatMap { [Paragraph(TextRun(text: "page \($0)")), PageBreak()] as [Block] }
+        let document = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: blocks, footer: footer)])
+        let pages = try DocumentReader.readPdfPages(try write(document, .pdf))
+        XCTAssertGreaterThanOrEqual(pages.count, 5)
+        XCTAssertTrue(pages.allSatisfy { $0.contains("FOOT") && !$0.contains("TAIL") }, "the top of the footer on every page, nothing below the clip")
+    }
+
+    /// A table in a header taller than its third of the page was drawn whole on every page and clipped (.NET 1a7cf27).
+    func testTallBandTableStopsAtTheClip() throws {
+        let cell = TableCell("HEAD " + String(repeating: "ab ", count: 3_000) + "TAIL")
+        let header = HeaderFooter(try TableBlock(rows: [TableRow(cells: [cell]), TableRow(cells: [TableCell("LASTROW")])]))
+        let blocks: [Block] = (0..<5).flatMap { [Paragraph(TextRun(text: "page \($0)")), PageBreak()] as [Block] }
+        let document = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: blocks, header: header)])
+        let pages = try DocumentReader.readPdfPages(try write(document, .pdf))
+        XCTAssertGreaterThanOrEqual(pages.count, 5)
+        XCTAssertTrue(pages.allSatisfy { $0.contains("HEAD") && !$0.contains("TAIL") && !$0.contains("LASTROW") },
+                      "the top of the table on every page, nothing below the clip")
     }
 
     /// Copies a package and replaces the content of every entry whose name matches.

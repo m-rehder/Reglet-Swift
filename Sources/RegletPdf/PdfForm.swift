@@ -453,7 +453,7 @@ final class PdfFormEditor {
             warnings.append("PDF: the value of the field \"\(field.name)\" is longer than its \(max) characters; it is not filled.")
             return
         }
-        let face = faceFor(shown, field.name)
+        let face = try faceFor(shown, field.name)
         if face == nil && !PdfWinAnsi.canEncode(shown) {
             warnings.append("PDF: the value of the field \"\(field.name)\" has characters Helvetica (WinAnsi) cannot show and no font of the options has them all; it is not filled.")
             return
@@ -495,7 +495,7 @@ final class PdfFormEditor {
         }
         chosen.sort()
         let texts = options.map(\.text).joined(separator: "\n")
-        let face = faceFor(texts, field.name)
+        let face = try faceFor(texts, field.name)
         if face == nil && !PdfWinAnsi.canEncode(texts) {
             warnings.append("PDF: the entries of the list box \"\(field.name)\" have characters Helvetica (WinAnsi) cannot show and no font of the options has them all; it is not filled.")
             return
@@ -558,21 +558,21 @@ final class PdfFormEditor {
     /// height), aligned by `/Q`, background and border of `/MK`, one line in the middle or several lines from the top.
     /// The font that draws a value: the family of the options when one is set (and has all characters), else none
     /// (Helvetica) for a value WinAnsi can show, else the first embeddable font of the options that has them all.
-    private func faceFor(_ text: String, _ field: String) -> FontFace? {
+    private func faceFor(_ text: String, _ field: String) throws -> FontFace? {
         guard let fonts = options.fonts else { return nil }
         if let family = options.fontFamily, fonts.contains(family) {
-            if let chosen = covering(fonts.faces(family), text) { return chosen }
+            if let chosen = try covering(fonts.faces(family), text) { return chosen }
             warnings.append("PDF: the font family \"\(family)\" lacks characters of the value of the field \"\(field)\"; it is drawn in another font.")
         }
         if PdfWinAnsi.canEncode(text) { return nil }
         var candidates: [FontFace] = []
         if let match = fonts.match(nil, bold: false, italic: false) { candidates.append(match.face) }
         for family in fonts.familyNames.sorted() { candidates.append(contentsOf: fonts.faces(family)) }
-        return covering(candidates, text)
+        return try covering(candidates, text)
     }
 
     /// The first embeddable face that has every character of the text (line breaks aside).
-    private func covering(_ candidates: [FontFace], _ text: String) -> FontFace? {
+    private func covering(_ candidates: [FontFace], _ text: String) throws -> FontFace? {
         var seen = Set<ObjectIdentifier>()
         for face in candidates where seen.insert(ObjectIdentifier(face)).inserted {
             if face.embedding == .restricted {
@@ -581,7 +581,8 @@ final class PdfFormEditor {
                 }
                 continue
             }
-            if text.unicodeScalars.allSatisfy({ $0 == "\n" || $0 == "\r" || face.font.glyphId(Int($0.value)) != 0 }) { return face }
+            let font = try face.font
+            if text.unicodeScalars.allSatisfy({ $0 == "\n" || $0 == "\r" || font.glyphId(Int($0.value)) != 0 }) { return face }
         }
         return nil
     }
@@ -589,7 +590,7 @@ final class PdfFormEditor {
     /// The embedded font for a face; its objects are reserved now and written with the used glyphs at the end.
     private func embeddedFont(_ face: FontFace) throws -> PdfEmbeddedFont {
         if let existing = embedded[ObjectIdentifier(face)] { return existing }
-        let font = face.font
+        let font = try face.font
         let layout = try OpenTypeLayout.tryCreate(font)
         let created = PdfEmbeddedFont(
             face: face, font: font, layout: layout, shaper: TextShaper(font, layout, kerning: true, ligatures: true),
@@ -927,7 +928,7 @@ final class PdfFormEditor {
             let options = try field.choiceOptions(file)
             let selected = Set(options.filter { values.contains($0.exportValue) }.map(\.text))
             let texts = options.map(\.text).joined(separator: "\n")
-            let listFace = faceFor(texts, field.name)
+            let listFace = try faceFor(texts, field.name)
             if listFace != nil || PdfWinAnsi.canEncode(texts) {
                 return try writeTextAppearance(field, widget, "", listFace, selected)
             }
@@ -936,7 +937,7 @@ final class PdfFormEditor {
            case let .string(bytes) = try file.resolve(field.value) {
             var text = PdfTextString.decode(bytes)
             if let option = try field.choiceOptions(file).first(where: { $0.exportValue == text }) { text = option.text }
-            let face = faceFor(text, field.name)
+            let face = try faceFor(text, field.name)
             if face != nil || PdfWinAnsi.canEncode(text) { return try writeTextAppearance(field, widget, text, face) }
             warnings.append("PDF: the value of the field \"\(field.name)\" has characters Helvetica cannot show and no font of the options has them all; its own appearance is drawn.")
         }

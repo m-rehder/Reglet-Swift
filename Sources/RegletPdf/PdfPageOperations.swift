@@ -4,7 +4,8 @@ import RegletCore
 /// Page-level operations on existing PDF files (phase AC): extract a page range or merge several
 /// PDFs. The reachable object graph is copied and the page tree rebuilt; inherited page attributes
 /// are pushed down. Forms are not carried over; the outline, named destinations, embedded files and
-/// the metadata of the reference source are.
+/// the metadata of the reference source are. Signatures do not survive: their values are left out and the signature
+/// fields stay empty.
 public enum PdfPageOperations {
     private static let inheritableKeys = ["Resources", "MediaBox", "CropBox", "Rotate"]
 
@@ -151,7 +152,7 @@ public enum PdfPageOperations {
             var entries: [String: PdfValue] = [:]
             for key in dictionary.entries.keys.sorted() {
                 let value = dictionary.entries[key]!
-                if leavesCopiedAnnotations(file, dictionary, key, value) { continue }
+                if leavesCopiedAnnotations(file, dictionary, key, value) || PdfPageOperations.isBrokenSignature(file, dictionary, key, value) { continue }
                 entries[key] = try remap(file, value)
             }
             return PdfDictionary(entries)
@@ -162,6 +163,20 @@ public enum PdfPageOperations {
             guard key == "Parent" || key == "Popup" || key == "IRT", case let .reference(target) = value,
                   dictionary["Rect"] != nil, dictionary["Subtype"] != nil else { return false }
             return !copiedAnnotations.contains(Key(file, target))
+        }
+    }
+
+    /// Whether an entry belongs to a signature the copy breaks: the signature value of a field (it covers the bytes of the
+    /// source file), the catalog's /Perms and /DSS, and the AcroForm's /SigFlags. Left out, the field stays as an empty
+    /// signature field; kept, viewers showed the document as tampered with.
+    static func isBrokenSignature(_ file: PdfFile, _ dictionary: PdfDictionary, _ key: String, _ value: PdfValue) -> Bool {
+        switch key {
+        case "V": return ((try? file.dictionary(value)) ?? nil)?["ByteRange"] != nil
+        case "Perms", "DSS":
+            if case .name("Catalog")? = dictionary["Type"] { return true }
+            return false
+        case "SigFlags": return dictionary["Fields"] != nil
+        default: return false
         }
     }
 

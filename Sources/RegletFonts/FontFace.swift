@@ -20,12 +20,17 @@ public enum FontEmbeddingPermission: CaseIterable, Sendable {
 /// OpenType fonts (OTTO) and collections (TTC) are rejected. The instance is
 /// immutable and can be used in parallel.
 public final class FontFace: @unchecked Sendable {
-    package let data: [UInt8]
-    package let font: TrueTypeFont
+    /// What the font says about itself; of an installed font without its data (see `font`).
+    package let info: TrueTypeFont
+    /// Where an installed font is read from when it is first needed; nil for a font whose data is here.
+    private let installed: (path: String, index: Int)?
+    private let lock = NSLock()
+    // shortcut: an installed font stays in memory once used, give it back when a process that uses many of them needs that.
+    private var read: TrueTypeFont?
 
-    private init(data: [UInt8], font: TrueTypeFont) {
-        self.data = data
-        self.font = font
+    private init(_ font: TrueTypeFont, installed: (path: String, index: Int)? = nil) {
+        info = font
+        self.installed = installed
 
         switch font.embeddingFlags & 0xF {
         case 0:
@@ -42,44 +47,56 @@ public final class FontFace: @unchecked Sendable {
     }
 
     /// Family name per font file (typographic family, otherwise name ID 1).
-    public var familyName: String { font.familyName }
+    public var familyName: String { info.familyName }
     /// Style name per font file, e.g. "Bold Italic".
-    public var styleName: String { font.subfamilyName }
+    public var styleName: String { info.subfamilyName }
     /// PostScript name per font file.
-    public var postScriptName: String { font.postScriptName }
+    public var postScriptName: String { info.postScriptName }
     /// Weight (100–900; 400 = normal, 700 = bold).
-    public var weight: Int { font.weightClass }
+    public var weight: Int { info.weightClass }
     /// Whether the file contains a bold style.
-    public var isBold: Bool { font.isBold }
+    public var isBold: Bool { info.isBold }
     /// Whether the file contains an italic or oblique style.
-    public var isItalic: Bool { font.isItalic }
+    public var isItalic: Bool { info.isItalic }
     /// Number of glyphs.
-    public var glyphCount: Int { font.numGlyphs }
-    /// The bytes of the font file (paged HTML embeds them as `@font-face`).
-    package var fileData: [UInt8] { data }
+    public var glyphCount: Int { info.numGlyphs }
     /// Font design units per em (`head.unitsPerEm`).
-    public var unitsPerEm: Int { font.unitsPerEm }
+    public var unitsPerEm: Int { info.unitsPerEm }
     /// Ascender above the baseline in font units (`hhea.ascender`), as the PDF writer uses it.
-    public var ascent: Int { font.ascender }
+    public var ascent: Int { info.ascender }
     /// Descender below the baseline in font units, as a positive value (`-hhea.descender`).
-    public var descent: Int { -font.descender }
+    public var descent: Int { -info.descender }
     /// Extra gap between lines in font units (`hhea.lineGap`).
-    public var lineGap: Int { font.lineGap }
+    public var lineGap: Int { info.lineGap }
     /// Embedding right per OS/2 `fsType`.
     public let embedding: FontEmbeddingPermission
 
     /// Whether the outlines may be embedded: not for a restricted license and
     /// not if the font only allows bitmap embedding (fsType bit 9).
     public var canEmbed: Bool {
-        embedding != .restricted && (font.embeddingFlags & 0x200) == 0
+        embedding != .restricted && (info.embeddingFlags & 0x200) == 0
     }
 
     /// Whether the font may be reduced to the used glyphs when embedding
     /// (fsType bit 8 not set).
-    public var allowsSubsetting: Bool { (font.embeddingFlags & 0x100) == 0 }
+    public var allowsSubsetting: Bool { (info.embeddingFlags & 0x100) == 0 }
+
+    /// The parsed font for the writers; an installed one is read when it is first needed.
+    /// - Throws: `RegletError.font` when the file of an installed font is gone.
+    package var font: TrueTypeFont {
+        get throws {
+            guard let installed else { return info }
+            lock.lock()
+            defer { lock.unlock() }
+            if let read { return read }
+            let font = try Self.readInstalled(installed.path, installed.index)
+            read = font
+            return font
+        }
+    }
 
     /// The unchanged bytes of the font file.
-    package var rawData: [UInt8] { data }
+    package var rawData: [UInt8] { get throws { try font.rawData } }
 
     /// Loads and validates a font from bytes; of a collection (`.ttc`) its first font. The bytes are copied.
     /// - Throws: `RegletError.font` if the file is corrupted; `RegletError.unsupported` for CFF or an unsupported
@@ -131,9 +148,34 @@ public final class FontFace: @unchecked Sendable {
     private static func of(_ data: [UInt8]) throws -> FontFace {
         do {
             // `[UInt8]` is a value type, so the initializer already holds a copy.
-            return FontFace(data: data, font: try TrueTypeFont.load(data))
+            return FontFace(try TrueTypeFont.load(data))
         } catch let error as FontParseError {
             throw map(error)
+        }
+    }
+
+    /// The fonts of a file that can be used, without their data, which is read again when a font is needed: the installed
+    /// fonts are hundreds of megabytes, of which a document takes a few. One broken directory skips the whole file.
+    package static func scan(_ path: String) -> [FontFace] {
+        guard let data = try? readFile(path), let offsets = try? TrueTypeFont.collectionOffsets(data) ?? [0] else { return [] }
+        if offsets != [0] {
+            guard offsets.allSatisfy({ (try? TrueTypeFont.memberTables(data, $0)) != nil }) else { return [] }
+        }
+        return offsets.enumerated().compactMap { index, start in
+            guard let font = try? TrueTypeFont.load(data, start: start) else { return nil }
+            font.dropData()
+            return FontFace(font, installed: (path, index))
+        }
+    }
+
+    private static func readInstalled(_ path: String, _ index: Int) throws -> TrueTypeFont {
+        let data = try readFile(path)
+        return try parse {
+            guard let offsets = try TrueTypeFont.collectionOffsets(data) else { return try TrueTypeFont.load(data) }
+            guard index < offsets.count else {
+                throw FontParseError.malformed("The font file '\(URL(fileURLWithPath: path).lastPathComponent)' has changed since the fonts were listed.")
+            }
+            return try TrueTypeFont.load(try TrueTypeFont.extractMember(data, offsets[index]))
         }
     }
 
@@ -161,8 +203,8 @@ public final class FontFace: @unchecked Sendable {
         return [UInt8](data)
     }
 
-    /// Whether the font contains a glyph for the code point.
-    public func supports(_ codePoint: Int) -> Bool { font.glyphId(codePoint) != 0 }
+    /// Whether the font contains a glyph for the code point (an installed font whose file is gone has none).
+    public func supports(_ codePoint: Int) -> Bool { ((try? font) ?? info).glyphId(codePoint) != 0 }
 
     /// Whether the font can render all characters of the text.
     public func canRender(_ text: String) -> Bool { missingCodePoints(text).isEmpty }

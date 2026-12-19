@@ -322,9 +322,13 @@ private final class HtmlBuilder {
             }
             switch item.kind {
             case .line where item.height.points == 0 || item.width.points == 0:
+                if item.startArrow != .none || item.endArrow != .none {
+                    try report("The arrowheads of a line in a positioned area")
+                }
                 css += (item.height.points == 0 ? ";border-top:" : ";border-left:") + (border ?? "1pt solid #000")
             case .line, .freeform:
                 try report("A slanted line or a freeform shape in a positioned area")
+                try writeLabel(item)
                 continue
             default:
                 if let border { css += ";border:" + border }
@@ -336,12 +340,35 @@ private final class HtmlBuilder {
                 }
             }
             out += "<div style=\"\(css)\">"
-            if let content = item.content {
+            if item.kind == .textBox, let content = item.content {
                 out += "\n"
                 try blocks(content)
             }
             out += "</div>\n"
+            try writeLabel(item)
         }
+        out += "</div>\n"
+    }
+
+    /// The label of a line or freeform in a positioned area: aligned in its box as in the PDF, outside the box so that it is
+    /// not clipped.
+    private func writeLabel(_ item: DrawingShape) throws {
+        guard item.kind != .textBox, let content = item.content else { return }
+        // The aligned edge or middle of the label at the same place in the box, moved by its offsets.
+        let (across, shiftX): (Double, String) = switch item.labelHorizontalAlignment {
+        case .left: (0, "0")
+        case .right: (1, "-100%")
+        default: (0.5, "-50%")
+        }
+        let (down, shiftY): (Double, String) = switch item.labelVerticalAlignment {
+        case .top: (0, "0")
+        case .bottom: (1, "-100%")
+        default: (0.5, "-50%")
+        }
+        let left = try Length(points: (item.offsetX?.points ?? 0) + item.width.points * across + item.labelOffsetX.points)
+        let top = try Length(points: (item.offsetY?.points ?? 0) + item.height.points * down + item.labelOffsetY.points)
+        out += "<div style=\"position:absolute;transform:translate(\(shiftX),\(shiftY));white-space:nowrap;left:\(Self.pt(left));top:\(Self.pt(top))\">\n"
+        try blocks(content)
         out += "</div>\n"
     }
 
@@ -363,6 +390,7 @@ private final class HtmlBuilder {
         if field.readOnly { out += (tag == "input" && field.kind != .text) || tag == "select" ? " disabled" : " readonly" }
         if field.required { out += " required" }
         if let toolTip = field.toolTip { out += " title=\"" + Self.escape(toolTip) + "\"" }
+        if field.kind == .text, let placeholder = field.placeholder { out += " placeholder=\"" + Self.escape(placeholder) + "\"" }
         out += " style=\"width:" + Self.pt(field.width) + ";height:" + Self.pt(field.height) + (field.fontSize.map { ";font-size:" + Self.pt($0) } ?? "") + "\">"
         switch tag {
         case "textarea":

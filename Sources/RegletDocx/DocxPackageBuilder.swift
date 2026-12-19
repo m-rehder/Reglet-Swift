@@ -43,6 +43,12 @@ enum DocxPackageBuilder {
         isCancelled: @escaping () -> Bool
     ) throws -> [UInt8] {
         try DocumentLimits.enforce(document, limits: options.limits)
+        // OF-C03: an internal link or a page reference whose bookmark is missing, or that points into a header or footer,
+        // is written as it is but leads nowhere. Word shows an error for it when the field is updated; the library says so
+        // in the write warnings instead.
+        for reference in ReferenceScan.find(document) {
+            try handler.report("DOCX: \(reference.message)")
+        }
         return try DocxStyleNames.with(document) {
             try buildCore(document, options, handler, progress: progress, isCancelled: isCancelled)
         }

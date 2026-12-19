@@ -50,14 +50,13 @@ enum HtmlStyles {
         return v
     }
 
+    /// The last value of each property. A function the reader does not know (`calc()`, `rgba()`, a gradient) leaves the value
+    /// before it, which authors write for such readers.
     static func declarations(_ style: String?) -> [String: String] {
         var result: [String: String] = [:]
-        guard let style, !trim(style).isEmpty else { return result }
-        for part in style.split(separator: ";", omittingEmptySubsequences: false) {
-            let p = String(part)
-            if let colon = p.firstIndex(of: ":"), colon != p.startIndex {
-                result[trim(String(p[..<colon])).lowercased()] = trim(String(p[p.index(after: colon)...]))
-            }
+        for (name, value) in HtmlStylesheet.allDeclarations(style)
+        where !value.contains("(") || parseColor(value) != nil || result[name] == nil {
+            result[name] = value
         }
         return result
     }

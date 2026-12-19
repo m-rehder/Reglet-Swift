@@ -84,8 +84,10 @@ enum OdtSignatureWriter {
             }
             unsigned = combined
         } else {
-            unsigned = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><dsig:document-signatures xmlns:dsig=\"\(dsig)\" "
-                + "dsig:version=\"1.2\">" + signature + "</dsig:document-signatures>"
+            // No dsig:version, as LibreOffice writes it: its prefix would be in scope of the signature, and LibreOffice
+            // verifies the signature element rebuilt without the declarations of the root, so it found the signature invalid.
+            unsigned = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><document-signatures xmlns=\"\(dsig)\">"
+                + signature + "</document-signatures>"
         }
         let parsed = try XmlPullParser.parse(Array(unsigned.utf8))
         guard let target = parsed.descendantsAndSelf().first(where: {

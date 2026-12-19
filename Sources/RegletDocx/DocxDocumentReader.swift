@@ -110,6 +110,9 @@ public enum DocxDocumentReader {
             relationships: try readRelationships(zip),
             externalRelationships: try readExternalRelationships(zip))
         resources.headingStyles = try readHeadingStyles(zip)
+        resources.numbering = numbering
+        resources.evenAndOddHeaders = try readXml(zip, DocxConstants.settingsPart)?.firstElement(w, "evenAndOddHeaders")
+            .map(DocxStyleReading.isOn) ?? false
         resources.defaultFontSize = try DocxStyleReading.readDocumentDefaults(stylesPart).fontSize
         resources.tableStyles = readTableStyles(stylesPart)
         resources.paragraphDefaults = paragraphDefaults
@@ -167,6 +170,8 @@ public enum DocxDocumentReader {
         var externalRelationships: [String: String]?
         /// Paragraph style id → heading level 1–6 (from styles.xml).
         var headingStyles: [String: Int] = [:]
+        /// The numbering definitions (numbering.xml), for the lists inside text boxes.
+        var numbering: [String: NumberingDefinition] = [:]
         var tableStyles: [String: TableStyle] = [:]
         var defaultFontSize = DocumentDefaults.default.fontSize
         /// Whether the content being read stands in a table cell.
@@ -182,6 +187,9 @@ public enum DocxDocumentReader {
         var paragraphRunFormats: [String: XmlElement?] = [:]
         /// The ids of the named styles kept in the model.
         var namedStyleIds: Set<String> = []
+        /// Whether the settings turn on different bands for even pages (`w:evenAndOddHeaders`); Word ignores the even
+        /// bands otherwise.
+        var evenAndOddHeaders = false
 
         /// The non-empty run formatting of a paragraph style.
         func runFormat(_ styleName: String?) throws -> RunFormat? {
@@ -280,7 +288,7 @@ public enum DocxDocumentReader {
             base: Int?.none
         ) { inherited, id in byId[id].flatMap(headingLevelOf) ?? inherited }
         for (id, level) in levels {
-            if let level { result[id] = level }
+            if let level, level > 0 { result[id] = level }
         }
 
         return result
@@ -295,14 +303,17 @@ public enum DocxDocumentReader {
                 return (1...6).contains(named) ? named : nil
             }
 
-            if let outline = style.firstElement(w, "pPr")?.firstElement(w, "outlineLvl")?
-                .attribute(w, "val"), let value = parseNoneInteger(Substring(outline)),
-                (0...5).contains(value) {
-                return value + 1
-            }
-
-            return nil
+            // 0 marks a style that states body text (Word's "TOC Heading" is based on "heading 1" with level 9): it does not
+            // take the level of its base.
+            return outlineLevel(style.firstElement(w, "pPr"))
         }
+    }
+
+    /// The heading level of a w:outlineLvl: 1 to 6, 0 for body text and levels Reglet has no heading for, nil without one.
+    private static func outlineLevel(_ pPr: XmlElement?) -> Int? {
+        guard let outline = pPr?.firstElement(w, "outlineLvl")?.attribute(w, "val"),
+              let value = parseNoneInteger(Substring(outline)) else { return nil }
+        return (0...5).contains(value) ? value + 1 : 0
     }
 
     /// Parses a non-negative integer with .NET's `NumberStyles.None`: digits
@@ -463,7 +474,7 @@ public enum DocxDocumentReader {
         }
 
         var created: Date?
-        if let raw = readFirst(dcterms, "created"), let parsed = parseDate(raw) {
+        if let raw = readFirst(dcterms, "created"), let parsed = parseDate(raw, local: true) {
             created = parsed
         }
 
@@ -492,7 +503,10 @@ public enum DocxDocumentReader {
     /// `DateTimeOffset.TryParse(..., RoundtripKind)` does. Handles the
     /// timezone-qualified form Word writes first; falls back to a local
     /// timestamp and a date-only value.
-    static func parseDate(_ text: String) -> Date? {
+    static func parseDate(_ text: String) -> Date? { parseDate(text, local: false) }
+
+    /// `local`: a timestamp without an offset is local time (as .NET's RoundtripKind for the core properties), else UTC.
+    static func parseDate(_ text: String, local: Bool) -> Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = formatter.date(from: text) { return date }
@@ -501,7 +515,7 @@ public enum DocxDocumentReader {
 
         let fallback = DateFormatter()
         fallback.locale = Locale(identifier: "en_US_POSIX")
-        fallback.timeZone = TimeZone(identifier: "UTC")
+        fallback.timeZone = local ? TimeZone.current : TimeZone(identifier: "UTC")
         for format in [
             "yyyy-MM-dd'T'HH:mm:ss",
             "yyyy-MM-dd HH:mm:ss",
@@ -601,6 +615,7 @@ public enum DocxDocumentReader {
         var sections: [Section] = []
         let currentBlocks = BlockCollector()
         var pendingSectionProps: SectionProps?
+        var previousProps: SectionProps?
 
         let bodyElements = body.elements
         // Only the last element before the body's sectPr can be the closing paragraph.
@@ -619,9 +634,8 @@ public enum DocxDocumentReader {
                let boundarySectPr = child.firstElement(w, "pPr")?.firstElement(w, "sectPr") {
                 // The paragraph with the section end may itself carry text.
                 try parseParagraph(child, currentBlocks, numbering, resources, warnings)
-                sections.append(try buildSection(
-                    currentBlocks.take(), parseSectionProperties(boundarySectPr),
-                    numbering, resources, warnings))
+                previousProps = inherit(parseSectionProperties(boundarySectPr), previousProps)
+                sections.append(try buildSection(currentBlocks.take(), previousProps, numbering, resources, warnings))
                 continue
             }
 
@@ -629,8 +643,19 @@ public enum DocxDocumentReader {
         }
 
         sections.append(try buildSection(
-            currentBlocks.take(), pendingSectionProps, numbering, resources, warnings))
+            currentBlocks.take(), inherit(pendingSectionProps, previousProps), numbering, resources, warnings))
         return sections
+    }
+
+    /// A section without a band reference of a kind shows the band of the section before it (Word); an explicit reference,
+    /// even to an empty band, stays its own.
+    private static func inherit(_ props: SectionProps?, _ previous: SectionProps?) -> SectionProps? {
+        guard var props, let previous else { return props }
+        props.headerReference = props.headerReference ?? previous.headerReference
+        props.footerReference = props.footerReference ?? previous.footerReference
+        props.evenHeaderReference = props.evenHeaderReference ?? previous.evenHeaderReference
+        props.evenFooterReference = props.evenFooterReference ?? previous.evenFooterReference
+        return props
     }
 
     private static func buildSection(
@@ -652,8 +677,9 @@ public enum DocxDocumentReader {
             footer: try readBand(p.footerReference, numbering, resources, warnings),
             firstHeader: try readBand(p.firstHeaderReference, numbering, resources, warnings, keepEmpty: true),
             firstFooter: try readBand(p.firstFooterReference, numbering, resources, warnings, keepEmpty: true),
-            evenHeader: try readBand(p.evenHeaderReference, numbering, resources, warnings),
-            evenFooter: try readBand(p.evenFooterReference, numbering, resources, warnings),
+            // Without w:evenAndOddHeaders Word shows the default bands on even pages too.
+            evenHeader: resources.evenAndOddHeaders ? try readBand(p.evenHeaderReference, numbering, resources, warnings) : nil,
+            evenFooter: resources.evenAndOddHeaders ? try readBand(p.evenFooterReference, numbering, resources, warnings) : nil,
             pageNumberStart: p.pageNumberStart,
             textColumns: p.textColumns,
             startType: p.startType,
@@ -969,9 +995,11 @@ public enum DocxDocumentReader {
             itemStyle = runFormat?.applyTo(itemStyle) ?? itemStyle
             blocks.addListItem(
                 list.definition, list.level,
-                inlines.isEmpty
+                // Word numbers an empty list paragraph too.
+                inlines.isEmpty && !isEmptyParagraph(p)
                     ? ListItem(blocks: [])
                     : ListItem(Paragraph(inlines: inlines, style: itemStyle)))
+            blocks.continuationLeft = ListIndents.itemLeft(list.definition.levels[index], index, itemStyle)
             return
         }
 
@@ -1010,6 +1038,20 @@ public enum DocxDocumentReader {
         }
 
         paragraphStyle = try liftMarkFont(paragraphStyle, &segments, p)
+
+        // A further paragraph of a list item, as Word and Reglet write it: no number, the item's text indent and no
+        // first-line indent of its own. It joins the item instead of following the list.
+        if blocks.inList, let itemLeft = blocks.continuationLeft, segments.count == 1, !segments[0].isEmpty || isEmptyParagraph(p) {
+            let inheritedFormat = styleName.flatMap { resources.paragraphStyleFormatsWithDefaults[$0] ?? nil } ?? resources.paragraphDefaults
+            let own = indentOf(pPr?.firstElement(w, "ind"))
+            let style = indentOf(inheritedFormat?.firstElement(w, "ind"))
+            if let left = own.left ?? style.left, abs(left - itemLeft) < 0.01, abs(own.firstLine ?? style.firstLine ?? 0) < 0.01 {
+                blocks.addToLastItem(Paragraph(
+                    inlines: segments[0], style: paragraphStyle.copy { $0.leftIndent = nil; $0.firstLineIndent = nil },
+                    sourceStyleBase: sourceBase))
+                return
+            }
+        }
 
         // An empty paragraph is a line of its own (its mark gives it height), unless it only carries a section boundary.
         // Only a paragraph empty in the file counts: one whose drawing, picture or object was not mapped stays away.
@@ -1161,6 +1203,8 @@ public enum DocxDocumentReader {
     private static func headingLevel(
         _ styleName: String?, _ pPr: XmlElement?, _ resources: DocxResources
     ) -> Int? {
+        // The paragraph's own outline level comes before its style's, as in Word.
+        if let direct = outlineLevel(pPr) { return direct > 0 ? direct : nil }
         if let styleName {
             if let fromStyles = resources.headingStyles[styleName] {
                 return fromStyles
@@ -1170,11 +1214,6 @@ public enum DocxDocumentReader {
                (1...6).contains(level) {
                 return level
             }
-        }
-
-        if let outline = pPr?.firstElement(w, "outlineLvl")?.attribute(w, "val"),
-           let value = parseNoneInteger(Substring(outline)), (0...5).contains(value) {
-            return value + 1
         }
 
         return nil
@@ -1391,7 +1430,7 @@ public enum DocxDocumentReader {
                 let childName = child.name
                 if childName == wFldChar {
                     try flush()
-                    handleFieldChar(child.attribute(w, "fldCharType"))
+                    handleFieldChar(child.attribute(w, "fldCharType"), locked: ["1", "true", "on"].contains(child.attribute(w, "fldLock") ?? ""))
                     continue
                 }
 
@@ -1503,10 +1542,12 @@ public enum DocxDocumentReader {
             }
         }
 
-        private func handleFieldChar(_ type: String?) {
+        private func handleFieldChar(_ type: String?, locked: Bool) {
             switch type {
             case "begin":
-                fields.append(FieldState())
+                let field = FieldState()
+                field.locked = locked
+                fields.append(field)
             case "separate":
                 if let field = fields.last {
                     finishInstruction(field)
@@ -1522,6 +1563,10 @@ public enum DocxDocumentReader {
                             if let replacement = try? PageRefField(bookmarkName: pageRef.bookmarkName, result: result?.isEmpty == false ? result : nil) {
                                 segments[location.0][location.1] = replacement
                             }
+                        } else if segments[location.0][location.1] is DateField,
+                                  result?.isEmpty ?? true || !(field.locked || Self.keepsDate(field.instruction)) {
+                            // DATE is today's date when Word opens the document; a locked one, and the creation and save
+                            // dates, keep the date they show (a date field has no stored value of its own).
                         } else if let replacement = try? Field(instruction: field.instruction.trimmingCharacters(in: .whitespacesAndNewlines), result: result) {
                             segments[location.0][location.1] = replacement
                         }
@@ -1537,8 +1582,8 @@ public enum DocxDocumentReader {
             field.instructionDone = true
             if let inline = fieldFor(field.instruction) {
                 field.mapped = true
-                // (a page reference keeps its cached page number as well)
-                field.general = inline is Field || inline is PageRefField
+                // (a page reference keeps its cached page number as well, a date field the date it shows)
+                field.general = inline is Field || inline is PageRefField || inline is DateField
                 // When called, the field itself is not yet in the result part
                 // (or already removed); inMappedFieldResult therefore only
                 // affects enclosing fields.
@@ -1547,6 +1592,12 @@ public enum DocxDocumentReader {
                     segments[segments.count - 1].append(inline)
                 }
             }
+        }
+
+        /// A creation or save date shows a date of the document, not today's.
+        private static func keepsDate(_ instruction: String) -> Bool {
+            let trimmed = instruction.drop(while: { $0.isWhitespace }).uppercased()
+            return trimmed.hasPrefix("CREATEDATE") || trimmed.hasPrefix("SAVEDATE")
         }
 
         private func fieldFor(_ instruction: String?) -> Inline? {
@@ -2108,14 +2159,13 @@ public enum DocxDocumentReader {
         private func readTextBoxContent(_ content: XmlElement) throws -> [Block] {
             let collector = BlockCollector()
             for child in content.elements {
-                try DocxDocumentReader.parseBodyElement(child, collector, [:], resources, warnings)
+                try DocxDocumentReader.parseBodyElement(child, collector, resources.numbering, resources, warnings)
             }
-            let all = collector.toList()
-            let kept = all.filter { $0 is Paragraph || $0 is Heading }
-            if kept.count != all.count {
-                warnings.warn("DOCX: a text box holds only paragraphs when read; other content in it is not mapped.")
+            let content = try TextBoxContent.flatten(collector.toList())
+            if content.simplified {
+                warnings.warn("DOCX: a box or picture inside a text box gives its blocks when read; other content in it is not mapped.")
             }
-            return kept
+            return content.blocks
         }
 
         /// Reads a text box as Word 2007 and older write it (VML: a shape in `w:pict` with `v:textbox`): its size, position,
@@ -2123,6 +2173,8 @@ public enum DocxDocumentReader {
         private func readVmlTextBox(_ pict: XmlElement) throws -> Bool {
             let vml = DocxVml.namespace
             if let group = pict.firstElement(vml, "group") { return try readVmlGroup(group) }
+            let vmlElements = pict.elements.filter { $0.name.namespace == vml }
+            if vmlElements.count == 1, vmlElements[0].name.localName == "line" { return readVmlLine(vmlElements[0]) }
             let shapes = pict.elements.filter { $0.firstElement(vml, "textbox")?.firstElement(w, "txbxContent") != nil }
             guard shapes.count == 1 else { return false }
             return try readVmlShape(shapes[0], DocxVml.style(shapes[0]))
@@ -2151,9 +2203,83 @@ public enum DocxDocumentReader {
                     offsetX: placement.offsetX, offsetY: placement.offsetY,
                     horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
                     horizontalAlignment: placement.horizontalAlignment, verticalAlignment: placement.verticalAlignment,
-                    altText: shape.attribute("", "alt")))
+                    altText: shape.attribute("", "alt"),
+                    textInsets: Self.vmlInsets(shape.firstElement(DocxVml.namespace, "textbox")?.attribute("", "inset")),
+                    // mso-fit-shape-to-text sits in the style of v:textbox.
+                    growsWithText: (shape.firstElement(DocxVml.namespace, "textbox")?.attribute("", "style") ?? "")
+                        .replacingOccurrences(of: " ", with: "").split(separator: ";")
+                        .contains { $0 == "mso-fit-shape-to-text:t" || $0 == "mso-fit-shape-to-text:true" }))
                 return true
             } catch is RegletError {
+                return false
+            }
+        }
+
+        /// Reads a line as Word 2007 and older write it (`v:line` from one point to another): its outline, dash and arrowheads
+        /// (`v:stroke`), placed by its ends. False without both ends.
+        private func readVmlLine(_ line: XmlElement) -> Bool {
+            func point(_ value: String?) -> (x: Double, y: Double)? {
+                let parts = (value ?? "0,0").split(separator: ",", omittingEmptySubsequences: false)
+                guard parts.count == 2, let x = DocxVml.length(parts[0].trimmingCharacters(in: .whitespaces)),
+                      let y = DocxVml.length(parts[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+                return (x, y)
+            }
+            guard let from = point(line.attribute("", "from")), let to = point(line.attribute("", "to")), from != to else { return false }
+            let style = DocxVml.style(line)
+            let outline = DocxVml.isOff(line.attribute("", "stroked"))
+                ? (color: nil, ok: true) : DocxVml.color(line.attribute("", "strokecolor") ?? "black")
+            if !outline.ok {
+                warnings.warn("DOCX: a shape color that is not a plain RGB value is not mapped when reading.")
+            }
+            let stroke = line.firstElement(DocxVml.namespace, "stroke")
+            func arrow(_ value: String?) -> ShapeArrow {
+                switch value {
+                case "block": .triangle
+                case "classic": .stealth
+                case "diamond": .diamond
+                case "oval": .oval
+                case "open": .open
+                default: .none
+                }
+            }
+            func size(_ value: String?) -> ShapeArrowSize {
+                switch value {
+                case "narrow", "short": .small
+                case "wide", "long": .large
+                default: .medium
+                }
+            }
+            func value(_ name: String) -> String? { stroke?.attribute("", name) }
+            let dash: ShapeDash = switch value("dashstyle") {
+            case nil, "solid": .solid
+            case "dot", "shortdot", "1 1": .dot
+            default: .dash
+            }
+            // A line of the model falls to the right from its start; one drawn the other way swaps its ends, one that rises is a path.
+            let backwards = to.x < from.x || (to.x == from.x && to.y < from.y)
+            let (start, end) = backwards ? (to, from) : (from, to)
+            let (width, height) = (abs(to.x - from.x), abs(to.y - from.y))
+            let rises = end.y < start.y
+            let (startEnd, endEnd) = backwards ? ("end", "start") : ("start", "end")
+            let placement = DocxVml.placement(line, style, inTableCell: resources.inTableCell)
+            let floating = style["position"] == "absolute"
+            let weight = DocxVml.length(line.attribute("", "strokeweight")) ?? 0
+            do {
+                let steps = rises ? [ShapePathStep(.moveTo, x: .zero, y: try Length(points: height)), ShapePathStep(.lineTo, x: try Length(points: width), y: .zero)] : nil
+                images.append(try DrawingShape(
+                    rises ? .freeform : .line, width: Length(points: width), height: Length(points: height), path: steps,
+                    outline: outline.color, outlineWidth: Length(points: weight > 0 ? weight : 0.75), dash: dash,
+                    startArrow: arrow(value(startEnd + "arrow")), endArrow: arrow(value(endEnd + "arrow")),
+                    startArrowWidth: size(value(startEnd + "arrowwidth")), startArrowLength: size(value(startEnd + "arrowlength")),
+                    endArrowWidth: size(value(endEnd + "arrowwidth")), endArrowLength: size(value(endEnd + "arrowlength")),
+                    wrap: inGroup ? .none : DocxVml.wrap(line, style),
+                    // The ends place a floating line: they count from its anchor.
+                    offsetX: floating ? Length(points: min(from.x, to.x) + (placement.offsetX?.points ?? 0)) : nil,
+                    offsetY: floating ? Length(points: min(from.y, to.y) + (placement.offsetY?.points ?? 0)) : nil,
+                    horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
+                    altText: line.attribute("", "alt")))
+                return true
+            } catch {
                 return false
             }
         }
@@ -2212,7 +2338,8 @@ public enum DocxDocumentReader {
             let custom = spPr?.firstElement(a, "custGeom")?.firstElement(a, "pathLst")?.firstElement(a, "path")
 
             let kind: ShapeKind?
-            if content != nil { kind = .textBox }
+            // The text of a line or a custom path is its label.
+            if content != nil, custom == nil, preset != "line", preset != "straightConnector1" { kind = .textBox }
             else if custom != nil { kind = .freeform }
             else {
                 switch preset {
@@ -2267,27 +2394,77 @@ public enum DocxDocumentReader {
             case "sysDot", "dot": dash = .dot
             default: dash = .solid
             }
+            // a:headEnd is the start of the path, a:tailEnd its end; a line flipped horizontally runs the other way than the model's.
+            func arrow(_ end: XmlElement?) -> ShapeArrow {
+                switch end?.attribute("", "type") {
+                case "triangle": return .triangle
+                case "stealth": return .stealth
+                case "diamond": return .diamond
+                case "oval": return .oval
+                case "arrow": return .open
+                default: return .none
+                }
+            }
+            func size(_ end: XmlElement?, _ attribute: String) -> ShapeArrowSize {
+                switch end?.attribute("", attribute) {
+                case "sm": .small
+                case "lg": .large
+                default: .medium
+                }
+            }
+            let (head, tail) = (line?.firstElement(a, "headEnd"), line?.firstElement(a, "tailEnd"))
+            var (startArrow, endArrow) = kind == .line || kind == .freeform ? (arrow(head), arrow(tail)) : (ShapeArrow.none, ShapeArrow.none)
+            var (startSize, endSize) = ((size(head, "w"), size(head, "len")), (size(tail, "w"), size(tail, "len")))
+            if custom == nil, InlineReader.isFlipped(xfrm, "flipH") {
+                (startArrow, endArrow) = (endArrow, startArrow)
+                (startSize, endSize) = (endSize, startSize)
+            }
             let outlineWidth = line?.attribute("", "w").flatMap { Int64($0) }.flatMap { $0 > 0 ? $0 : nil }
                 .flatMap { try? Length(points: Double($0) / 12700.0) }
             let rotation = spPr?.firstElement(a, "xfrm")?.attribute("", "rot").flatMap { Int64($0) }.map { Double($0) / 60000.0 } ?? 0
             let docPr = drawing.descendants().first { $0.name == DocxDocumentReader.name(wp, "docPr") }
             var placement = imagePlacement(anchor)
-            if let blocks, fill == nil, outline == nil, rotation == 0, placement.offsetX != nil,
+            if kind == .textBox, let blocks, fill == nil, outline == nil, rotation == 0, placement.offsetX != nil,
                wsp.firstElement(wps, "bodyPr")?.attribute("", "wrap") == "none" {
                 (width, placement) = fitUnwrapped(blocks, width, placement)
             }
             do {
                 images.append(try DrawingShape(
                     kind, width: width, height: height, content: blocks, path: steps,
-                    fill: fill, outline: outline, outlineWidth: outlineWidth, dash: dash, rotation: rotation,
+                    fill: fill, outline: outline, outlineWidth: outlineWidth, dash: dash,
+                    startArrow: startArrow, endArrow: endArrow,
+                    startArrowWidth: startSize.0, startArrowLength: startSize.1, endArrowWidth: endSize.0, endArrowLength: endSize.1,
+                    rotation: rotation,
                     wrap: imageWrap(anchor),
                     offsetX: placement.offsetX, offsetY: placement.offsetY,
                     horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
                     horizontalAlignment: placement.horizontalAlignment, verticalAlignment: placement.verticalAlignment,
-                    altText: docPr?.attribute("", "descr")))
+                    altText: docPr?.attribute("", "descr"),
+                    textInsets: kind == .textBox ? Self.bodyInsets(wsp.firstElement(wps, "bodyPr")) : nil,
+                    growsWithText: kind == .textBox && wsp.firstElement(wps, "bodyPr")?.firstElement(a, "spAutoFit") != nil))
             } catch is RegletError {
                 warnings.warn("DOCX: a shape with an invalid size or path is not mapped when reading.")
             }
+        }
+
+        /// The insets of a text box (a:bodyPr lIns, tIns, rIns, bIns in EMU); a missing or invalid one is Word's default
+        /// (0.1 in left and right, 0.05 in top and bottom).
+        private static func bodyInsets(_ bodyPr: XmlElement?) -> PageMargins? {
+            func inset(_ name: String, _ fallback: Int64) -> Length {
+                let emu = bodyPr?.attribute("", name).flatMap { Int64($0) }.flatMap { (0...51_206_400).contains($0) ? $0 : nil } ?? fallback
+                return (try? Length(points: Double(emu) / 12700.0)) ?? .zero
+            }
+            return try? PageMargins(top: inset("tIns", 45720), right: inset("rIns", 91440), bottom: inset("bIns", 45720), left: inset("lIns", 91440))
+        }
+
+        /// The insets of a VML text box (v:textbox inset: left, top, right, bottom; a missing one is the default).
+        private static func vmlInsets(_ inset: String?) -> PageMargins? {
+            let parts = (inset ?? "").split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            func part(_ index: Int, _ fallback: Double) -> Length {
+                let points = index < parts.count ? DocxVml.length(parts[index]).flatMap { (0...4032).contains($0) ? $0 : nil } : nil
+                return (try? Length(points: points ?? fallback)) ?? .zero
+            }
+            return try? PageMargins(top: part(1, 3.6), right: part(2, 7.2), bottom: part(3, 3.6), left: part(0, 7.2))
         }
 
         private static func nonNegativeEmu(_ value: String?) -> Length? {
@@ -2407,6 +2584,8 @@ public enum DocxDocumentReader {
             var mapped = false
             var inResult = false
             var general = false
+            /// Whether the field is locked (w:fldLock): Word does not update it.
+            var locked = false
             var result = ""
             var location: (Int, Int)?
         }
@@ -3034,12 +3213,12 @@ public enum DocxDocumentReader {
         let pageSize: PageSize
         let margins: PageMargins
         let orientation: PageOrientation
-        let headerReference: String?
-        let footerReference: String?
+        var headerReference: String?
+        var footerReference: String?
         let firstHeaderReference: String?
         let firstFooterReference: String?
-        let evenHeaderReference: String?
-        let evenFooterReference: String?
+        var evenHeaderReference: String?
+        var evenFooterReference: String?
         let textColumns: Int?
         let startType: SectionStartType
         let pageBorders: PageBorders?

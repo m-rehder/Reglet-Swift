@@ -45,10 +45,9 @@ public struct PdfPageImage: Sendable {
 /// Draws PDF pages as PNG images with Reglet's own renderer (ADR-0053 phases 7a to 7c): filled and stroked paths with
 /// anti-aliasing, the non-zero and even-odd rules, line widths, caps, joins and dashes, clipping, form XObjects,
 /// annotation appearances, grey, RGB and CMYK colours and constant opacity; text in embedded TrueType, CFF, Type 1 and
-/// Type 3 fonts, and in installed fonts for those that are not embedded; images (JPEG, CCITT fax and unfiltered or
-/// Flate data, with stencil, colour-key and soft masks) placed as poppler places them; shadings and tiling patterns;
-/// spot colours through their tint transforms; blend modes, soft masks and transparency groups. JPEG 2000 and JBIG2
-/// images are not drawn yet and are reported.
+/// Type 3 fonts, and in installed fonts for those that are not embedded; images (JPEG, JPEG 2000, JBIG2, CCITT fax and
+/// unfiltered or Flate data, with stencil, colour-key and soft masks) placed as poppler places them; shadings and tiling
+/// patterns; spot colours through their tint transforms; blend modes, soft masks and transparency groups.
 public enum PdfRasterizer {
     /// The installed fonts, read on first use.
     private static let systemFonts = FontCollection.fromSystem()

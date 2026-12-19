@@ -66,7 +66,49 @@ enum OdtShapes {
         case .solid: dash = "S"
         }
         let kind = shape.kind == .textBox ? "B" : "G"
-        return "PDShape_\(kind)_\(fill)_\(outline)_\(dash)_\(wrapName(shape.wrap, FloatPlacement(shape)))" + (centered ? "_M" : "")
+        // Arrowheads only add to the name, so a shape without them keeps the name it always had.
+        var arrows = hasArrows(shape) ? "_A\(shape.startArrow.rawValue)\(shape.endArrow.rawValue)" : ""
+        // Sizes only add to the name too; ODT writes the width of a marker, the length follows it.
+        if hasArrows(shape), shape.startArrowWidth != .medium || shape.endArrowWidth != .medium {
+            arrows += "_W\(shape.startArrowWidth.rawValue)\(shape.endArrowWidth.rawValue)"
+        }
+        var label = ""
+        if hasLabelPlacement(shape) {
+            let across = [HorizontalFloatAlignment.left, .center, .right].firstIndex(of: shape.labelHorizontalAlignment) ?? 1
+            let down = [VerticalFloatAlignment.top, .center, .bottom].firstIndex(of: shape.labelVerticalAlignment) ?? 1
+            let dx = Int((shape.labelOffsetX.points * 100).rounded(.toNearestOrEven))
+            let dy = Int((shape.labelOffsetY.points * 100).rounded(.toNearestOrEven))
+            label = "_L\(across)\(down)_\(dx)_\(dy)"
+        }
+        // Insets only add to the name, in hundredths of a point (top, right, bottom, left).
+        var insets = ""
+        if shape.kind == .textBox, let i = shape.textInsets {
+            func h(_ length: Length) -> Int { Int((length.points * 100).rounded(.toNearestOrEven)) }
+            insets = "_I\(h(i.top))_\(h(i.right))_\(h(i.bottom))_\(h(i.left))"
+        }
+        let grows = shape.kind == .textBox && shape.growsWithText ? "_G" : ""
+        let frame = isTextFrame(shape) ? "_F" : ""
+        return "PDShape_\(kind)_\(fill)_\(outline)_\(dash)_\(wrapName(shape.wrap, FloatPlacement(shape)))" + arrows + label + insets + grows + frame + (centered ? "_M" : "")
+    }
+
+    /// A text box holding a table or a list is a Writer text frame (its style has the parent "Frame"): LibreOffice reads any
+    /// other frame as a drawing shape with text, which drops a table and shows a list without its labels. Its outline is
+    /// then the frame's fo:border.
+    static func isTextFrame(_ shape: DrawingShape) -> Bool {
+        shape.kind == .textBox && (shape.content ?? []).contains { $0 is TableBlock || $0 is ListBlock }
+    }
+
+    /// The parent of the text frames' styles (styles.xml), when there is such a frame.
+    static func writeFrameStyle(_ writer: XmlWriter, _ document: PortableDocument) {
+        guard enumerate(document).contains(where: { isTextFrame($0.shape) }) else { return }
+        writer.startElement("style", "style", OdtNamespaces.style)
+        writer.attribute("style", "name", OdtNamespaces.style, "Frame")
+        writer.attribute("style", "family", OdtNamespaces.style, "graphic")
+        writer.endElement()
+    }
+
+    private static func hasLabelPlacement(_ shape: DrawingShape) -> Bool {
+        shape.kind != .textBox && shape.content != nil && shape.hasLabelPlacement
     }
 
     /// The graphic style name of a floating group; it holds only the wrapping and the position.
@@ -91,6 +133,9 @@ enum OdtShapes {
             writer.startElement("style", "style", OdtNamespaces.style)
             writer.attribute("style", "name", OdtNamespaces.style, name)
             writer.attribute("style", "family", OdtNamespaces.style, "graphic")
+            if isTextFrame(shape) {
+                writer.attribute("style", "parent-style-name", OdtNamespaces.style, "Frame")
+            }
             writer.startElement("style", "graphic-properties", OdtNamespaces.style)
             writer.attribute("draw", "fill", OdtNamespaces.draw, shape.fill == nil ? "none" : "solid")
             if let fill = shape.fill {
@@ -103,14 +148,43 @@ enum OdtShapes {
                 }
                 writer.attribute("svg", "stroke-color", OdtNamespaces.svg, outline.description)
                 writer.attribute("svg", "stroke-width", OdtNamespaces.svg, OdtFormat.centimeters(shape.outlineWidth))
+                if hasArrows(shape) {
+                    writeArrow(writer, "start", shape.startArrow, shape.startArrowWidth, shape.outlineWidth.points)
+                    writeArrow(writer, "end", shape.endArrow, shape.endArrowWidth, shape.outlineWidth.points)
+                }
             } else {
                 writer.attribute("draw", "stroke", OdtNamespaces.draw, "none")
             }
             writer.attribute("draw", "shadow", OdtNamespaces.draw, "hidden")
+            if hasLabelPlacement(shape) {
+                // The text area is the box less the padding, so an offset is padding on the aligned side (half on each side when centred).
+                let across = shape.labelHorizontalAlignment
+                let down = shape.labelVerticalAlignment
+                writer.attribute("draw", "textarea-horizontal-align", OdtNamespaces.draw, across == .left ? "left" : across == .right ? "right" : "center")
+                writer.attribute("draw", "textarea-vertical-align", OdtNamespaces.draw, down == .top ? "top" : down == .bottom ? "bottom" : "middle")
+                let (dx, dy) = (shape.labelOffsetX.points, shape.labelOffsetY.points)
+                let (left, right) = across == .left ? (dx, 0.0) : across == .right ? (0.0, -dx) : (dx, -dx)
+                let (top, bottom) = down == .top ? (dy, 0.0) : down == .bottom ? (0.0, -dy) : (dy, -dy)
+                for (side, value) in [("left", left), ("right", right), ("top", top), ("bottom", bottom)] {
+                    writer.attribute("fo", "padding-" + side, OdtNamespaces.fo, OdtFormat.centimeters(value))
+                }
+            }
             if shape.kind == .textBox {
-                writer.attribute("draw", "auto-grow-height", OdtNamespaces.draw, "false")
-                writer.attribute("fo", "padding", OdtNamespaces.fo, "0.14cm")
-                writer.attribute("fo", "border", OdtNamespaces.fo, "none")
+                writer.attribute("draw", "auto-grow-height", OdtNamespaces.draw, shape.growsWithText ? "true" : "false")
+                if let insets = shape.textInsets {
+                    for (side, value) in [("left", insets.left), ("right", insets.right), ("top", insets.top), ("bottom", insets.bottom)] {
+                        writer.attribute("fo", "padding-" + side, OdtNamespaces.fo, OdtFormat.centimeters(value.points))
+                    }
+                } else {
+                    // Each side on its own: LibreOffice ignores the fo:padding shorthand on a frame it reads as a drawing
+                    // shape, and its text then touched the outline.
+                    for side in ["left", "right", "top", "bottom"] {
+                        writer.attribute("fo", "padding-" + side, OdtNamespaces.fo, "0.14cm")
+                    }
+                }
+                let style = switch shape.dash { case .dash: "dashed"; case .dot: "dotted"; case .solid: "solid" }
+                writer.attribute("fo", "border", OdtNamespaces.fo, isTextFrame(shape) && shape.outline != nil
+                    ? "\(OdtFormat.centimeters(shape.outlineWidth)) \(style) \(shape.outline!.description)" : "none")
                 if centered {
                     writer.attribute("draw", "textarea-vertical-align", OdtNamespaces.draw, "middle")
                 }
@@ -153,6 +227,65 @@ enum OdtShapes {
         }
     }
 
+    /// Whether a shape draws arrowheads: a line or an open path with an outline.
+    private static func hasArrows(_ shape: DrawingShape) -> Bool {
+        (shape.kind == .line || shape.kind == .freeform) && shape.outline != nil
+            && (shape.startArrow != .none || shape.endArrow != .none)
+    }
+
+    /// The markers, named as LibreOffice names its own (so it shows them as its arrows), each pointing up with its tip at the
+    /// top of the view box.
+    private static let markers: [(arrow: ShapeArrow, name: String, viewBox: String, data: String)] = [
+        (.triangle, "Arrow", "0 0 20 30", "M10 0l-10 30h20z"),
+        (.stealth, "Arrow_20_concave", "0 0 20 30", "M10 0l10 30-10-8-10 8z"),
+        (.diamond, "Square_20_45", "0 0 20 20", "M10 0l10 10-10 10-10-10z"),
+        (.oval, "Circle", "0 0 20 20", "M10 0c5.5 0 10 4.5 10 10s-4.5 10-10 10-10-4.5-10-10 4.5-10 10-10z"),
+        (.open, "Line_20_Arrow", "0 0 20 30", "M10 0l10 28-3 2-7-20-7 20-3-2z"),
+    ]
+
+    private static func writeArrow(_ writer: XmlWriter, _ end: String, _ arrow: ShapeArrow, _ size: ShapeArrowSize, _ lineWidth: Double) {
+        guard arrow != .none, let marker = markers.first(where: { $0.arrow == arrow }) else { return }
+        writer.attribute("draw", "marker-" + end, OdtNamespaces.draw, marker.name)
+        // Two, three or five times the line, as Word draws a small, medium or large arrowhead, and a medium one no smaller
+        // than LibreOffice's default.
+        let factor = arrowFactor(size)
+        writer.attribute("draw", "marker-" + end + "-width", OdtNamespaces.draw,
+                         OdtFormat.centimeters(max(factor * lineWidth, 0.2 * 72 / 2.54 * factor / 3)))
+    }
+
+    private static func arrowFactor(_ size: ShapeArrowSize) -> Double { size == .small ? 2 : size == .large ? 5 : 3 }
+
+    /// The size of an arrowhead from the width of its marker: the nearest of Word's two, three and five times the line, with
+    /// the least width the writer gives a medium one. Medium without a width.
+    static func arrowSize(markerWidth: Double?, lineWidth: Double) -> ShapeArrowSize {
+        guard let markerWidth, markerWidth > 0 else { return .medium }
+        let factor = markerWidth / max(lineWidth, 0.2 * 72 / 2.54 / 3)
+        return factor < 2.5 ? .small : factor >= 4 ? .large : .medium
+    }
+
+    /// The markers the shapes of a document use, in `office:styles`; none when no shape has an arrowhead.
+    static func writeMarkerStyles(_ writer: XmlWriter, _ document: PortableDocument) {
+        let used = Set(enumerate(document).map(\.0).filter(hasArrows).flatMap { [$0.startArrow, $0.endArrow] })
+        for marker in markers where used.contains(marker.arrow) {
+            writer.startElement("draw", "marker", OdtNamespaces.draw)
+            writer.attribute("draw", "name", OdtNamespaces.draw, marker.name)
+            writer.attribute("svg", "viewBox", OdtNamespaces.svg, marker.viewBox)
+            writer.attribute("svg", "d", OdtNamespaces.svg, marker.data)
+            writer.endElement()
+        }
+    }
+
+    /// The arrowhead a LibreOffice marker stands for, by its name; an unknown marker is a triangle.
+    static func arrow(of marker: String?) -> ShapeArrow {
+        guard let marker, !marker.isEmpty else { return .none }
+        let name = marker.replacingOccurrences(of: "_20_", with: " ").lowercased()
+        if name.contains("circle") || name.contains("oval") { return .oval }
+        if name.contains("diamond") || name.contains("square 45") { return .diamond }
+        if name.contains("line arrow") || name.contains("open") { return .open }
+        if name.contains("concave") || name.contains("stealth") { return .stealth }
+        return .triangle
+    }
+
     /// The dash patterns the outline styles refer to (relative lengths), in `office:styles`.
     static func writeDashStyles(_ writer: XmlWriter) {
         for (name, length, distance) in [(dashName, "400%", "300%"), (dotName, "100%", "200%")] {
@@ -185,7 +318,10 @@ enum OdtShapes {
         }
 
         writer.attribute("svg", "width", OdtNamespaces.svg, OdtFormat.centimeters(shape.width))
-        writer.attribute("svg", "height", OdtNamespaces.svg, OdtFormat.centimeters(shape.height))
+        if !(shape.kind == .textBox && shape.growsWithText) {
+            // A box that grows with its text states its least height on its text box instead (as LibreOffice does).
+            writer.attribute("svg", "height", OdtNamespaces.svg, OdtFormat.centimeters(shape.height))
+        }
         if shape.rotation == 0 {
             if anchored {
                 writer.attribute("svg", "x", OdtNamespaces.svg, OdtFormat.centimeters(x))

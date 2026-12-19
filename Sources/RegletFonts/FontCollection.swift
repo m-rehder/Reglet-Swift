@@ -89,6 +89,7 @@ public struct FontCollection: @unchecked Sendable {
     /// subdirectories). Files that are not TrueType outlines or are corrupted are skipped; directories that cannot be
     /// read are ignored. When several fonts claim the same family and style, the one whose weight is closest to 400 (700
     /// for bold) wins, then the one with a plain style name (Regular, Bold, Italic, …), then the first in file order.
+    /// A font's data is read when it is first needed; a font removed before that then makes the writers throw.
     public static func fromSystem() -> FontCollection {
         (try? fromDirectories(systemFontDirectories())) ?? .empty
     }
@@ -107,9 +108,7 @@ public struct FontCollection: @unchecked Sendable {
                 files.append(directory + "/" + relative)
             }
             for file in files.sorted(by: ordinal) {
-                guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)),
-                      let members = try? TrueTypeFont.collectionMembers([UInt8](data)) else { continue }
-                faces.append(contentsOf: members.compactMap { try? FontFace.load($0) })
+                faces.append(contentsOf: FontFace.scan(file))
             }
         }
         return try choose(faces)

@@ -1,5 +1,229 @@
 # Release notes
 
+## 1.19.0
+
+### Tables and lists in text boxes
+
+A text box (`DrawingShape` of kind `textBox`) holds lists and tables as well (ADR-0022 amendment). The DOCX, ODT, RTF and HTML
+readers keep them; before, a table or list in a box was read as its paragraphs, as in Microsoft's letter and résumé templates
+and LibreOffice's business cards. The writers write and the PDF lays them out inside the box. The label of a line or
+freeform still holds paragraphs, headings and form fields only, and a box holds no box (a box or picture inside it, also in
+its lists and tables, gives its blocks when read). The ODT writer writes a box with a table or list as a Writer text frame
+(style parent `Frame`, outline as `fo:border`), because LibreOffice reads any other frame as a drawing shape and drops the
+table; tables and lists inside boxes get their column and list styles. The DOCX reader reads a list in a box with the
+document's numbering, and the RTF writer starts a list in a box at the top level.
+
+The ODT writer writes the default room inside a text box per side (`fo:padding-left` …); LibreOffice ignores the
+`fo:padding` shorthand on a frame it reads as a drawing shape, so the text touched the outline.
+
+The DOCX reader keeps a further paragraph of a list item in the item: a paragraph without a number that has the item's text
+indent and no first-line indent of its own, as Word and Reglet write it. It was read as a paragraph after the list, which
+split the list. `DocxSignatureReadOptions.password` reads the signatures of an encrypted DOCX; without it such a package is
+refused instead of being read as damaged.
+
+`FormField.placeholder` is the text an empty text or choice field shows, such as "[555.555.5555]" in Microsoft's fax
+template. The DOCX reader reads Word's placeholder (`w:showingPlcHdr`; Reglet's own stand-in, the tooltip or the name, is
+not one) and the writer writes it; HTML reads and writes the `placeholder` attribute of a text field; the PDF draws it grey in
+the empty field. ODT reports it, as ODF form fields have none. Before, the placeholder was dropped when reading.
+
+## 1.18.0
+
+### Documents made by Word
+
+Found with documents made by Word (phases 13b and 13c, public domain and OGL, now fixtures): the DOCX reader uses the even-page
+bands only when the settings turn them on (`w:evenAndOddHeaders`, as Word does) and gives a section without band references
+the bands of the section before it; LibreOffice showed empty headers on every second page and in such sections of what
+Reglet wrote. Kept source XML of an ODF 1.4 document (Word writes `draw:decorative`) is written as ODF 1.3 with
+`loext:decorative`; the output was invalid. Word's `[trash]` folder is no longer carried into a written DOCX; an unchanged
+document is still written back byte for byte. The plain text shows the page number a page reference shows. Generated
+numbering instances in a kept `numbering.xml` go after the source's `w:num`, before Word's `w:numIdMacAtCleanup` (they came
+after it, outside the schema).
+
+### Text boxes that grow with their text
+
+`DrawingShape.growsWithText` marks a text box whose height is the least height: it is as tall as its text needs. The readers
+set it from ODT (`fo:min-height` on the text box without a frame height, `draw:auto-grow-height`, `fo:min-height` in a frame's
+style), DOCX (`a:spAutoFit`, VML `mso-fit-shape-to-text`) and RTF (`fFitShapeToText`); the writers write it back, and the PDF
+makes such a box as tall as its text. The ODT reader no longer estimates a grown height. Without it a growing box was written
+with a fixed height, and LibreOffice cut off its last lines.
+
+### Text box insets
+
+`DrawingShape.textInsets` holds the space between the edge of a text box and its text. The readers set it as the source
+means it (DOCX `a:bodyPr` `lIns`/`tIns`/`rIns`/`bIns` and VML `inset`, Word's defaults when missing; ODT `fo:padding`, none for
+a frame without it; RTF `dxTextLeft` and the like), and DOCX, ODT, RTF and PDF write and draw it. Without it every format used
+its own default, and the text of a narrow ODT frame written to DOCX wrapped and was cut off. Unset, the output is unchanged.
+
+### LibreOffice's own templates
+
+Found with LibreOffice's Writer templates (phase 13c, twelve of them now test fixtures): the ODT reader reads `fo:` and `svg:`
+in the W3C namespaces as the ODF ones, as LibreOffice does (23 of its 75 templates declare them so, and their frames, sizes,
+margins and fonts were lost); a template of styles only (no `content.xml`) is read as an empty document with a warning
+instead of being refused; the DOCX reader reads a temporary content control that shows its placeholder (how LibreOffice
+writes its placeholder fields) as its text in the line instead of an empty form field; the plain text writer shows the value
+of a `DocVariableField`.
+
+### Copies of signed PDFs
+
+`PdfPageOperations` and `PdfRewriter` leave out the signatures of a signed PDF (the signature value, the catalog's `/Perms` and
+`/DSS`, the AcroForm's `/SigFlags`); the signature fields stay empty. They copied the signatures, which no longer matched the
+new file, so viewers reported the document as tampered with.
+
+### ODT signatures LibreOffice accepts
+
+ODT signatures no longer carry `dsig:version` on `document-signatures`, as LibreOffice writes them: LibreOffice verifies the
+signature without the declarations of the root, so the prefix the attribute needs made it report the signature as invalid.
+
+### Contents entries in ODT, document dates, form field values in RTF
+
+The ODT writer writes the stored entries of a table of contents, with their numbers and page numbers, instead of building
+them from the headings (contents over headings in styles of their own came back empty). The DOCX reader keeps the date that a
+locked date field, a creation date or a save date shows; a plain DATE field stays today's date. The RTF writer writes the
+value of a text or choice form field as text (reported once); it was dropped.
+
+### List labels in ODT
+
+The ODT writer keeps a list label that the text before and after the numbers and the number of levels shown cannot express
+("%1/%2", or "%2)" on a lower level) in LibreOffice's `loext:num-list-format`, and legal numbering in `loext:is-legal`; the
+reader reads both, as LibreOffice does. Such labels came back as "1.1" or as the level's own number, and legal numbering was
+lost.
+
+### Text boxes in RTF, damaged ODT metadata
+
+The RTF writer writes a text box (a `DrawingShape` with content) as Word does, a shape group with its place, wrap, fill,
+outline and blocks in `\shptxt`, anchored in the next paragraph; it used to leave it out and report it. Other shapes with text
+are written as text boxes (reported once). The ODT reader reads a document whose `meta.xml` is damaged, without its properties,
+and reports it; it used to refuse the document. A positioned area (a shape group) is written to RTF as its text boxes, each at
+its place; shapes without text in it are reported. The DOCX reader no longer reads a paragraph as a heading when its style states
+outline level 9 (body text) against a heading base style, as Word's "TOC Heading" does, and a paragraph's own outline level
+comes before its style's.
+
+### Faster headers and footers in PDF
+
+A header or footer that holds links, form fields, comments, tables of contents or indexes, or fields whose value is the same
+on every page is now laid out once per layout pass and reused on every page; its links and form field widgets are added again
+on each page. A band taller than its third of the page no longer draws the table rows and cell lines below the cut, which
+were invisible but were written on every page; a bookmark or link in that hidden part is no longer recorded. A paragraph in a
+band (also one with a page number, which is laid out on every page) is wrapped only as far as it can show.
+
+### Grid in HTML to PDF
+
+`HtmlPdfWriter` lays out `display: grid` and `inline-grid` as css-grid-1 says instead of as blocks: tracks in lengths,
+percentages, `fr`, `auto`, `min-content`, `max-content`, `minmax()` and `fit-content()`, `repeat()` with a count, `auto-fill` or
+`auto-fit`, named lines and areas, the shorthands `grid-template`, `grid`, `grid-row`, `grid-column` and `grid-area`,
+automatic placement by rows or columns (also `dense`) with implicit tracks, gaps, and `justify-*`, `align-*` and `place-*` for
+the tracks and the items. A row moves to the next page whole when it fits there, else it breaks inside its items; forced
+breaks of items apply to their row. The text keeps the order of the document. `subgrid` is reported and not applied.
+`place-content`, `place-items` and `place-self` also apply to flexbox.
+
+### Decimal tabs and words wider than their line in PDF
+
+A decimal tab stop lines up the last "." or "," of the text after it, as .NET does; before, the text ended at the stop. A word
+wider than its line is split piece by piece to the width of the line it lands on, and a piece that wraps goes whole onto the
+next line, as in .NET; before, a column narrower than a letter took every letter on a line of its own.
+
+### Arrowhead sizes and VML lines
+
+`startArrowWidth`, `startArrowLength`, `endArrowWidth` and `endArrowLength` (`ShapeArrowSize.small`, `.medium`, `.large`) size
+an arrowhead at two, three or five times the line, as Word's `w` and `len` do; DOCX reads and writes them, ODT the width of the
+marker (its length follows the width; a length of its own is reported). The PDF now stops a straight line under a filled
+triangle or stealth head. The DOCX reader reads a VML line (`v:line`) with its colour, width, dash and arrowheads.
+
+### References without a target
+
+The writers report an internal link (`#name`), a page reference or a `REF` field whose bookmark is missing, and DOCX and ODT
+also one that points into a header or footer, which Word and LibreOffice cannot jump to. The reference is written as it is.
+The PDF gives a bookmark that only a header or footer declares a destination on the first page the band is drawn on, so links
+and page references to it work there.
+
+### Labels on lines and connectors
+
+A `DrawingShape` of kind `.line` or `.freeform` may now hold `content`: its label, drawn in the PDF as wide as its longest
+line and centred on the middle of its bounding box, as LibreOffice draws the text of a connector. `labelHorizontalAlignment`,
+`labelVerticalAlignment`, `labelOffsetX` and `labelOffsetY` place it elsewhere in the box, as LibreOffice's text area alignment
+and padding do. The ODT reader reads the text of lines, connectors, measure lines, paths, polylines and polygons as the label
+(it used to report the text of a line as not mapped and turned a path with text into a rectangular text box), the DOCX reader
+the text of a line or a custom path. ODT writes label and placement back, DOCX the label and reports the placement as not
+written. In a positioned area the HTML writer places the label as its own box, so it is no longer clipped.
+
+### Arrowheads on lines
+
+`DrawingShape` has `startArrow` and `endArrow` (`ShapeArrow.none`, `.triangle`, `.stealth`, `.diamond`, `.oval`, `.open`) for a
+line or an open freeform. DOCX reads and writes them as `a:headEnd` and `a:tailEnd`, ODT as markers named as LibreOffice names
+its own, and the PDF draws them in the outline colour, three times as wide as the line and at least 0.2 cm. They used to be
+dropped when reading. The HTML writer reports them as not written.
+
+### Text boxes from RTF
+
+The RTF reader reads a text box (`\shp` with `\shptxt`, as Word and LibreOffice write it) as a floating `DrawingShape` of
+kind `textBox` before the paragraph it is anchored in: its size, place, wrapping, fill, outline and paragraphs. It used to be
+left out with a warning. A table or picture in a text box is still left out and reported; the RTF writer still leaves shapes out.
+
+### Closer to Reglet for .NET
+
+- **Fixed:** ODT did not write the starting page number of a section (`Section.pageNumberStart`) and reported it as left
+  out; it now stands on the first paragraph or table of the section, as in Reglet for .NET.
+- **Fixed:** in ODT a table inside a table cell took its percent width of the page instead of the outer table.
+- **Fixed:** in the PDF a bookmark pointed at the top of its paragraph, and a bookmark alone in an empty paragraph was no target
+  at all; it now points at the top of its line, as index marks and captions do.
+- Link targets in the PDF are written as Reglet for .NET writes them: scheme and host in lower case, an international host as
+  punycode, "/" for an empty path. A character outside the BMP in a standard font becomes two "?" as there.
+- A creation date without a time zone in DOCX is local time, as in Reglet for .NET and Java.
+- A justified line with a tab no longer runs over the margin: only the word gaps after its last tab widen.
+
+### JPEGs the PDF cannot take as they are
+
+- A CMYK JPEG in PDF/A no longer stops the PDF: it is written as RGB, the colours as the pages are drawn (PDF/A's sRGB output
+  intent allows no DeviceCMYK). It used to throw `UnsupportedFeatureException`.
+- A JPEG with another number of components than 1, 3 or 4, or a CMYK one in PDF/A that cannot be decoded, leaves its place empty
+  with a warning, as a damaged PNG; `UnsupportedContentBehavior.Fail` refuses it.
+
+### Pictures written once
+
+- **Fixed:** a picture could be drawn in the place of another: the PDF writer kept its pictures by the address of a block that was
+  freed after use, so a later block at that address got the earlier picture. Pictures are now kept by their bytes.
+- A picture that stands twice in a document, as two `ImageBlock`s or two `<img>` with the same data, is written once into the PDF.
+
+### CSS fallbacks in HTML
+
+- **Fixed:** an invalid or unsupported value no longer takes away the valid one before it: `width: 300px; width: min(100%, 20em)`
+  gives 300 px, as in a browser that does not know `min()`. The last value used to win before it was checked, also across rules
+  and against the `style` attribute. A gradient in `background` leaves the colour before it.
+- A shorthand with a wrong word (`border: 1px sold red`) is left out whole, as in a browser; a link with an invalid `color` stays blue.
+- `!important` in a `style` attribute no longer makes its value invalid; it still has no priority of its own.
+- `HtmlDocumentReader` keeps the value before one with a function it does not know, such as `calc()` or `rgba()`.
+
+### Shapes and text boxes of ODT files
+
+- Groups (`draw:g`) are read as a `PositionedArea` with their text, shapes, pictures and form fields; they were dropped.
+  A group from DOCX now survives DOCX to ODT and back.
+- Custom shapes (the shapes of LibreOffice's drawing toolbar) are read with their outline, equations included; so are
+  polygons, polylines, connectors with their bends, and paths with relative commands. They were dropped, with their text.
+  A shape with text becomes a rectangular text box, as from DOCX. Connector labels and arrowheads are not read.
+- Text frames without a fixed height, the usual kind in LibreOffice (frames with a caption, for example), are read; they
+  were dropped. Their height is estimated from the text.
+- Empty paragraphs are kept, as from DOCX, also in cells, lists and text boxes: they were dropped, so the text below moved
+  up and floating frames could overlap. The bare paragraph of an empty cell, header or footer is still left out.
+- The border and the background of a text frame are read, and the fill and outline a shape takes from the defaults of the
+  document. Lines that rise from left to right keep their direction; shapes moved, turned and scaled in one are placed right.
+
+### Text boxes of DOCX and ODT files
+
+- A picture in a text box is read, and lists, tables and boxes in it give their paragraphs (reported); they were dropped.
+- An empty numbered paragraph of DOCX keeps its number.
+
+### PDF
+
+- Shapes and text boxes in table cells are drawn (reported and left out before), and turned shapes of a group are turned.
+- A PNG with damaged data no longer stops the whole PDF (also HTML laid out with CSS, page images and XPS): its place stays
+  empty and a warning names it. `unsupportedContent: .fail` refuses it as before, now with `RegletError.unsupported`.
+
+### Fonts
+
+- `FontCollection.fromSystem` no longer keeps every installed font in memory, about a gigabyte on macOS: a font is read when
+  it is first used and stays from then on. This also applies to drawing PDF pages and writing XPS without fonts of your own.
+  A font removed before its first use makes the writers throw `RegletError.font`. `fromDirectory` still loads its fonts at once.
+
 ## 1.17.0
 
 Faults found by reading about 5,000 real files (the test files of Apache POI, the Open XML SDK and LibreOffice).

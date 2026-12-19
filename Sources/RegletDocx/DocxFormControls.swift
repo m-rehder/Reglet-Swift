@@ -26,7 +26,7 @@ enum DocxFormControls {
         let checkBox = radio || field.kind == .checkBox
         var text = checkBox ? (field.isChecked ? "☒" : "☐") : field.value ?? ""
         let placeholder = !checkBox && text.isEmpty
-        if placeholder { text = field.toolTip ?? field.name }
+        if placeholder { text = field.placeholder ?? field.toolTip ?? field.name }
 
         func empty(_ name: String, _ attributes: [(String, String)] = []) {
             writer.startElement("w", name, wml)
@@ -106,6 +106,9 @@ enum DocxFormControls {
     /// any other control (its content is then read as text) or when its data cannot form a field.
     static func tryRead(_ sdt: XmlElement) -> FormField? {
         guard let properties = sdt.firstElement(wml, "sdtPr") else { return nil }
+        // A temporary control showing its placeholder is a placeholder in the text (LibreOffice writes its placeholder
+        // fields so): it is read as its text, as the ODT reader reads text:placeholder, not as an empty form field.
+        if properties.firstElement(wml, "temporary") != nil && properties.firstElement(wml, "showingPlcHdr") != nil { return nil }
         let content = sdt.firstElement(wml, "sdtContent")
         let tag = properties.firstElement(wml, "tag")?.attribute(wml, "val")
         let id = properties.firstElement(wml, "id")?.attribute(wml, "val")
@@ -113,6 +116,11 @@ enum DocxFormControls {
         let showingPlaceholder = properties.firstElement(wml, "showingPlcHdr") != nil
         let shown = showingPlaceholder ? nil : textOf(content)
         let name = fieldName(tag, alias, id)
+        // The placeholder Word shows; Reglet's own stand-in (the tooltip or the name) is not one.
+        let placeholderText = showingPlaceholder ? textOf(content) : nil
+        let placeholder = placeholderText.flatMap {
+            $0.allSatisfy(\.isWhitespace) || $0 == alias || $0 == name ? nil : $0
+        }
         let lock = properties.firstElement(wml, "lock")?.attribute(wml, "val")
         let readOnly = lock == "sdtContentLocked" || lock == "contentLocked"
         let size = content?.descendants(wml, "sz").map { parseHalfPoints($0.attribute(wml, "val")) }.first { $0 > 0 }
@@ -139,7 +147,7 @@ enum DocxFormControls {
                 return try FormField(
                     .text, name: name, value: (shown ?? "").isEmpty ? nil : shown,
                     multiline: multiline == "1" || multiline == "true" || multiline == "on",
-                    readOnly: readOnly, fontSize: fontSize, toolTip: alias)
+                    readOnly: readOnly, fontSize: fontSize, toolTip: alias, placeholder: placeholder)
             }
 
             if let list = properties.firstElement(wml, "dropDownList") ?? properties.firstElement(wml, "comboBox") {
@@ -150,7 +158,7 @@ enum DocxFormControls {
                 return try FormField(
                     .dropDown, name: name, options: options,
                     value: shown.flatMap { options.contains($0) ? $0 : nil },
-                    readOnly: readOnly, fontSize: fontSize, toolTip: alias)
+                    readOnly: readOnly, fontSize: fontSize, toolTip: alias, placeholder: placeholder)
             }
         } catch {
             return nil

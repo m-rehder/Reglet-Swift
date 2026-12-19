@@ -85,14 +85,11 @@ package enum HtmlStylesheet {
 
         for element in elements {
             guard let list = matched[element.index] else { continue }
-            // As .NET: a repeated name moves to the end, so the later of a shorthand and its part wins in the CSS layout.
-            var merged = OrderedDeclarations()
-            func put(_ name: String, _ value: String) { merged.move(name, value) }
+            // All of them: which value of a property is valid, so which one wins, is known where it is read.
             // A stable sort by specificity keeps the order of rules of equal specificity.
             let sorted = list.enumerated().sorted { ($0.element.selector.specificity, $0.offset) < ($1.element.selector.specificity, $1.offset) }
-            for (_, rule) in sorted { for (name, value) in rule.declarations { put(name, value) } }
-            for (name, value) in orderedDeclarations(element.attribute("style")) { put(name, value) }
-            element.attributes["style"] = merged.ordered.map { $0.0 + ":" + $0.1 }.joined(separator: ";")
+            element.attributes["style"] = (sorted.flatMap { $0.element.declarations } + allDeclarations(element.attribute("style")))
+                .map { $0.0 + ":" + $0.1 }.joined(separator: ";")
         }
     }
 
@@ -170,9 +167,7 @@ package enum HtmlStylesheet {
             } else if prelude.hasPrefix("@") {
                 // @page, @font-face, @keyframes: not rules for elements.
             } else {
-                let declarations = body.isEmpty ? [] : orderedDeclarations(String(decoding: body, as: UTF16.self))
-                    .map { ($0.0, importantLess($0.1)) }
-                    .filter { !$0.1.isEmpty }
+                let declarations = body.isEmpty ? [] : allDeclarations(String(decoding: body, as: UTF16.self))
                 // A rule that declares nothing changes nothing; its selectors are not even parsed.
                 if declarations.isEmpty { continue }
                 for text in prelude.split(separator: ",", omittingEmptySubsequences: false).map(String.init) {
@@ -186,48 +181,18 @@ package enum HtmlStylesheet {
         }
     }
 
-    /// Declarations by name in the order of their first appearance; a repeated name takes the later value in place (only
-    /// which value wins matters to the reader). The index keeps this linear: removing the earlier entry was quadratic for
-    /// a rule with many declarations.
-    private struct OrderedDeclarations {
-        private(set) var items: [(String, String)] = []
-        private var positions: [String: Int] = [:]
-
-        // Entries moved to the end leave a gap here, so moving stays linear.
-        private var removed = Set<Int>()
-
-        mutating func set(_ name: String, _ value: String) {
-            if let position = positions[name] {
-                items[position].1 = value
-            } else {
-                positions[name] = items.count
-                items.append((name, value))
-            }
-        }
-
-        /// The value under its name at the end, the earlier entry dropped.
-        mutating func move(_ name: String, _ value: String) {
-            if let position = positions[name] { removed.insert(position) }
-            positions[name] = items.count
-            items.append((name, value))
-        }
-
-        var ordered: [(String, String)] {
-            removed.isEmpty ? items : items.enumerated().filter { !removed.contains($0.offset) }.map(\.element)
-        }
-    }
-
-    /// The declarations of a style, the later of a repeated name winning (as `HtmlStyles.declarations`).
-    package static func orderedDeclarations(_ style: String?) -> [(String, String)] {
-        var result = OrderedDeclarations()
+    /// The declarations of a style in their order, also several of one property.
+    package static func allDeclarations(_ style: String?) -> [(String, String)] {
         guard let style else { return [] }
+        var result: [(String, String)] = []
         for part in style.split(separator: ";", omittingEmptySubsequences: false) {
             let p = String(part)
             if let colon = p.firstIndex(of: ":"), colon != p.startIndex {
-                result.set(HtmlStyles.trim(String(p[..<colon])).lowercased(), HtmlStyles.trim(String(p[p.index(after: colon)...])))
+                let value = importantLess(String(p[p.index(after: colon)...]))
+                if !value.isEmpty { result.append((HtmlStyles.trim(String(p[..<colon])).lowercased(), value)) }
             }
         }
-        return result.ordered
+        return result
     }
 
     /// The index of the brace that closes the block opened at `open`, or the end of the text.

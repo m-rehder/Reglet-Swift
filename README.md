@@ -1,4 +1,4 @@
-# Reglet (Swift)
+# Reglet for Swift
 
 Reglet is a cross-platform Swift package that creates, reads and converts **DOCX**, **ODT**, **PDF**, **HTML**,
 **Markdown**, **RTF** and plain text documents, reads Word 97–2003 (**DOC**), writes and reads **workbooks** for Excel (XLSX) and
@@ -6,7 +6,7 @@ LibreOffice Calc (ODS), validates these files and fills existing PDF forms. Opti
 a browser prints it (`RegletCss`), draw PDF pages and documents as **PNG images** and write **XPS** (`RegletImaging`) —
 all using nothing but the Swift standard library and Foundation.
 
-This package is a port of the .NET library [**Reglet**](https://github.com/m-rehder/Reglet), version 1.17.0. The .NET
+This package is a port of [**Reglet for .NET**](https://github.com/m-rehder/Reglet), version 1.19.0. The .NET
 original is the reference for behaviour: DOCX and ODT files written by both are byte-identical, PDFs structurally
 identical, and the readers give the same model.
 
@@ -17,7 +17,7 @@ identical, and the readers give the same model.
 | Text | Character and paragraph formatting, named styles, lists, links and bookmarks, right-to-left scripts, hyphenation |
 | Layout | Page sizes and margins, sections, headers and footers, columns, footnotes and endnotes, table of contents, fields |
 | Tables | Column widths (absolute, in percent of the table, fixed past the margin, or by content), widths up to 600 %, merged cells, shading, borders or none, cell padding per axis, table indent, rows kept on one page, repeating header rows, nested tables |
-| Graphics | Pictures (PNG, JPEG, SVG; BMP, GIF and TIFF read as PNG, EMF and WMF as SVG; in the flow, floating or in a line of text), shapes and text boxes (floating, anchored to the page, margin or paragraph), positioned areas with text and shapes at fixed places in the flow, editable charts, barcodes and QR codes, flow diagrams, formulas |
+| Graphics | Pictures (PNG, JPEG, SVG; BMP, GIF and TIFF read as PNG, EMF and WMF as SVG; in the flow, floating or in a line of text), shapes and text boxes (floating, anchored to the page, margin or paragraph; with lists and tables inside), positioned areas with text and shapes at fixed places in the flow, editable charts, barcodes and QR codes, flow diagrams, formulas |
 | Collaboration | Comments with replies, tracked changes |
 | Automation | Find and replace, templates with placeholders and repeating rows, mail merge from CSV, JSON, XML or Excel |
 | PDF | Embedded fonts with an East Asian font and fallback fonts for characters the named font lacks, PDF/A, a PDF/UA claim on request, encryption, digital signatures (incl. PAdES), form fields (written, and existing forms read, filled and flattened with `PdfForm`), watermarks, merge and split, text extraction, structure recovery (PDF to DOCX), pages drawn at fixed coordinates with text measurement (`PdfCanvas`), inspection of fonts and images for tests, pages drawn as PNG images with their text, images, shadings, patterns and transparency, and any document's pages as the PDF lays them out (`RegletImaging`) |
@@ -25,7 +25,7 @@ identical, and the readers give the same model.
 | XPS | Any document written as XPS with the PDF's page layout: vector paths, searchable text in embedded TrueType fonts, images, links, bookmarks and the outline (`XpsDocumentWriter`, `RegletImaging`, ADR-0053) |
 | DOC | Word 97–2003 files read into the same model: formatting, styles, lists, tables with merged and nested cells, pictures, fields, notes, comments, tracked changes, headers, footers and sections; encrypted and Word 95 files are refused; not written (`DocDocumentReader`, `RegletDoc`, ADR-0053) |
 | HTML | Simple editable HTML in and out (`<style>` rules by type, class and id applied; `HtmlDocumentReader.toXhtml` turns HTML 4 into XHTML; form controls as fillable form fields; tables read as a browser shows them, with percent column widths; page number fields read from `<span data-field="page">`); a page-faithful preview with the PDF's layout and embedded fonts, as a page or a fragment for a host page |
-| HTML to PDF | HTML laid out with CSS as a browser prints it, not mapped to the document model: blocks and inline text with margins that collapse, padding, borders, backgrounds and rounded corners, text alignment and justification, line height, decorations, lists, images from `data:` URIs, `@page` size and margins, page breaks with orphans, widows and `break-inside: avoid`; tables with spans, automatic and fixed column widths, separated or collapsed borders and the header repeated on every page; floats with text around them, `clear`, `inline-block`; flexbox (`flex-grow`, `flex-shrink`, `flex-basis`, `justify-content`, `align-items` with baselines, `gap`, auto margins, rows and columns, `flex-wrap` with `align-content`, `order`, breaking across pages); relative, absolute and fixed positioning with `z-index`, `overflow` clipping; `@page` margin boxes with page numbers and running headers (`string-set`, `string()`), `:first`, `:left`, `:right` and named pages, each with its own size and margins; a tagged PDF (headings, paragraphs, lists, tables, figures, links), PDF/UA on request (`HtmlPdfWriter`, `RegletCss`, ADR-0053) |
+| HTML to PDF | HTML laid out with CSS as a browser prints it, not mapped to the document model: blocks and inline text with margins that collapse, padding, borders, backgrounds and rounded corners, text alignment and justification, line height, decorations, lists, images from `data:` URIs, `@page` size and margins, page breaks with orphans, widows and `break-inside: avoid`; tables with spans, automatic and fixed column widths, separated or collapsed borders and the header repeated on every page; floats with text around them, `clear`, `inline-block`; flexbox (`flex-grow`, `flex-shrink`, `flex-basis`, `justify-content`, `align-items` with baselines, `gap`, auto margins, rows and columns, `flex-wrap` with `align-content`, `order`, breaking across pages); grid (`fr`, `minmax()`, `repeat()` with `auto-fill` and `auto-fit`, named lines and areas, automatic placement, alignment, rows breaking across pages); relative, absolute and fixed positioning with `z-index`, `overflow` clipping; `@page` margin boxes with page numbers and running headers (`string-set`, `string()`), `:first`, `:left`, `:right` and named pages, each with its own size and margins; a tagged PDF (headings, paragraphs, lists, tables, figures, links), PDF/UA on request (`HtmlPdfWriter`, `RegletCss`, ADR-0053) |
 | Markdown and text | Markdown in and out: CommonMark (651 of the 652 spec examples) with GitHub tables, strikethrough, task lists and autolinks; read the way HTML is read, written with emphasis, links, lists, code blocks, quotes, pipe tables and images as `data:` URIs. Plain text as Word reads and saves it: a line per paragraph, list markers, tab-separated cells (`RegletMarkdown`, ADR-0053) |
 | Word XML | Flat OPC (Word's "Word XML Document", `.xml`): read and written like DOCX, or converted to and from DOCX part by part (`DocxFlatOpc`) |
 | RTF | Rich Text Format written from and read into the same model: formatting, styles, lists, tables with merged and nested cells, pictures, links, fields, footnotes, comments, tracked changes, headers, footers and sections; checked with Word, LibreOffice and TextEdit; RTF from LibreOffice, TextEdit, WordPad-style lists and Word-style tables is read (`RegletRtf`, ADR-0053) |
@@ -87,7 +87,7 @@ you need: `Reglet` (facade), `RegletCore`, `RegletFonts`, `RegletOdt`, `RegletDo
 `RegletMarkdown`, `RegletRtf`, `RegletDoc` (Word 97–2003 read), `RegletHyphenation`, `RegletImaging` (PDF pages and documents as images, documents as XPS), `RegletCss` (HTML to PDF with a CSS layout), and for workbooks and validation `RegletXlsx`, `RegletOds` and `RegletValidation`:
 
 ```swift
-.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.17.0")
+.package(url: "https://github.com/m-rehder/Reglet-Swift.git", from: "1.19.0")
 ```
 
 ## Five-minute example

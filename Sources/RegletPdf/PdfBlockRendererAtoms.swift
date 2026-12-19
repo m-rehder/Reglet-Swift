@@ -26,6 +26,10 @@ struct TextAtom {
     var note: (number: Int, text: String)?
     /// A comment (ADR-0026): a zero-width mark at the anchor, no text.
     var comment: Comment?
+    /// A bookmark, index mark or caption anchor: a zero-width target at its place in the line, no text.
+    var bookmark: String?
+    /// A zero-width mark (comment or bookmark) that takes no room and waits for the next word.
+    var isMark: Bool { comment != nil || bookmark != nil }
     /// An inline image (`InlineImage`): drawn on the baseline at its size instead of text.
     var image: InlineImageBox?
     /// A part of a word split after its hyphen for wrapping: it joins the part before when both share a line.
@@ -67,6 +71,14 @@ extension PdfBlockRenderer {
                 continue
             }
 
+            // A bookmark, an index mark and a caption are targets where they stand in the line (as .NET).
+            if let anchor = (inline as? Bookmark)?.name ?? listAnchor(inline) {
+                atoms.append(TextAtom(
+                    text: "", font: page.fontCatalog.getFont(nil, false, false),
+                    fontSize: headingSize ?? defaults.fontSize.points, color: defaults.textColor, bookmark: anchor))
+                if inline is Bookmark || inline is IndexEntry { continue }
+            }
+
             if inline is PageNumberField {
                 atoms.append(fieldAtom(page.displayPageNumberText, headingSize, paragraphStyle))
                 continue
@@ -98,7 +110,9 @@ extension PdfBlockRenderer {
                 let context = fields.context.forPage(page.displayPageNumber, page.totalPages)
                 if let result = field.result ?? FieldEvaluator.evaluate(field, context: context) {
                     atoms.append(fieldAtom(result, headingSize, paragraphStyle))
-                } else {
+                } else if ReferenceScan.refTarget(field.instruction) == nil {
+                    // OF-C03: a REF field whose bookmark is missing is reported once by the document (ReferenceScan), not
+                    // per occurrence.
                     try handler.report("PDF: the field '\(field.instruction)' has no result and is not drawn.")
                 }
                 continue
@@ -263,7 +277,7 @@ extension PdfBlockRenderer {
         }
         func isText(_ atom: TextAtom) -> Bool {
             !atom.text.isEmpty && atom.image == nil && !atom.isTab && !atom.isHardBreak && !atom.isSoftHyphen
-                && atom.note == nil && atom.comment == nil
+                && atom.note == nil && !atom.isMark
         }
         var result: [TextAtom] = []
         result.reserveCapacity(atoms.count)
@@ -359,7 +373,7 @@ extension PdfBlockRenderer {
     /// The atoms that take room in a line: a comment is a zero-width mark, and an empty run has no size either (Word
     /// sizes such a line by its paragraph mark).
     static func measured(_ atoms: [TextAtom]) -> [TextAtom] {
-        atoms.filter { $0.comment == nil && (!$0.text.isEmpty || $0.image != nil || $0.isHardBreak || $0.isTab) }
+        atoms.filter { !$0.isMark && (!$0.text.isEmpty || $0.image != nil || $0.isHardBreak || $0.isTab) }
     }
 
     /// The result of a page reference, document property or document variable
@@ -370,8 +384,9 @@ extension PdfBlockRenderer {
             if !fields.hasBookmarkPages {
                 return "0"
             }
-            try handler.report(
-                "PDF: the page reference to the bookmark '\(pageRef.bookmarkName)' is not resolved (bookmark not found).")
+            try handler.report(fields.isBandBookmark(pageRef.bookmarkName)
+                ? "PDF: the page reference to the bookmark '\(pageRef.bookmarkName)' is not resolved (the bookmark is in a header or a footer)."
+                : "PDF: the page reference to the bookmark '\(pageRef.bookmarkName)' is not resolved (bookmark not found).")
             return nil
         }
         if let property = field as? DocPropertyField {
@@ -433,7 +448,7 @@ extension PdfBlockRenderer {
         var pendingMarks: [TextAtom] = []
 
         for atom in atoms {
-            if atom.comment != nil {
+            if atom.isMark {
                 pendingMarks.append(atom)
                 continue
             }
@@ -451,13 +466,15 @@ extension PdfBlockRenderer {
                 continue
             }
 
-            var pending = (atom.isTab || atom.gap > 0 ? [atom] : splitAtSpaces(atom)).reversed().map { $0 }
-            while let part = pending.popLast() {
+            // As .NET splits a word too wide for its line: one piece at a time, each to the width of the line at that
+            // moment, and a piece that wraps goes whole onto the next line (it is not split again).
+            var pending: [(atom: TextAtom, split: WordSplit)] = (atom.isTab || atom.gap > 0 ? [(atom, .done)] : splitAtSpaces(atom).map { ($0, .whole) }).reversed()
+            while let (part, split) = pending.popLast() {
                 var lineMax = widthForLine?(lines) ?? (lines.isEmpty ? firstLineWidth ?? maxWidth : maxWidth)
-                let splitWidth = current.isEmpty ? lineMax : maxWidth
-                let pieces = part.isTab || part.gap > 0 ? [part] : splitToFit(part, splitWidth)
-                if pieces.count > 1 {
-                    pending.append(contentsOf: pieces.reversed())
+                if split != .done {
+                    let (piece, rest) = splitFirst(part, current.isEmpty ? lineMax : maxWidth, wholeFirst: split == .whole)
+                    if let rest { pending.append((rest, .rest)) }
+                    pending.append((piece, .done))
                     continue
                 }
                 let segment = part
@@ -491,7 +508,7 @@ extension PdfBlockRenderer {
                     current = []
                     width = 0
                     softWrapped = true
-                    pending.append(segment)
+                    pending.append((segment, .done))
                     continue
                 }
                 if isSpace, softWrapped, current.isEmpty { continue }
@@ -646,32 +663,29 @@ extension PdfBlockRenderer {
         return result
     }
 
-    func splitToFit(_ atom: TextAtom, _ maxWidth: Double) -> [TextAtom] {
-        if measureAtom(atom) <= maxWidth { return [atom] }
+    /// How far a word is split: not yet (it may fit whole), its rest after a first piece, or a piece to place as it is.
+    enum WordSplit { case whole, rest, done }
 
-        var result: [TextAtom] = []
-        var part = ""
+    /// The first piece of a word that fits `maxWidth` (at least one character) and what is left of it, as .NET's lazy
+    /// `SplitToFit`: only the whole word is measured as one (`wholeFirst`), the rest character by character.
+    func splitFirst(_ atom: TextAtom, _ maxWidth: Double, wholeFirst: Bool) -> (piece: TextAtom, rest: TextAtom?) {
+        if atom.note != nil || (wholeFirst && measureAtom(atom) <= maxWidth) { return (atom, nil) }
+        let scalars = Array(atom.text.unicodeScalars)
+        var count = 0
         var width = 0.0
-        for scalar in atom.text.unicodeScalars {
-            let scalarText = String(scalar)
-            let scalarWidth = atom.font.measure(scalarText, atom.fontSize) * (atom.horizontalScaling / 100.0)
-            let spacing = part.isEmpty ? 0 : atom.characterSpacing
-            if !part.isEmpty, width + spacing + scalarWidth > maxWidth {
-                var piece = atom
-                piece.text = part
-                result.append(piece)
-                part = ""
-                width = 0
-            }
-            part += scalarText
+        while count < scalars.count {
+            let scalarWidth = atom.font.measure(String(scalars[count]), atom.fontSize) * (atom.horizontalScaling / 100.0)
+            let spacing = count > 0 ? atom.characterSpacing : 0
+            if count > 0, width + spacing + scalarWidth > maxWidth { break }
             width += spacing + scalarWidth
+            count += 1
         }
-        if !part.isEmpty {
-            var piece = atom
-            piece.text = part
-            result.append(piece)
-        }
-        return result
+        var piece = atom
+        piece.text = String(String.UnicodeScalarView(scalars[..<count]))
+        guard count < scalars.count else { return (piece, nil) }
+        var rest = atom
+        rest.text = String(String.UnicodeScalarView(scalars[count...]))
+        return (piece, rest)
     }
 
     /// The next tab stop after `x`; a stop closer than `minGap` is skipped.
@@ -702,15 +716,23 @@ extension PdfBlockRenderer {
         return width
     }
 
-    func trailingWidth(_ atoms: [TextAtom], _ tabIndex: Int) -> Double {
+    /// The width of the text after a tab, up to its last decimal separator for a decimal tab.
+    func trailingWidth(_ atoms: [TextAtom], _ tabIndex: Int, toDecimal: Bool = false) -> Double {
         var width = 0.0
+        var beforeSeparator: Double?
         var index = tabIndex + 1
         while index < atoms.count {
             if atoms[index].isTab { break }
+            // shortcut: both separators count, whichever comes last; take the language when a text after the number needs it.
+            if toDecimal, let separator = atoms[index].text.lastIndex(where: { $0 == "." || $0 == "," }) {
+                var head = atoms[index]
+                head.text = String(head.text[..<separator])
+                beforeSeparator = width + measureAtom(head)
+            }
             width += measureAtom(atoms[index])
             index += 1
         }
-        return width
+        return beforeSeparator ?? width
     }
 
     /// The width a line takes for its alignment: as in Word, the spaces at its end hang over the edge, so "Date: " right
@@ -719,9 +741,33 @@ extension PdfBlockRenderer {
         line[..<Self.textEnd(line)].reduce(0) { $0 + measureAtom($1) }
     }
 
-    /// The number of word gaps of a line: its spaces before the trailing ones.
-    func countSpaceGaps(_ line: [TextAtom]) -> Int {
-        line[..<Self.textEnd(line)].filter { Self.isWhiteSpace($0.text) }.count
+    /// What each word gap of a justified line widens by so that it ends at `end`. As in Word, only the gaps after the line's
+    /// last tab widen, from where that tab leads; text after a right, centre or decimal tab keeps its place.
+    func justification(_ line: [TextAtom], _ start: Double, _ end: Double, _ tabStops: [TabStop]?, _ tabOrigin: Double) -> Double {
+        var x = start
+        let lastTab = Self.lastTab(line)
+        if lastTab >= 0 {
+            for atom in line[...lastTab] {
+                guard atom.isTab else {
+                    x += measureAtom(atom)
+                    continue
+                }
+                let (stopX, _, alignment) = nextTab(tabStops, tabOrigin, x, atom.fontSize * Self.minTabGapEm)
+                if alignment != .left { return 0 }
+                x = max(x, stopX)
+            }
+        }
+        var gaps = 0
+        for atom in line[(lastTab + 1)..<Self.textEnd(line)] {
+            x += measureAtom(atom)
+            if Self.isWhiteSpace(atom.text) { gaps += 1 }
+        }
+        return gaps > 0 ? max(0, end - x) / Double(gaps) : 0
+    }
+
+    /// The index of the last tab of a line before its trailing spaces, -1 without one.
+    static func lastTab(_ line: [TextAtom]) -> Int {
+        line[..<textEnd(line)].lastIndex { $0.isTab } ?? -1
     }
 
     /// The index after the last atom of a line that is not a trailing space.
@@ -798,6 +844,8 @@ extension PdfBlockRenderer {
         let actualText = Self.mixedDirectionText(atoms)
         if let actualText { page.beginActualText(actualText) }
         let atoms = Self.visualOrder(atoms, rightToLeft: mirrorAxis != nil)
+        // Only the gaps after the last tab widen (see justification).
+        let justifyFrom = justifyExtra > 0 ? Self.lastTab(atoms) : -1
         func mirrored(_ left: Double, _ width: Double) -> Double {
             mirrorAxis.map { $0 - left - width } ?? left
         }
@@ -826,12 +874,22 @@ extension PdfBlockRenderer {
                 }
                 continue
             }
+            if let bookmark = atom.bookmark {
+                // A band is drawn on every page; a band-only bookmark points at the first page. A name that also exists in
+                // the body is recorded there, not from the band. A repeated table header repeats its rows: not recorded there.
+                if !repeatingTableHeader, !band || (fields.isBandBookmark(bookmark) && !outline.containsBookmark(bookmark)) {
+                    outline.addBookmark(bookmark, page.currentPageObject, baseline + atom.font.metrics.ascentEm * atom.fontSize)
+                    fields.recordBookmark(bookmark, page.displayPageNumber)
+                }
+                continue
+            }
             if atom.isTab {
                 let (stopX, leader, alignment) = nextTab(
                     tabStops, lineStart, x, atom.fontSize * Self.minTabGapEm)
                 let textX: Double
                 switch alignment {
-                case .right, .decimal: textX = stopX - trailingWidth(atoms, atomIndex)
+                case .right: textX = stopX - trailingWidth(atoms, atomIndex)
+                case .decimal: textX = stopX - trailingWidth(atoms, atomIndex, toDecimal: true)
                 case .center: textX = stopX - trailingWidth(atoms, atomIndex) / 2
                 default: textX = stopX
                 }
@@ -943,7 +1001,7 @@ extension PdfBlockRenderer {
                 atom.font, atom.text, atom.fontSize, atom.color, mirrored(x, width), atomBaseline,
                 atom.characterSpacing, atom.horizontalScaling, atom.bidiLevels)
             x += width
-            if justifyExtra > 0, Self.isWhiteSpace(atom.text) { x += justifyExtra }
+            if justifyExtra > 0, Self.isWhiteSpace(atom.text), atomIndex > justifyFrom { x += justifyExtra }
         }
 
         flushUnderline()

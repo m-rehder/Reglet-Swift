@@ -141,6 +141,8 @@ extension PdfBlockRenderer {
 
         page.beginContainer("Table")
         for (index, row) in rows.enumerated() {
+            // A band is clipped there: the rows below it would be drawn on every page for nothing.
+            if page.isBelowBand { break }
             if row.keepHeight > page.cursor - page.bottom && !page.isAtPageTop {
                 try newTablePage(repeatHeader && index >= headerCount ? header : nil)
             }
@@ -508,6 +510,18 @@ extension PdfBlockRenderer {
                     page.drawMath(mathBox, x + shift, top - mathBox.ascent * mathScale, mathScale)
                     page.endStructure()
                 }))
+            case let shape as DrawingShape:
+                // In a cell a shape stands in the line, also a floating one, as a picture does.
+                try flushText()
+                let shapeScale = min(1, min(available / max(1, shape.width.points), maxBoxHeight / max(1, shape.height.points)))
+                let shapeWidth = shape.width.points * shapeScale
+                let shapeHeight = shape.height.points * shapeScale
+                var line = PdfCellLine(atoms: nil, width: shapeWidth, height: max(1, shapeHeight), draw: { [self] x, top in
+                    try drawTurnedShape(shape, shapeWidth, shapeHeight, x, top - shapeHeight)
+                })
+                line.figure = shape.kind != .textBox
+                line.altText = shape.altText
+                lines.append(line)
             case let group as ShapeGroup:
                 try flushText()
                 let groupScale = min(1, min(available / group.width.points, maxBoxHeight / group.height.points))
@@ -826,6 +840,8 @@ extension PdfBlockRenderer {
             var y = top - borderBand - cell.padY - verticalOffset
             let innerWidth = cell.width - 2 * cell.padX
             for lineIndex in from[index]..<to[index] {
+                // Lines below a band's clip are not drawn: they would be written on every page for nothing.
+                if y < page.bandBottom { break }
                 let line = cell.lines[lineIndex]
                 if !repeatingTableHeader, !band, let heading = line.heading {
                     recordHeading(heading.index, heading.level, heading.title, y)
@@ -840,8 +856,7 @@ extension PdfBlockRenderer {
                     let lineX = cellX + cell.padX + line.indent + max(0, Self.alignmentOffset(alignment, lineAvailable, width))
                     var justifyExtra = 0.0
                     if alignment == .justify, !line.lastOfParagraph {
-                        let gaps = countSpaceGaps(atoms)
-                        justifyExtra = gaps > 0 ? max(0, lineAvailable - width) / Double(gaps) : 0
+                        justifyExtra = justification(atoms, lineX, lineX + lineAvailable, line.tabStops, cellX + cell.padX)
                     }
                     let cellMirror: Double? = atoms.first?.rightToLeft == true
                         ? 2 * (cellX + cell.padX) + innerWidth : nil
@@ -970,7 +985,7 @@ extension PdfBlockRenderer {
                 }
                 // shortcut: images and nested tables do not size the columns; measure them when a table needs it.
                 let padding = 2 * TableLayout.cellPadding(table, cell).horizontal.points
-                let atoms = try extractAtoms(cell.blocks.filter { $0 is Paragraph || $0 is Heading }, cell).filter { $0.comment == nil }
+                let atoms = try extractAtoms(cell.blocks.filter { $0 is Paragraph || $0 is Heading }, cell).filter { !$0.isMark }
                 let longestWord = atoms.filter { !$0.isTab && !$0.isHardBreak }.flatMap(splitAtSpaces).map(measureAtom).max() ?? 0
                 let longestLine = withMaximum ? wrapAtoms(atoms, .greatestFiniteMagnitude, nil).map(lineWidth).max() ?? 0 : 0
                 // 0.01 pt of slack: a column exactly as wide as its longest word lost it to rounding and split it ("Pos" | ".").
@@ -1031,18 +1046,6 @@ extension PdfBlockRenderer {
                 atoms.append(TextAtom(
                     text: "", font: page.fontCatalog.getFont(nil, false, false),
                     fontSize: defaults.fontSize.points, color: defaults.textColor, isHardBreak: true))
-            }
-
-            if !band {
-                for inline in inlines {
-                    if let bookmark = inline as? Bookmark {
-                        fields.recordBookmark(bookmark.name, page.displayPageNumber)
-                    }
-                    if let anchor = listAnchor(inline) {
-                        outline.addBookmark(anchor, page.currentPageObject, page.cursor)
-                        fields.recordBookmark(anchor, page.displayPageNumber)
-                    }
-                }
             }
 
             let cellStyle = TableLayout.cellParagraphStyle(blockStyle, cell: cell)

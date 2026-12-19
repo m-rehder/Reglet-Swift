@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import RegletCore
 @testable import RegletImaging
+import RegletPdf
 @testable import RegletPdf
 
 /// Images on PDF pages as PNG (ADR-0053 phases 7c and 7d), port of the .NET `RasterChecks.Images`: the JPEG and CCITT decoders

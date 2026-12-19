@@ -36,11 +36,9 @@ enum OdtCharts {
         }
     }
 
+    /// Rounded as .NET's "0.####" does (15 significant digits, then half away from zero), not as printf.
     static func cm(_ length: Length) -> String {
-        var text = String(format: "%.4f", length.points / 72 * 2.54)
-        while text.hasSuffix("0") { text.removeLast() }
-        if text.hasSuffix(".") { text.removeLast() }
-        return text + "cm"
+        OdtFormat.number(length.points / 72 * 2.54, decimals: 4) + "cm"
     }
 
     private static func hex(_ color: Color) -> String { String(format: "#%02x%02x%02x", color.red, color.green, color.blue) }

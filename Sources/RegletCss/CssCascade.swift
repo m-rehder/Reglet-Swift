@@ -68,10 +68,10 @@ enum CssCascade {
     static func compute(_ element: HtmlNode, _ parent: CssStyle, _ rootFontSize: Double, _ warn: (String) -> Void) -> CssStyle {
         let name = element.name!
         var declarations: [(String, String)] = []
-        if let defaults = defaults[name] { declarations += HtmlStylesheet.orderedDeclarations(defaults) }
+        if let defaults = defaults[name] { declarations += HtmlStylesheet.allDeclarations(defaults) }
         contextual(element, &declarations)
         presentational(element, &declarations)
-        declarations += HtmlStylesheet.orderedDeclarations(element.attribute("style"))
+        author(HtmlStylesheet.allDeclarations(element.attribute("style")), &declarations)
         if element.attributes["hidden"] != nil { declarations.append(("display", "none")) }
 
         let style = parent.inherit()
@@ -80,8 +80,11 @@ enum CssCascade {
         for (property, value) in declarations where property == "font-size" || property == "font" {
             apply(style, parent, property, value, rootFontSize, warn, sizeOnly: true)
         }
-        for (property, value) in declarations where property != "font-size" {
-            apply(style, parent, property, value, rootFontSize, warn, sizeOnly: false)
+        // Only the last declaration of a property reports what it leaves out, not those it replaces.
+        var last: [String: Int] = [:]
+        for (i, declaration) in declarations.enumerated() { last[declaration.0] = i }
+        for (i, (property, value)) in declarations.enumerated() where property != "font-size" {
+            apply(style, parent, property, value, rootFontSize, last[property] == i ? warn : { _ in }, sizeOnly: false)
         }
 
         for side in 0..<4 where style.border[side].color == nil && !style.border[side].transparent {
@@ -90,15 +93,18 @@ enum CssCascade {
 
         // An inline box sits on the baseline its parent's box was moved to (a link inside <sup>).
         if style.display == .inline { style.baselineShift += parent.baselineShift }
-
-        if name == "a" && element.attribute("href") != nil && !declarations.contains(where: { $0.0 == "color" }) {
-            style.color = Color(r: 0, g: 0, b: 0xEE)
-        }
-        if name == "a" && element.attribute("href") != nil
-            && !declarations.contains(where: { $0.0 == "text-decoration" || $0.0 == "text-decoration-line" }) {
-            style.decorations.insert(.underline)
-        }
         return style
+    }
+
+    /// Adds the author's declarations, also several of one property: an invalid value leaves the one before it. A keyword
+    /// like `initial` is always valid, so the author's values before it go.
+    private static func author(_ author: [(String, String)], _ declarations: inout [(String, String)]) {
+        var start: [String: Int] = [:]
+        for (i, (property, value)) in author.enumerated()
+        where ["inherit", "initial", "unset", "revert", "revert-layer"].contains(value.lowercased()) {
+            start[property] = i
+        }
+        declarations += author.enumerated().filter { $0.offset >= start[$0.element.0, default: 0] }.map(\.element)
     }
 
     /// The style of the root above `html`: the initial values, a 16 px serif font.
@@ -110,11 +116,15 @@ enum CssCascade {
 
     private static let lists: Set<String> = ["ul", "ol", "menu", "dir"]
 
-    /// The rules of the default style sheet that depend on the ancestors: nested lists.
+    /// The rules of the default style sheet that depend on the attributes or the ancestors: links, table cells, nested lists.
     private static func contextual(_ element: HtmlNode, _ declarations: inout [(String, String)]) {
         if element.name == "td" || element.name == "th" {
             cellAttributes(element, &declarations)
             return
+        }
+        if element.name == "a" && element.attribute("href") != nil {
+            declarations.append(("color", "#0000ee"))
+            declarations.append(("text-decoration", "underline"))
         }
         guard let name = element.name, lists.contains(name) else { return }
         var bulletDepth = 0
@@ -265,7 +275,11 @@ enum CssCascade {
         case "display":
             display(style, keyword, warn)
         case "color":
-            if let color = CssValues.color(text), let solid = color { style.color = solid }
+            if let color = CssValues.color(text) {
+                if let solid = color { style.color = solid }
+            } else if keyword == "currentcolor" {
+                style.color = parent.color
+            }
         case "font-family":
             style.fontFamily = text
         case "font-weight":
@@ -326,9 +340,9 @@ enum CssCascade {
         case "padding-top", "padding-right", "padding-bottom", "padding-left":
             if let padding = length(keyword), !padding.isNone, !padding.isAuto, padding.value >= 0 { style.padding[side(property)] = padding }
         case "border":
-            for s in 0..<4 { style.border[s] = border(keyword, style.fontSize, rootFontSize) }
+            for s in 0..<4 { style.border[s] = border(keyword, style.border[s], style.fontSize, rootFontSize) }
         case "border-top", "border-right", "border-bottom", "border-left":
-            style.border[side(property)] = border(keyword, style.fontSize, rootFontSize)
+            style.border[side(property)] = border(keyword, style.border[side(property)], style.fontSize, rootFontSize)
         case "border-width", "border-style", "border-color":
             borderPart(style, String(property.dropFirst(7)), CssValues.words(text), rootFontSize, [0, 1, 2, 3])
         case "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
@@ -361,8 +375,11 @@ enum CssCascade {
         case "box-sizing":
             style.borderBox = keyword == "border-box" || (keyword != "content-box" && style.borderBox)
         case "vertical-align":
-            verticalAlign(style, parent, keyword, rootFontSize)
-            style.verticalAlign = keyword
+            if ["baseline", "sub", "super", "top", "text-top", "middle", "bottom", "text-bottom"].contains(keyword)
+                || length(keyword).map({ !$0.isAuto && !$0.isNone }) == true {
+                verticalAlign(style, parent, keyword, rootFontSize)
+                style.verticalAlign = keyword
+            }
         case "border-collapse":
             style.borderCollapse = keyword == "collapse" || (keyword != "separate" && style.borderCollapse)
         case "border-spacing":
@@ -385,7 +402,12 @@ enum CssCascade {
         case "page-break-inside", "break-inside":
             style.avoidBreakInside = keyword == "avoid" || keyword == "avoid-page" || (keyword != "auto" && style.avoidBreakInside)
         case "float":
-            style.float = keyword
+            switch keyword {
+            case "none", "left", "right": style.float = keyword
+            case "inline-start": style.float = "left"
+            case "inline-end": style.float = "right"
+            default: break
+            }
         case "clear":
             if ["none", "left", "right", "both"].contains(keyword) { style.clear = keyword }
         case "overflow", "overflow-x", "overflow-y":
@@ -393,7 +415,9 @@ enum CssCascade {
                 style.overflow = keyword == "visible" && property != "overflow" ? style.overflow : keyword
             }
         case "flex-direction", "flex-wrap", "flex-flow":
-            for word in CssValues.words(keyword) {
+            let flow = CssValues.words(keyword)
+            guard flow.allSatisfy({ ["row", "row-reverse", "column", "column-reverse", "nowrap", "wrap", "wrap-reverse"].contains($0) }) else { break }
+            for word in flow {
                 if ["row", "row-reverse", "column", "column-reverse"].contains(word) && property != "flex-wrap" {
                     style.flexDirection = word
                 } else if ["nowrap", "wrap", "wrap-reverse"].contains(word) && property != "flex-direction" {
@@ -402,9 +426,9 @@ enum CssCascade {
             }
         case "justify-content":
             switch keyword {
-            case "flex-start", "normal", "stretch": style.justifyContent = "flex-start"
+            case "normal", "stretch": style.justifyContent = "normal"
             // start, end, left and right are physical: the layout turns them for a reversed direction.
-            case "flex-end", "start", "end", "left", "right", "center", "space-between", "space-around", "space-evenly": style.justifyContent = keyword
+            case "flex-start", "flex-end", "start", "end", "left", "right", "center", "space-between", "space-around", "space-evenly": style.justifyContent = keyword
             default: break
             }
         case "align-items":
@@ -420,6 +444,19 @@ enum CssCascade {
             }
         case "align-self":
             style.alignSelf = keyword == "auto" ? "auto" : alignment(keyword) ?? style.alignSelf
+        case "justify-items":
+            style.justifyItems = alignment(keyword == "left" ? "start" : keyword == "right" ? "end" : keyword) ?? style.justifyItems
+        case "justify-self":
+            style.justifySelf = keyword == "auto" ? "auto" : alignment(keyword == "left" ? "start" : keyword == "right" ? "end" : keyword) ?? style.justifySelf
+        case "place-content", "place-items", "place-self":
+            // <align> <justify>?, the first for both when it stands alone.
+            let places = CssValues.words(keyword)
+            if places.count == 1 || places.count == 2 {
+                apply(style, parent, "align" + property.dropFirst(5), places[0], rootFontSize, warn, sizeOnly: sizeOnly)
+                apply(style, parent, "justify" + property.dropFirst(5), places[places.count - 1], rootFontSize, warn, sizeOnly: sizeOnly)
+            }
+        case _ where property.hasPrefix("grid") && !property.hasSuffix("gap"):
+            grid(style, property, keyword, length, warn)
         case "flex-grow", "flex-shrink":
             if let value = factor(keyword) {
                 if property == "flex-grow" { style.flexGrow = value } else { style.flexShrink = value }
@@ -429,7 +466,7 @@ enum CssCascade {
         case "flex":
             flex(style, keyword, length)
         case "order":
-            if let value = Int(keyword) { style.order = value }
+            if let value = Int32(keyword) { style.order = Int(value) }
         case "gap", "row-gap", "column-gap", "grid-gap", "grid-row-gap", "grid-column-gap":
             let gaps = CssValues.words(keyword).map { $0 == "normal" ? CssLength.zero : size(length($0), .none, allowAuto: false) }
             if gaps.count == 1 || gaps.count == 2, gaps.allSatisfy({ !$0.isNone }) {
@@ -451,7 +488,7 @@ enum CssCascade {
         case "z-index":
             if keyword == "auto" {
                 style.zIndex = nil
-            } else if let z = Int(keyword) {
+            } else if let z = Int32(keyword).map(Int.init) {
                 style.zIndex = min(max(z, -1_000_000), 1_000_000)
             }
         default:
@@ -487,7 +524,8 @@ enum CssCascade {
         case "margin-top", "margin-right", "margin-bottom", "margin-left": style.margin[side(property)] = source.margin[side(property)]
         case "padding-top", "padding-right", "padding-bottom", "padding-left": style.padding[side(property)] = source.padding[side(property)]
         case "list-style-type": style.listStyleType = source.listStyleType
-        case "display": (style.display, style.flowRoot, style.inlineTable, style.flexContainer) = (source.display, source.flowRoot, source.inlineTable, source.flexContainer)
+        case "display": (style.display, style.flowRoot, style.inlineTable, style.flexContainer, style.gridContainer)
+            = (source.display, source.flowRoot, source.inlineTable, source.flexContainer, source.gridContainer)
         case "float": style.float = source.float
         case "position": style.position = source.position
         case "top", "right", "bottom", "left": style.inset[side("-" + property)] = source.inset[side("-" + property)]
@@ -513,6 +551,22 @@ enum CssCascade {
         case "align-items": style.alignItems = source.alignItems
         case "align-content": style.alignContent = source.alignContent
         case "align-self": style.alignSelf = source.alignSelf
+        case "justify-items": style.justifyItems = source.justifyItems
+        case "justify-self": style.justifySelf = source.justifySelf
+        case "grid-template-columns": style.gridColumns = source.gridColumns
+        case "grid-template-rows": style.gridRows = source.gridRows
+        case "grid-template-areas": style.gridAreas = source.gridAreas
+        case "grid-auto-columns": style.gridAutoColumns = source.gridAutoColumns
+        case "grid-auto-rows": style.gridAutoRows = source.gridAutoRows
+        case "grid-auto-flow": (style.gridFlowColumn, style.gridDense) = (source.gridFlowColumn, source.gridDense)
+        case "grid-template", "grid":
+            (style.gridColumns, style.gridRows, style.gridAreas) = (source.gridColumns, source.gridRows, source.gridAreas)
+            if property == "grid" {
+                (style.gridAutoColumns, style.gridAutoRows, style.gridFlowColumn, style.gridDense)
+                    = (source.gridAutoColumns, source.gridAutoRows, source.gridFlowColumn, source.gridDense)
+            }
+        case "grid-area", "grid-row", "grid-column", "grid-row-start", "grid-row-end", "grid-column-start", "grid-column-end":
+            for index in linesOf(property) { style.gridLines[index] = source.gridLines[index] }
         case "flex-grow": style.flexGrow = source.flexGrow
         case "flex-shrink": style.flexShrink = source.flexShrink
         case "flex-basis": (style.flexBasis, style.flexBasisContent) = (source.flexBasis, source.flexBasisContent)
@@ -533,10 +587,8 @@ enum CssCascade {
     }
 
     private static func display(_ style: CssStyle, _ keyword: String, _ warn: (String) -> Void) {
-        style.displayAsBlock = nil
-        style.flowRoot = false
-        style.inlineTable = false
-        style.flexContainer = false
+        let before = (style.flowRoot, style.inlineTable, style.flexContainer, style.gridContainer)
+        (style.flowRoot, style.inlineTable, style.flexContainer, style.gridContainer) = (false, false, false, false)
         switch keyword {
         case "none": style.display = .none
         case "block": style.display = .block
@@ -565,15 +617,20 @@ enum CssCascade {
             style.display = .inlineBlock
             style.flexContainer = true
         case "grid", "inline-grid":
-            // shortcut: grid containers are laid out as blocks.
-            style.display = .block
-            style.displayAsBlock = keyword
+            style.display = keyword == "grid" ? .block : .inlineBlock
+            style.gridContainer = true
         default:
+            (style.flowRoot, style.inlineTable, style.flexContainer, style.gridContainer) = before
             warn("HTML to PDF: display '\(keyword)' is not known; the box keeps its display.")
         }
     }
 
     private static func fontSize(_ style: CssStyle, _ parent: CssStyle, _ keyword: String, _ rootFontSize: Double) {
+        if let size = fontSize(parent, keyword, rootFontSize) { style.fontSize = min(max(size, 0.1), 10_000) }
+    }
+
+    /// A font size in points, nil for a value that is none.
+    private static func fontSize(_ parent: CssStyle, _ keyword: String, _ rootFontSize: Double) -> Double? {
         let size: Double?
         switch keyword {
         case "xx-small": size = 9 * CssValues.pixel
@@ -597,7 +654,7 @@ enum CssCascade {
                 size = nil
             }
         }
-        if let size { style.fontSize = min(max(size, 0.1), 10_000) }
+        return size
     }
 
     private static func fontWeight(_ style: CssStyle, _ parent: CssStyle, _ keyword: String) {
@@ -625,6 +682,11 @@ enum CssCascade {
         }
         guard let sizeIndex, sizeIndex != words.count - 1 else { return }
         let parts = words[sizeIndex].split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard fontSize(parent, parts[0].lowercased(), rootFontSize) != nil, words.prefix(sizeIndex).allSatisfy({ word in
+            let lowered = word.lowercased()
+            return CssValues.number(word) != nil || ["normal", "italic", "oblique", "small-caps", "bold", "bolder", "lighter"].contains(lowered)
+                || lowered.hasSuffix("condensed") || lowered.hasSuffix("expanded")
+        }) else { return }
         if sizeOnly {
             fontSize(style, parent, parts[0].lowercased(), rootFontSize)
             return
@@ -665,7 +727,9 @@ enum CssCascade {
             case "underline": own.insert(.underline)
             case "overline": own.insert(.overline)
             case "line-through": own.insert(.lineThrough)
-            default: break
+            case "none", "blink", "solid", "double", "dotted", "dashed", "wavy", "auto", "from-font": break
+            default:
+                if !word.contains("("), CssValues.color(word) == nil, CssValues.length(word, style.fontSize, style.fontSize) == nil { return }
             }
         }
         // Decorations propagate to the descendants; none on a child does not take away its parent's.
@@ -697,16 +761,22 @@ enum CssCascade {
         }
     }
 
-    private static func border(_ value: String, _ fontSize: Double, _ rootFontSize: Double) -> CssBorder {
+    /// A border shorthand, or `before` when a word of it is not valid. A function that is not known (a colour of `var()`)
+    /// only leaves a border that is drawn; without one the rest of the shorthand counts.
+    private static func border(_ value: String, _ before: CssBorder, _ fontSize: Double, _ rootFontSize: Double) -> CssBorder {
         var border = CssBorder(width: 3 * CssValues.pixel, style: .none, color: nil)
+        var (styled, sized, coloured) = (false, false, false)
         for word in CssValues.words(value) {
-            if let style = borderStyle(word) {
-                border.style = style
-            } else if let width = borderWidth(word, fontSize, rootFontSize) {
-                border.width = width
-            } else if let color = CssValues.color(word) {
-                border.color = color
-                border.transparent = color == nil
+            // Each part stands at most once.
+            let current = word.lowercased() == "currentcolor"
+            if !styled, let style = borderStyle(word) {
+                (border.style, styled) = (style, true)
+            } else if !sized, let width = borderWidth(word, fontSize, rootFontSize) {
+                (border.width, sized) = (width, true)
+            } else if !coloured, let color = current ? .some(nil) : CssValues.color(word) {
+                (border.color, border.transparent, coloured) = (color, color == nil && !current, true)
+            } else if !word.contains("(") || before.style != .none {
+                return before
             }
         }
         return border
@@ -726,6 +796,15 @@ enum CssCascade {
             }
         }
 
+        // One wrong word makes the whole declaration invalid.
+        guard words.allSatisfy({ word in
+            switch part {
+            case "width": return borderWidth(word, style.fontSize, rootFontSize) != nil
+            case "style": return borderStyle(word) != nil
+            default: return CssValues.color(word) != nil || word.lowercased() == "currentcolor"
+            }
+        }) else { return }
+
         for side in sides {
             let value = word(side).lowercased()
             switch part {
@@ -734,10 +813,9 @@ enum CssCascade {
             case "style":
                 if let borderStyle = borderStyle(value) { style.border[side].style = borderStyle }
             case "color":
-                if let color = CssValues.color(value) {
-                    style.border[side].color = color
-                    style.border[side].transparent = color == nil
-                }
+                let color = CssValues.color(value) ?? nil
+                style.border[side].color = color
+                style.border[side].transparent = color == nil && value != "currentcolor"
             default:
                 break
             }
@@ -767,17 +845,34 @@ enum CssCascade {
         }
     }
 
+    /// The colour of a background shorthand, none when it gives none. A gradient or another function that is not drawn
+    /// leaves the colour before it, which authors write for that case, as does a word that is not valid.
     private static func background(_ style: CssStyle, _ value: String, _ warn: (String) -> Void) {
-        style.background = nil
-        for word in CssValues.words(value) {
+        var background: Color? = nil
+        var (given, skipped) = (false, false)
+        for word in CssValues.words(value.replacingOccurrences(of: ",", with: ", ")).map({ $0.trimmingCharacters(in: [","]) }) {
             let lowered = word.lowercased()
-            if lowered.hasPrefix("url(") || lowered.contains("gradient(") {
+            let gradient = lowered.contains("gradient(")
+            if gradient || lowered.hasPrefix("url(") {
                 warn("HTML to PDF: background images are not drawn.")
-            } else if let color = CssValues.color(word) {
-                style.background = color
+                skipped = skipped || gradient
+            } else if !given, let color = CssValues.color(word) {
+                (background, given) = (color, true)
+            } else if word.contains("(") {
+                skipped = true
+            } else if !word.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ part in
+                part.isEmpty || backgroundWords.contains(part.lowercased()) || CssValues.length(String(part), style.fontSize, style.fontSize) != nil
+            }) {
+                return
             }
         }
+        if given || !skipped { style.background = background }
     }
+
+    private static let backgroundWords: Set<String> = [
+        "none", "left", "right", "top", "bottom", "center", "repeat", "repeat-x", "repeat-y", "no-repeat", "space", "round", "fixed", "local",
+        "scroll", "border-box", "padding-box", "content-box", "text", "cover", "contain", "auto", "currentcolor",
+    ]
 
     /// A box alignment keyword of `align-items` or `align-self` as the layout knows it; nil for an unknown one.
     private static func alignment(_ keyword: String) -> String? {
@@ -833,6 +928,123 @@ enum CssCascade {
             value = (factors.first ?? 1, factors.count > 1 ? factors[1] : 1, basis ?? (!factors.isEmpty && !content ? .zero : .auto), content)
         }
         (style.flexGrow, style.flexShrink, style.flexBasis, style.flexBasisContent) = value
+    }
+
+    /// The places in `CssStyle.gridLines` a property sets.
+    private static func linesOf(_ property: String) -> [Int] {
+        switch property {
+        case "grid-row-start": return [0]
+        case "grid-column-start": return [1]
+        case "grid-row-end": return [2]
+        case "grid-column-end": return [3]
+        case "grid-row": return [0, 2]
+        case "grid-column": return [1, 3]
+        default: return [0, 1, 2, 3]
+        }
+    }
+
+    /// A track list, `.some(nil)` for `none`; nil when it is not valid.
+    private static func tracks(_ value: String, _ length: (String) -> CssLength?) -> CssTrackList?? {
+        if value == "none" { return .some(nil) }
+        return CssTrackList.parse(value, length).map { .some($0) }
+    }
+
+    /// The sizes of implicit tracks: a track list without an automatic repeat; nil when it is not valid.
+    private static func trackSizes(_ value: String, _ length: (String) -> CssLength?) -> [CssTrack]? {
+        guard let list = CssTrackList.parse(value, length), list.repeated == nil, !list.head.tracks.isEmpty else { return nil }
+        return list.head.tracks
+    }
+
+    /// The properties of grids and their items (css-grid-1 §7, §8); a declaration that is not valid is left out.
+    private static func grid(_ style: CssStyle, _ property: String, _ keyword: String, _ length: (String) -> CssLength?, _ warn: (String) -> Void) {
+        if CssTrackList.tokens(keyword).contains(where: { $0 == "subgrid" || $0 == "masonry" }) {
+            warn("HTML to PDF: subgrid and masonry are not supported; the tracks of the grid itself are used.")
+            return
+        }
+        switch property {
+        case "grid-template-columns":
+            if let columns = tracks(keyword, length) { style.gridColumns = columns }
+        case "grid-template-rows":
+            if let rows = tracks(keyword, length) { style.gridRows = rows }
+        case "grid-template-areas":
+            style.gridAreas = keyword == "none" ? nil : CssGrid.areas(keyword) ?? style.gridAreas
+        case "grid-auto-columns":
+            style.gridAutoColumns = trackSizes(keyword, length) ?? style.gridAutoColumns
+        case "grid-auto-rows":
+            style.gridAutoRows = trackSizes(keyword, length) ?? style.gridAutoRows
+        case "grid-auto-flow":
+            let words = CssValues.words(keyword)
+            if words.allSatisfy({ ["row", "column", "dense"].contains($0) }) {
+                (style.gridFlowColumn, style.gridDense) = (words.contains("column"), words.contains("dense"))
+            }
+        case "grid-template", "grid":
+            gridTemplate(style, property, keyword, length)
+        case "grid-area", "grid-row", "grid-column", "grid-row-start", "grid-row-end", "grid-column-start", "grid-column-end":
+            let places = linesOf(property)
+            let given = keyword.split(separator: "/", omittingEmptySubsequences: false).map { CssGridLine.parse(CssValues.trim(String($0))) }
+            if given.count <= places.count && given.allSatisfy({ $0 != nil }) {
+                // A line left out is the one before it on its axis when that is a name alone, else auto.
+                for index in places.indices {
+                    let other = style.gridLines[places[index >= 2 ? index - 2 : 0]]
+                    style.gridLines[places[index]] = index < given.count ? given[index]! : other.number == nil && !other.span ? other : CssGridLine()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    /// `grid-template`: rows / columns, or areas with the sizes of their rows / columns; `grid`: the same, or one side
+    /// filled by `auto-flow`.
+    private static func gridTemplate(_ style: CssStyle, _ property: String, _ value: String, _ length: (String) -> CssLength?) {
+        var (before, after) = (value, "none")
+        if value != "none", let slash = value.lastIndex(of: "/") {
+            (before, after) = (CssValues.trim(String(value[..<slash])), CssValues.trim(String(value[value.index(after: slash)...])))
+        }
+        let (rows, columns): (CssTrackList?, CssTrackList?)
+        var areas: [[String]]?
+        var (autoRows, autoColumns) = ([CssTrack.auto], [CssTrack.auto])
+        var (flowColumn, dense) = (false, false)
+        if property == "grid" && value.contains("/") && (before.contains("auto-flow") || after.contains("auto-flow")) {
+            let inRows = before.contains("auto-flow")
+            var words = CssValues.words(inRows ? before : after)
+            if let at = words.firstIndex(of: "dense") {
+                words.remove(at: at)
+                dense = true
+            }
+            flowColumn = !inRows
+            guard let at = words.firstIndex(of: "auto-flow"), let other = tracks(inRows ? after : before, length) else { return }
+            words.remove(at: at)
+            guard let sizes = words.isEmpty ? [.auto] : trackSizes(words.joined(separator: " "), length) else { return }
+            (rows, columns) = inRows ? (nil, other) : (other, nil)
+            if inRows { autoRows = sizes } else { autoColumns = sizes }
+        } else if before.contains("\"") || before.contains("'") {
+            // Each row of areas is a track, of the size after it or auto; names in brackets stay where they are.
+            areas = CssGrid.areas(before)
+            var list: [String] = []
+            var (open, names) = (false, false)
+            for word in CssTrackList.tokens(CssGrid.strings(before).rest) {
+                names = word == "[" || (names && word != "]")
+                if word == "\"" || word == "[" {
+                    if open { list.append("auto") }
+                    open = word == "\""
+                    if open { continue }
+                } else if !names && word != "]" {
+                    open = false
+                }
+                list.append(word)
+            }
+            if open { list.append("auto") }
+            guard areas != nil, let given = tracks(list.joined(separator: " "), length), let across = tracks(after, length) else { return }
+            (rows, columns) = (given, across)
+        } else {
+            guard let given = tracks(before, length), let across = tracks(after, length) else { return }
+            (rows, columns) = (given, across)
+        }
+        (style.gridRows, style.gridColumns, style.gridAreas) = (rows, columns, areas)
+        if property == "grid" {
+            (style.gridAutoRows, style.gridAutoColumns, style.gridFlowColumn, style.gridDense) = (autoRows, autoColumns, flowColumn, dense)
+        }
     }
 
     private static func size(_ length: CssLength?, _ current: CssLength, allowAuto: Bool) -> CssLength {

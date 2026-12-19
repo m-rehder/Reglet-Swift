@@ -6,7 +6,8 @@ import RegletCore
 /// kept). An encrypted source is decrypted with the password from the options and the output is
 /// **not** re-encrypted.
 public enum PdfRewriter {
-    /// Reads `source` and writes an equivalent, normalised PDF.
+    /// Reads `source` and writes an equivalent, normalised PDF. Signatures do not survive the rewrite: their values are
+    /// left out and the signature fields stay empty.
     /// - Throws: `RegletError.validation` if the PDF is invalid or the password is wrong or missing.
     public static func rewrite(_ source: [UInt8], options: PdfReadOptions = .default) throws -> [UInt8] {
         try rewriteCore(source, metadata: nil, options: options)
@@ -61,7 +62,9 @@ public enum PdfRewriter {
             func remapDictionary(_ dictionary: PdfDictionary) -> PdfDictionary {
                 // Sorted keys keep the references numbered, and so the output, the same on every run.
                 var entries: [String: PdfValue] = [:]
-                for key in dictionary.entries.keys.sorted() { entries[key] = remap(dictionary.entries[key]!) }
+                for key in dictionary.entries.keys.sorted() where !PdfPageOperations.isBrokenSignature(file, dictionary, key, dictionary.entries[key]!) {
+                    entries[key] = remap(dictionary.entries[key]!)
+                }
                 return PdfDictionary(entries)
             }
 

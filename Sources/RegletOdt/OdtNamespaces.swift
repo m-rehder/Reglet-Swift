@@ -5,6 +5,8 @@ enum OdtNamespaces {
     static let manifest = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
     static let office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
     static let text = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    /// LibreOffice's extensions (loext), which LibreOffice writes and reads.
+    static let libreOffice = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
     static let table = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
     static let style = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
     static let fo = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"

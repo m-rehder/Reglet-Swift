@@ -73,7 +73,7 @@ enum OdtContentWriter {
 
             if let preservedStyles, !preservedStyles.isEmpty {
                 for style in preservedStyles {
-                    style.writeXml(writer)
+                    writeAsOdf13(style, writer)
                 }
             }
             writer.endElement()
@@ -146,7 +146,7 @@ enum OdtContentWriter {
                     // Re-emit an unmodified, style-free source block verbatim
                     // (keeps unmodelled XML); everything else is generated.
                     if let preservedBlocks, let sourceElement = preservedBlocks[ObjectIdentifier(block)] {
-                        sourceElement.writeXml(writer)
+                        writeAsOdf13(sourceElement, writer)
                     } else {
                         try writeBlock(
                             writer, block, textStyles, paragraphStyles, images,
@@ -474,8 +474,11 @@ enum OdtContentWriter {
             }
 
             writer.startElement("style", "paragraph-properties", OdtNamespaces.style)
-            if key.breakBefore != nil {
+            if let pageBreak = key.breakBefore, !pageBreak.pageNumberOnly {
                 writer.attribute("fo", "break-before", OdtNamespaces.fo, "page")
+            }
+            if let pageNumberStart = key.breakBefore?.pageNumberStart {
+                writer.attribute("style", "page-number", OdtNamespaces.style, String(pageNumberStart))
             }
 
             // As in Word (compatibility mode 15), the space before stays after a page break and a section break.
@@ -695,7 +698,9 @@ enum OdtContentWriter {
         case let table as TableBlock:
             try writeTableBlock(writer, table, textStyles, paragraphStyles, images, availableWidth, xmlBehavior, state)
         case let toc as TableOfContents:
-            try writeTableOfContents(writer, toc, paragraphStyles, xmlBehavior)
+            try writeTableOfContents(writer, toc, paragraphStyles, xmlBehavior) { entry in
+                try writeBlock(writer, entry, textStyles, paragraphStyles, images, availableWidth, xmlBehavior, state)
+            }
         case let figures as TableOfFigures:
             try writeTableOfFigures(writer, figures, paragraphStyles, xmlBehavior)
         case let index as AlphabeticalIndex:
@@ -750,6 +755,9 @@ enum OdtContentWriter {
             writer.attribute("style", "master-page-name", OdtNamespaces.style, OdtSectionNames.masterPage(index))
             writer.startElement("style", "paragraph-properties", OdtNamespaces.style)
             writer.attribute("fo", "break-before", OdtNamespaces.fo, "page")
+            if let pageNumberStart = document.sections[index - 1].pageNumberStart {
+                writer.attribute("style", "page-number", OdtNamespaces.style, String(pageNumberStart))
+            }
             writer.endElement()
             writer.endElement()
         }
@@ -779,7 +787,12 @@ enum OdtContentWriter {
                 writer.startElement("style", "table-properties", OdtNamespaces.style)
                 writer.attribute("style", "width", OdtNamespaces.style, OdtFormat.centimeters(width))
                 writer.attribute("table", "align", OdtNamespaces.table, "left")
-                writer.attribute("fo", "break-before", OdtNamespaces.fo, "page")
+                if !tableBreak.pageNumberOnly {
+                    writer.attribute("fo", "break-before", OdtNamespaces.fo, "page")
+                }
+                if let pageNumberStart = tableBreak.pageNumberStart {
+                    writer.attribute("style", "page-number", OdtNamespaces.style, String(pageNumberStart))
+                }
                 writer.endElement()
                 writer.endElement()
             }
@@ -913,8 +926,7 @@ enum OdtContentWriter {
             writer.attribute("svg", "viewBox", OdtNamespaces.svg, viewBox)
             writer.attribute("svg", "d", OdtNamespaces.svg, data)
         }
-        if let content = shape.content {
-            writer.startElement("draw", "text-box", OdtNamespaces.draw)
+        func writeContent(_ content: [Block]) throws {
             let scope = paragraphStyles.spacing.enterCompact()
             let listDepth = state.listDepth
             state.listDepth = 0 // the lists of a box are its own
@@ -923,12 +935,23 @@ enum OdtContentWriter {
                 try writeBlock(writer, block, textStyles, paragraphStyles, images, shape.width.points, xmlBehavior, state)
             }
             withExtendedLifetime(scope) {}
+        }
+        if shape.kind == .textBox, let content = shape.content {
+            writer.startElement("draw", "text-box", OdtNamespaces.draw)
+            if shape.growsWithText {
+                writer.attribute("fo", "min-height", OdtNamespaces.fo, OdtFormat.centimeters(shape.height))
+            }
+            try writeContent(content)
             writer.endElement()
         }
         if let altText = shape.altText, !altText.isEmpty {
             let cleaned = try XmlText.clean(altText, xmlBehavior)
             writer.element("svg", "title", OdtNamespaces.svg, cleaned)
             writer.element("svg", "desc", OdtNamespaces.svg, cleaned)
+        }
+        // The label of a line or path is its own text, after the title (ODF 10.3.1).
+        if shape.kind != .textBox, let content = shape.content {
+            try writeContent(content)
         }
         writer.endElement()
     }
@@ -1048,6 +1071,17 @@ enum OdtContentWriter {
                 String(utf16CodeUnits: Array(characters[(last + 2)...]), count: characters.count - last - 2), count)
     }
 
+    /// A label pattern as LibreOffice's loext:num-list-format ("%1%/%2%"), or nil when num-prefix, display-levels and
+    /// num-suffix keep it (the numbers of the last levels up to this one, joined by dots).
+    static func listFormat(_ pattern: String, _ level: Int) -> String? {
+        let (prefix, suffix, levels) = label(pattern)
+        let kept = levels == 0
+            ? suffix
+            : prefix + (level - levels + 1...level).map { "%" + String($0) }.joined(separator: ".") + suffix
+        guard kept != pattern else { return nil }
+        return pattern.replacingOccurrences(of: "%([1-9])", with: "%$1%", options: .regularExpression)
+    }
+
     private static func writeListStyle(_ writer: XmlWriter, _ definition: NumberingDefinition) {
         writer.startElement("text", "list-style", OdtNamespaces.text)
         writer.attribute("style", "name", OdtNamespaces.style, definition.name)
@@ -1063,8 +1097,10 @@ enum OdtContentWriter {
                 writer.startElement("text", "list-level-style-number", OdtNamespaces.text)
                 writer.attribute("text", "level", OdtNamespaces.text, String(level))
                 // ODF has no free label pattern: the text before the first number, the text after the last, and
-                // how many levels' numbers are shown (joined by dots) keep most of one ("Section %1.%2", "(%3)").
-                let shown = label(properties.label ?? ListNumbers.defaultPattern(level - 1))
+                // how many levels' numbers are shown (joined by dots) keep most of one ("Section %1.%2", "(%3)"); the
+                // rest ("%1/%2", "%1)" on level 2) goes into LibreOffice's num-list-format.
+                let pattern = properties.label ?? ListNumbers.defaultPattern(level - 1)
+                let shown = label(pattern)
                 writer.attribute("style", "num-format", OdtNamespaces.style,
                                  shown.levels == 0 ? "" : numberedFormat(properties.format))
                 if !shown.prefix.isEmpty {
@@ -1075,6 +1111,12 @@ enum OdtContentWriter {
                 }
                 if shown.levels > 1 {
                     writer.attribute("text", "display-levels", OdtNamespaces.text, String(shown.levels))
+                }
+                if let listFormat = listFormat(pattern, level) {
+                    writer.attribute("loext", "num-list-format", OdtNamespaces.libreOffice, listFormat)
+                }
+                if properties.legalNumbering {
+                    writer.attribute("loext", "is-legal", OdtNamespaces.libreOffice, "true")
                 }
                 if properties.start != 1 {
                     writer.attribute("text", "start-value", OdtNamespaces.text, String(properties.start))
@@ -1189,7 +1231,8 @@ enum OdtContentWriter {
         _ writer: XmlWriter,
         _ toc: TableOfContents,
         _ paragraphStyles: OdtParagraphStyles,
-        _ xmlBehavior: InvalidXmlCharacterBehavior
+        _ xmlBehavior: InvalidXmlCharacterBehavior,
+        _ writeEntry: (Block) throws -> Void
     ) throws {
         writer.startElement("text", "table-of-content", OdtNamespaces.text)
         writer.attribute("text", "name", OdtNamespaces.text, "TOC")
@@ -1202,8 +1245,13 @@ enum OdtContentWriter {
             try writeTocParagraph(writer, "TOCHeading", title, xmlBehavior)
         }
 
-        for (level, text) in paragraphStyles.headings where level <= toc.maxLevel {
-            try writeTocParagraph(writer, "TOC" + String(min(level, 6)), text, xmlBehavior)
+        if let entries = toc.entries, !entries.isEmpty {
+            // The entries the source showed, with their numbers, page numbers and links, as DOCX and RTF write them.
+            for entry in entries { try writeEntry(entry) }
+        } else {
+            for (level, text) in paragraphStyles.headings where level <= toc.maxLevel {
+                try writeTocParagraph(writer, "TOC" + String(min(level, 6)), text, xmlBehavior)
+            }
         }
 
         writer.endElement()
@@ -1312,6 +1360,8 @@ enum OdtContentWriter {
 
         let widths = try TableLayout.resolveColumnWidthsWithPercent(
             table, columnCount: columns, availablePoints: availableWidth)
+        // A table in a cell takes its percent of this table, as in .NET.
+        let tableWidth = widths.reduce(0, +)
         var remaining = [Int](repeating: 0, count: columns)
 
         writer.startElement("table", "table", OdtNamespaces.table)
@@ -1339,7 +1389,7 @@ enum OdtContentWriter {
                         conditionalBackground: table.style?.headerBackground, style: table.style,
                         remaining: &remaining, columns: columns, textStyles: textStyles,
                         paragraphStyles: paragraphStyles, images: images,
-                        availableWidth: availableWidth, xmlBehavior: xmlBehavior, state: state)
+                        availableWidth: tableWidth, xmlBehavior: xmlBehavior, state: state)
                     index += 1
                 }
                 writer.endElement()
@@ -1354,7 +1404,7 @@ enum OdtContentWriter {
                     conditionalBackground: conditional, style: table.style,
                     remaining: &remaining, columns: columns, textStyles: textStyles,
                     paragraphStyles: paragraphStyles, images: images,
-                    availableWidth: availableWidth, xmlBehavior: xmlBehavior, state: state)
+                    availableWidth: tableWidth, xmlBehavior: xmlBehavior, state: state)
                 index += 1
             }
         }
@@ -1527,8 +1577,10 @@ enum OdtContentWriter {
     private static func collectColumnWidths(_ groups: [(blocks: [Block], available: Double)]) throws -> [Double] {
         var widths: [Double] = []
         var styleNames = Set<String>()
-        for (blocks, available) in groups {
-            for table in enumerateTables(blocks) {
+        // The tables of a text box are laid out across the box, as writeContent writes them.
+        let boxes = groups.flatMap { textBoxes($0.blocks) }.map { (blocks: $0.content ?? [], available: $0.width.points) }
+        for (blocks, available) in groups + boxes {
+            for table in enumerateTables(blocks, intoShapes: false) {
                 let columns = TableLayout.logicalColumns(table)
                 let resolved = try TableLayout.resolveColumnWidthsWithPercent(
                     table, columnCount: columns, availablePoints: available)
@@ -1548,7 +1600,22 @@ enum OdtContentWriter {
         document.sections.flatMap { enumerateTables($0.blocks) }
     }
 
-    private static func enumerateTables(_ blocks: [Block]) -> [TableBlock] {
+    /// The text boxes among the blocks, at any depth, boxes in boxes included.
+    private static func textBoxes(_ blocks: [Block]) -> [DrawingShape] {
+        blocks.flatMap { block -> [DrawingShape] in
+            let inner: [Block] = switch block {
+            case let shape as DrawingShape: shape.content ?? []
+            case let group as ShapeGroup: group.shapes.map(\.shape) // a diagram or a positioned area
+            case let table as TableBlock: table.rows.flatMap(\.cells).flatMap(\.blocks)
+            case let list as ListBlock: list.items.flatMap(\.blocks)
+            default: []
+            }
+            let own = (block as? DrawingShape).flatMap { $0.content == nil ? nil : [$0] } ?? []
+            return own + textBoxes(inner)
+        }
+    }
+
+    private static func enumerateTables(_ blocks: [Block], intoShapes: Bool = true) -> [TableBlock] {
         var tables: [TableBlock] = []
         for block in blocks {
             switch block {
@@ -1556,13 +1623,18 @@ enum OdtContentWriter {
                 tables.append(table)
                 for row in table.rows {
                     for cell in row.cells {
-                        tables.append(contentsOf: enumerateTables(cell.blocks))
+                        tables.append(contentsOf: enumerateTables(cell.blocks, intoShapes: intoShapes))
                     }
                 }
             case let list as ListBlock:
                 for item in list.items {
-                    tables.append(contentsOf: enumerateTables(item.blocks))
+                    tables.append(contentsOf: enumerateTables(item.blocks, intoShapes: intoShapes))
                 }
+            case let shape as DrawingShape where intoShapes:
+                // A text box holds tables and lists of its own (ADR-0022).
+                tables.append(contentsOf: enumerateTables(shape.content ?? []))
+            case let group as ShapeGroup where intoShapes:
+                tables.append(contentsOf: enumerateTables(group.shapes.flatMap { $0.shape.content ?? [] }))
             default:
                 break
             }
@@ -1963,5 +2035,29 @@ enum OdtContentWriter {
         calendar.timeZone = TimeZone(identifier: "UTC")!
         let parts = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+    }
+}
+
+extension OdtContentWriter {
+    /// Kept source XML in the ODF 1.3 this writer declares: draw:decorative (ODF 1.4, Word writes it) becomes LibreOffice's
+    /// loext:decorative, so the mark stays and the package stays valid. The source element is not changed.
+    static func writeAsOdf13(_ element: XmlElement, _ writer: XmlWriter) {
+        let decorative = XmlName(namespace: OdtNamespaces.draw, localName: "decorative")
+        guard ([element] + element.descendants()).contains(where: { $0.attributes.contains { $0.name == decorative } }) else {
+            element.writeXml(writer)
+            return
+        }
+        writer.startElement(element.name.prefix, element.name.localName, element.name.namespace)
+        let attributes = element.attributes.map {
+            $0.name == decorative ? XmlAttribute(name: XmlName(namespace: OdtNamespaces.libreOffice, localName: "decorative", prefix: "loext"), value: $0.value) : $0
+        }
+        writer.attributes(attributes, declarations: element.declarations) { $0.prefix }
+        for child in element.children {
+            switch child {
+            case let .text(value): writer.writeString(value)
+            case let .element(inner): writeAsOdf13(inner, writer)
+            }
+        }
+        writer.endElement()
     }
 }

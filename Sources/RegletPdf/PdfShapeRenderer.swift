@@ -38,11 +38,43 @@ extension PdfBlockRenderer {
             let shapeHeight = placed.shape.height.points
             let x = left + placed.x.points
             let y = top - placed.y.points - shapeHeight
-            page.drawShape(placed.shape, width, shapeHeight, x, y)
-            if let content = placed.shape.content {
-                try drawTextBoxContent(content, width, shapeHeight, x, y, padding: inset)
-            }
+            try drawTurnedShape(placed.shape, width, shapeHeight, x, y, inset: inset)
         }
+    }
+
+    /// A shape with its text, turned about its centre; (x, y) is the lower left corner of the unturned box.
+    func drawTurnedShape(
+        _ shape: DrawingShape, _ width: Double, _ height: Double, _ x: Double, _ y: Double, inset: Double = 4
+    ) throws {
+        if shape.rotation != 0 { page.beginRotation(x + width / 2, y + height / 2, shape.rotation) }
+        page.drawShape(shape, width, height, x, y)
+        if shape.kind == .textBox, let content = shape.content, let insets = shape.textInsets {
+            // The insets of the box, shrunk with a box drawn smaller; the text is laid out in what is left.
+            let scale = shape.width.points > 0 ? width / shape.width.points : 1
+            let (left, right, top, bottom) = (insets.left.points * scale, insets.right.points * scale, insets.top.points * scale, insets.bottom.points * scale)
+            try drawTextBoxContent(content, max(1, width - left - right), max(1, height - top - bottom), x + left, y + bottom, padding: 0)
+        } else if shape.kind == .textBox, let content = shape.content {
+            try drawTextBoxContent(content, width, height, x, y, padding: inset)
+        } else if let content = shape.content {
+            // The label of a line, as wide as its longest line, aligned in the box as LibreOffice aligns it (also on a bent
+            // connector); its offsets shrink with a shape drawn smaller.
+            let (labelWidth, labelHeight) = try measureLabel(content, padding: 2)
+            let scale = shape.width.points > 0 ? width / shape.width.points : shape.height.points > 0 ? height / shape.height.points : 1
+            let across: Double = switch shape.labelHorizontalAlignment {
+            case .left: 0
+            case .right: width - labelWidth
+            default: (width - labelWidth) / 2
+            }
+            let down: Double = switch shape.labelVerticalAlignment {
+            case .top: height - labelHeight
+            case .bottom: 0
+            default: (height - labelHeight) / 2
+            }
+            try drawTextBoxContent(
+                content, labelWidth, labelHeight, x + shape.labelOffsetX.points * scale + across,
+                y - shape.labelOffsetY.points * scale + down, padding: 2)
+        }
+        if shape.rotation != 0 { page.endRotation() }
     }
 
     func reportMissingMathGlyphs(_ box: MathBox) throws {
@@ -75,30 +107,22 @@ extension PdfBlockRenderer {
     func renderShape(_ shape: DrawingShape) throws {
         let tag = shape.kind == .textBox ? "Div" : "Figure"
         let draw: (Double, Double, Double, Double) throws -> Void = { width, height, x, y in
-            if shape.rotation != 0 {
-                self.page.beginRotation(x + width / 2, y + height / 2, shape.rotation)
-            }
-            self.page.drawShape(shape, width, height, x, y)
-            if let content = shape.content {
-                try self.drawTextBoxContent(content, width, height, x, y)
-            }
-            if shape.rotation != 0 {
-                self.page.endRotation()
-            }
+            try self.drawTurnedShape(shape, width, height, x, y)
         }
 
+        let shapeHeight = try heightOf(shape)
         if shape.wrap != .none {
             try renderFloatingShape(
                 wrap: shape.wrap, placement: FloatPlacement(shape), altText: shape.altText,
-                nominalWidth: shape.width.points, nominalHeight: max(shape.height.points, 1), tag, draw)
+                nominalWidth: shape.width.points, nominalHeight: max(shapeHeight, 1), tag, draw)
             return
         }
 
         let spacing = min(6, page.height / 10)
         let scale = min(1, min(max(1, page.width) / max(1, shape.width.points),
-                               max(1, page.height - spacing) / max(1, shape.height.points)))
+                               max(1, page.height - spacing) / max(1, shapeHeight)))
         let boxWidth = shape.width.points * scale
-        let boxHeight = shape.height.points * scale
+        let boxHeight = shapeHeight * scale
         try page.ensureSpace(boxHeight + spacing)
         let y = page.cursor - boxHeight
         page.beginStructure(tag, shape.altText)
@@ -141,6 +165,37 @@ extension PdfBlockRenderer {
         default:
             break
         }
+    }
+
+    /// The height of a shape: for a text box that grows with its text, at least what its text needs inside the insets.
+    private func heightOf(_ shape: DrawingShape) throws -> Double {
+        guard shape.kind == .textBox, shape.growsWithText, let content = shape.content else { return shape.height.points }
+        let insets = shape.textInsets
+        let (left, right, top, bottom) = insets.map { ($0.left.points, $0.right.points, $0.top.points, $0.bottom.points) } ?? (4, 4, 4, 4)
+        let width = max(1, shape.width.points - left - right)
+        let table = try TableBlock(
+            rows: [try TableRow(cells: [try TableCell(blocks: content, padding: .zero)])], columnWidths: [try Length(points: width)],
+            border: ParagraphBorder(style: .none))
+        let savedHeadingIndex = headingIndex
+        let rows = try layoutTable(table, width, depth: 0)
+        headingIndex = savedHeadingIndex
+        guard let row = rows.first, let laid = row.cells.first else { return shape.height.points }
+        return max(shape.height.points, laid.lines.reduce(0) { $0 + row.heightOf($1) } + top + bottom)
+    }
+
+    /// The size a label needs: its lines laid out at most as wide as the column, the longest one and the padding.
+    private func measureLabel(_ content: [Block], padding: Double) throws -> (Double, Double) {
+        let available = max(1, page.width)
+        let cell = try TableCell(blocks: content, padding: try Length(points: padding))
+        let table = try TableBlock(
+            rows: [try TableRow(cells: [cell])], columnWidths: [try Length(points: available)], border: ParagraphBorder(style: .none))
+        let savedHeadingIndex = headingIndex
+        let rows = try layoutTable(table, available, depth: 0)
+        headingIndex = savedHeadingIndex
+        guard let row = rows.first, let laid = row.cells.first else { return (1, 1) }
+        let width = laid.lines.map { $0.indent + ($0.atoms.map(lineWidth) ?? $0.width) }.max() ?? 0
+        // A point to spare so that the same lines come out again at this width.
+        return (min(available, width + 2 * laid.padX + 1), laid.lines.reduce(0) { $0 + row.heightOf($1) } + 2 * laid.padY + 1)
     }
 
     /// Lays out the blocks of a text box as a one-cell table of the box's width and draws it with the

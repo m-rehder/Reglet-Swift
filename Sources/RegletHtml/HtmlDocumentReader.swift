@@ -515,7 +515,8 @@ package final class HtmlConverter {
     private static func resized(_ field: FormField, _ width: Length, _ height: Length) throws -> FormField {
         try FormField(field.kind, name: field.name, width: width, height: height, options: field.options, value: field.value,
             isChecked: field.isChecked, exportValue: field.exportValue, multiline: field.multiline, maxLength: field.maxLength,
-            readOnly: field.readOnly, required: field.required, fontSize: field.fontSize, toolTip: field.toolTip)
+            readOnly: field.readOnly, required: field.required, fontSize: field.fontSize, toolTip: field.toolTip,
+            placeholder: field.placeholder)
     }
 
     /// A form control as a form field (ADR-0051): `input` of type text (and the other text types), checkbox or radio,
@@ -583,7 +584,8 @@ package final class HtmlConverter {
                 readOnly: element.attribute("readonly") != nil || element.attribute("disabled") != nil,
                 required: element.attribute("required") != nil,
                 fontSize: try format.size.map { try Length(points: $0) },
-                toolTip: element.attribute("title").flatMap { $0.isEmpty ? nil : $0 })
+                toolTip: element.attribute("title").flatMap { $0.isEmpty ? nil : $0 },
+                placeholder: kind == .text ? element.attribute("placeholder").flatMap { $0.isEmpty ? nil : $0 } : nil)
             if type == "password" || type == "date" || type == "number" {
                 warn("HTML: an <input type=\"\(type)\"> is read as a plain text field.")
             }
@@ -605,9 +607,9 @@ package final class HtmlConverter {
         let fill = HtmlStyles.parseColor(style["background-color"] ?? style["background"])
         var blocks: [Block] = []
         try container(child, HtmlStyles.apply(format, child, Self.baseSize), HtmlStyles.paragraph(of: child, nil), &blocks, listDepth)
-        if blocks.contains(where: { !($0 is Paragraph || $0 is Heading || $0 is FormField) }) {
-            warn("HTML: a positioned box holds paragraphs, headings and form fields only; lists, tables and images in it are not read.")
-            blocks.removeAll { !($0 is Paragraph || $0 is Heading || $0 is FormField) }
+        if !TextBoxContent.holds(blocks) {
+            warn("HTML: a positioned box holds paragraphs, headings, form fields, and lists and tables of them; a picture in it stands in a paragraph, other content is not read.")
+            blocks = try TextBoxContent.flatten(blocks).blocks
         }
         // A box that holds only a field is the field's frame (ADR-0051): the field takes the box's size.
         if blocks.count == 1, let only = blocks[0] as? FormField, width > 1, height > 1 {

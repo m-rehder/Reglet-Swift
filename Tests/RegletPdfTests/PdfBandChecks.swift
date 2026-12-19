@@ -234,7 +234,7 @@ final class PdfBandChecks: XCTestCase {
         let raw = latin1(pdf)
         let content = PdfStreams.decompress(pdf)
         XCTAssertFalse(raw.contains("/Outlines"))
-        XCTAssertFalse(raw.contains("(InHeader)"))
+        XCTAssertTrue(raw.contains("(InHeader)"), "a bookmark in the header gets a named destination (.NET ReferenceScan)")
         XCTAssertFalse(raw.contains("/S /H1") && raw.contains("HeaderHeading"))
         let artifact = try XCTUnwrap(content.range(of: "/Artifact BMC")).lowerBound
         let heading = try XCTUnwrap(content.range(of: "(HeaderHeading) Tj")).lowerBound

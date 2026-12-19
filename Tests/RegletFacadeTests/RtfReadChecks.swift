@@ -190,6 +190,70 @@ final class RtfReadChecks: XCTestCase {
         XCTAssertTrue(metafile.warnings.contains { $0.message.contains("damaged picture") }, "a damaged metafile is reported")
     }
 
+    /// A text box (\shp with \shptxt, as Word writes it): a floating DrawingShape before its paragraph (.NET f6154d6).
+    func testReadsTextBoxes() throws {
+        let boxed = try read(#"{\rtf1\ansi\pard Before{\shp{\*\shpinst\shpleft1440\shptop720\shpright4320\shpbottom2160\shpbxpage\shpbypara\shpwr1"#
+            + #"{\sp{\sn shapeType}{\sv 202}}{\sp{\sn fillColor}{\sv 255}}{\sp{\sn lineWidth}{\sv 25400}}{\sp{\sn fLine}{\sv 1}}"#
+            + #"{\shptxt \pard In the {\b box}\par Second}}{\shprslt fallback text}} After\par}"#)
+        let blocks = boxed.document.sections[0].blocks
+        let box = try XCTUnwrap(blocks.compactMap { $0 as? DrawingShape }.first)
+        XCTAssertTrue(box.kind == .textBox && box.width.points == 144 && box.height.points == 72, "the text box and its size")
+        XCTAssertTrue(box.offsetX?.points == 72 && box.offsetY?.points == 36 && box.horizontalRelativeTo == .page
+            && box.verticalRelativeTo == .paragraph && box.wrap == .topAndBottom, "its place and wrapping")
+        XCTAssertTrue(box.fill == Color(r: 255, g: 0, b: 0) && box.outline == Color(r: 0, g: 0, b: 0) && box.outlineWidth.points == 2, "fill and outline")
+        let text = (box.content ?? []).compactMap { $0 as? Paragraph }.map { $0.inlines.compactMap { ($0 as? TextRun)?.text }.joined() }
+        XCTAssertEqual(text, ["In the box", "Second"])
+        let anchor = try XCTUnwrap(blocks.compactMap { $0 as? Paragraph }.first)
+        XCTAssertEqual(anchor.inlines.compactMap { ($0 as? TextRun)?.text }.joined(), "Before After", "without the fallback")
+        XCTAssertTrue(blocks.first is DrawingShape && boxed.warnings.isEmpty, "the box before its paragraph, nothing reported")
+    }
+
+    /// The writer writes a text box the same way; it was left out and reported (.NET 6164c66).
+    func testWritesTextBoxes() throws {
+        let box = try DrawingShape(
+            .textBox, width: Length(points: 144), height: Length(points: 72),
+            content: [Paragraph(TextRun(text: "Boxed")), Paragraph(TextRun(text: "Twice"))],
+            fill: Color(r: 255, g: 0, b: 0), outline: Color(r: 0, g: 0, b: 255), outlineWidth: Length(points: 2),
+            wrap: .topAndBottom, offsetX: Length(points: 72), offsetY: Length(points: 36), horizontalRelativeTo: .page)
+        let document = try PortableDocument(DocumentMetadata(), sections: [Section(blocks: [box, Paragraph(TextRun(text: "Anchor"))])])
+        var output: [UInt8] = []
+        let written = try RtfDocumentWriter.write(document, to: &output)
+        XCTAssertTrue(written.warnings.isEmpty, "a text box is written without a report: \(written.warnings.map(\.message))")
+        let blocks = try read(output).document.sections[0].blocks
+        let again = try XCTUnwrap(blocks.first as? DrawingShape)
+        XCTAssertTrue(again.width.points == 144 && again.height.points == 72 && again.offsetX?.points == 72 && again.offsetY?.points == 36
+            && again.horizontalRelativeTo == .page && again.wrap == .topAndBottom, "a written text box keeps its place")
+        XCTAssertTrue(again.fill == Color(r: 255, g: 0, b: 0) && again.outline == Color(r: 0, g: 0, b: 255) && again.outlineWidth.points == 2, "and its colours")
+        let text = (again.content ?? []).compactMap { $0 as? Paragraph }.map { $0.inlines.compactMap { ($0 as? TextRun)?.text }.joined() }
+        XCTAssertEqual(text, ["Boxed", "Twice"])
+        XCTAssertEqual(blocks.count, 2, "the anchor paragraph gets no empty paragraph")
+        XCTAssertEqual((blocks.last as? Paragraph)?.inlines.compactMap { ($0 as? TextRun)?.text }.joined(), "Anchor")
+
+        // A positioned area (a shape group) has no RTF form: its text boxes are written one by one at their place in it (.NET cc12610).
+        let area = try PositionedArea(width: Length(points: 200), height: Length(points: 100), items: [
+            DrawingShape(.textBox, width: Length(points: 80), height: Length(points: 40), content: [Paragraph(TextRun(text: "Left"))],
+                         offsetX: Length(points: 0), offsetY: Length(points: 10)),
+            DrawingShape(.textBox, width: Length(points: 80), height: Length(points: 40), content: [Paragraph(TextRun(text: "Right"))],
+                         offsetX: Length(points: 100), offsetY: Length(points: 10)),
+        ], wrap: .square, offsetX: Length(points: 20))
+        var grouped: [UInt8] = []
+        _ = try RtfDocumentWriter.write(try PortableDocument(DocumentMetadata(), sections: [Section(blocks: [area, Paragraph(TextRun(text: "Below"))])]), to: &grouped)
+        let boxes = try read(grouped).document.sections[0].blocks.compactMap { $0 as? DrawingShape }
+        XCTAssertEqual(boxes.map { ($0.content ?? []).compactMap { $0 as? Paragraph }.flatMap(\.inlines).compactMap { ($0 as? TextRun)?.text }.joined() }, ["Left", "Right"])
+        XCTAssertTrue(boxes.count == 2 && boxes[1].offsetX?.points == 120 && boxes[1].offsetY?.points == 10, "the text boxes of a positioned area, at their place")
+    }
+
+    /// RTF form fields are not written; the value of a text field stays as text, it was dropped (.NET 75c87c9).
+    func testWritesTheValueOfATextFormField() throws {
+        var output: [UInt8] = []
+        _ = try RtfDocumentWriter.write(try PortableDocument(DocumentMetadata(), sections: [Section(blocks: [
+            FormField(.text, name: "name", value: "Filled in"), FormField(.checkBox, name: "agree"),
+        ])]), to: &output)
+        let text = try read(output).document.sections[0].blocks.compactMap { $0 as? Paragraph }
+            .map { $0.inlines.compactMap { ($0 as? TextRun)?.text }.joined() }
+        XCTAssertTrue(text.contains("Filled in"), "the value of a text form field: \(text)")
+    }
+
     func testRefusesWhatIsNotRtf() throws {
         for bad in ["hello", "", "{\\rt", "{{"] {
             XCTAssertThrowsError(try read(bad), "not RTF: \(bad)") { error in
@@ -306,8 +370,9 @@ final class RtfReadChecks: XCTestCase {
                 XCTFail("\(what): \(error)")
             }
             let elapsed = Date().timeIntervalSince(start)
-            // 10 s in .NET; the Debug build is several times slower.
-            XCTAssertTrue(refused && elapsed < 30, "\(what): refused in \(Int(elapsed * 1000)) ms")
+            // 10 s in .NET. The Debug build is several times slower, and the Linux CI runner about five times slower than a
+            // Mac: "deep nested cells" (a million tables up to the cell limit, linear) took 6 s here and 30.1 s there.
+            XCTAssertTrue(refused && elapsed < 60, "\(what): refused in \(Int(elapsed * 1000)) ms")
         }
 
         // Row definitions with thousands of edges made every row that wide, unbounded by the cell limit.

@@ -113,15 +113,10 @@ final class DiagramChecks: XCTestCase {
 
         for (bytes, format) in [(docx, DocumentFormat.docx), (odt, .odt)] {
             let read = try DocumentReader.read(bytes, format: format)
-            // The parts of the group do not turn into loose shapes or paragraphs: DOCX reads it as one area, ODT reports it.
+            // The parts of the group do not turn into loose shapes or paragraphs: it is read as one area.
             let blocks = read.document.sections[0].blocks
-            if format == .docx {
-                XCTAssertEqual(blocks.count, 3)
-                XCTAssertEqual(blocks.compactMap { $0 as? PositionedArea }.map(\.items.count), [try Self.sample().shapes.count])
-                continue
-            }
-            XCTAssertEqual(blocks.count, 2, "\(format)")
-            XCTAssertTrue(read.warnings.contains { $0.message.contains("not mapped") }, "\(format)")
+            XCTAssertEqual(blocks.count, 3, "\(format)")
+            XCTAssertEqual(blocks.compactMap { $0 as? PositionedArea }.map(\.items.count), [try Self.sample().shapes.count], "\(format)")
         }
     }
 

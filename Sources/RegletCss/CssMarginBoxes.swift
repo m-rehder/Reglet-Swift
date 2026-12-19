@@ -117,7 +117,7 @@ final class CssMarginBoxes {
         var boxes: [String: Box] = [:]
         for box in order {
             let text = Self.cascade(declarations[box]!)
-            let content = CssPage.declarations(text).last { $0.0 == "content" }?.1
+            let content = HtmlStylesheet.allDeclarations(text).last { $0.0 == "content" }?.1
             if let content = self.content(content, page + 1, pages, strings) {
                 boxes[box] = Box(name: box, context: context, declarations: text, text: content)
             }
@@ -421,8 +421,8 @@ final class CssMarginBoxes {
     private func layOut(_ box: Box, _ x: Double, _ y: Double, _ width: Double, _ height: Double, _ paperHeight: Double) throws -> [CssOperation] {
         let key = "\(box.key)\n\(x),\(y),\(width),\(height),\(paperHeight)"
         if let known = laidOut[key] { return known }
-        let keyword = CssPage.declarations(box.declarations).last { $0.0 == "vertical-align" }.map { CssValues.trim($0.1).lowercased() }
-        let align = ["top", "middle", "bottom"].contains(keyword ?? "") ? keyword! : Self.defaults(box.name).verticalAlign
+        let align = HtmlStylesheet.allDeclarations(box.declarations).filter { $0.0 == "vertical-align" }.map { $0.1.lowercased() }
+            .last { ["top", "middle", "bottom"].contains($0) } ?? Self.defaults(box.name).verticalAlign
         let (root, block) = try build(box)
         let style = block.style
         let edges = style.margin[0].resolve(width) + style.margin[2].resolve(width) + style.border[0].used + style.border[2].used

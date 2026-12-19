@@ -195,6 +195,8 @@ final class OdtParagraphStyles {
                     keys.append(contentsOf: enumerate(item.blocks, spacing: spacing, breaks: breaks, styles, sourceStyles))
                 }
                 _ = scope
+            case let toc as TableOfContents:
+                keys.append(contentsOf: enumerate(toc.entries ?? [], spacing: spacing, breaks: breaks, styles, sourceStyles))
             case let shape as DrawingShape:
                 let scope = spacing.enterCompact()
                 keys.append(contentsOf: enumerate(shape.content ?? [], spacing: spacing, breaks: breaks, styles, sourceStyles))

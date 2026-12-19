@@ -184,4 +184,32 @@ final class FontCollectionTests: XCTestCase {
             XCTAssertThrowsError(try FontCollection.fromDirectory(locked.path), "a directory whose fonts cannot be read is an error")
         }
     }
+
+    /// Every installed font stayed in memory, about a gigabyte on macOS: its data is now read when it is needed.
+    func testInstalledFontsAreReadWhenNeeded() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reglet-installed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let one = SyntheticFont.build(family: "One", style: "Regular")
+        try Data(one).write(to: directory.appendingPathComponent("one.ttf"))
+        try Data(SyntheticFont.build(family: "Two", style: "Regular")).write(to: directory.appendingPathComponent("two.ttf"))
+        try Data([1, 2, 3, 4]).write(to: directory.appendingPathComponent("broken.ttf"))
+
+        let installed = try FontCollection.fromDirectories([directory.path])
+        let chosen = try FontCollection.fromDirectory(directory.path)
+        XCTAssertEqual(installed.familyNames.sorted(), ["One", "Two"])
+        XCTAssertTrue(try XCTUnwrap(installed.faces("Two").first).info.rawData.isEmpty, "listing keeps no data")
+        let used = try XCTUnwrap(installed.faces("One").first)
+        XCTAssertEqual(try used.rawData, one, "an installed font gives its file")
+
+        // A font in use and those of a given directory stay; an installed font that went is an error, not a crash.
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("one.ttf"))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("two.ttf"))
+        XCTAssertEqual(try used.rawData, one)
+        XCTAssertNoThrow(try XCTUnwrap(chosen.faces("Two").first).rawData)
+        let gone = try XCTUnwrap(installed.faces("Two").first)
+        XCTAssertThrowsError(try gone.rawData)
+        XCTAssertFalse(gone.supports(65))
+    }
 }

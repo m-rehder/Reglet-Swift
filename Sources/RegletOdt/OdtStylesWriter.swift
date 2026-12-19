@@ -64,6 +64,8 @@ enum OdtStylesWriter {
             writer.endElement()
 
             OdtShapes.writeDashStyles(writer)
+            OdtShapes.writeMarkerStyles(writer, document)
+            OdtShapes.writeFrameStyle(writer, document)
             writeHeadingStyles(writer)
             let defaultFontSize = document.defaults.fontSize.points
             writeNamedStyles(writer, document.styles, defaultFontSize)

@@ -163,6 +163,37 @@ final class PdfBlockRenderer {
         return top - bottom
     }
 
+    /// The atoms of a band paragraph that can show above its clip: as many as fill the lines that fit at the smallest line
+    /// height of the text, and two more lines; the text after them would be wrapped on every page for nothing. What is kept
+    /// still fills at least that many lines, so the band stays taller than its clip and is reported.
+    func bandVisibleAtoms(_ atoms: [TextAtom], _ width: Double, _ lineHeight: ([TextAtom]) -> Double) -> [TextAtom] {
+        guard let smallest = atoms.filter({ !$0.text.isEmpty }).min(by: { $0.fontSize < $1.fontSize }) else { return atoms }
+        let minLine = lineHeight([smallest])
+        guard minLine > 0 else { return atoms }
+        let budget = ((max(0, page.cursor - page.bandBottom) / minLine).rounded(.up) + 2) * width
+        var used = 0.0
+        for (index, atom) in atoms.enumerated() {
+            let scalars = atom.text.unicodeScalars
+            let count = scalars.count
+            let atomWidth = max(0, atom.font.measure(atom.text, atom.fontSize) * atom.horizontalScaling / 100
+                + atom.characterSpacing * Double(count))
+            if used + atomWidth > budget {
+                // A run is one atom: keep the share of its text that fills the budget, and a little more.
+                let cut = min(count, Int((Double(count) * (budget - used) / atomWidth).rounded(.up)) + 16)
+                var kept = Array(atoms[..<index])
+                var piece = atom
+                if cut < count {
+                    piece.text = String(String.UnicodeScalarView(scalars.prefix(cut)))
+                    piece.bidiLevels = atom.bidiLevels.map { Array($0.prefix(cut)) }
+                }
+                kept.append(piece)
+                return kept
+            }
+            used += atomWidth
+        }
+        return atoms
+    }
+
     /// The preview of an embedded object as an image of the object's size; nil (reported) without a preview (ADR-0029).
     func previewImage(_ embedded: EmbeddedObject) throws -> ImageBlock? {
         guard let preview = embedded.preview else {
@@ -811,16 +842,17 @@ final class PdfBlockRenderer {
             }
 
             let firstLineWidth = max(1, available - firstLineOffset)
+            let visible = band ? bandVisibleAtoms(atoms, available, scaledHeight) : atoms
             if floatZones.isEmpty {
                 lineMargins = nil
-                lines = wrapAtoms(atoms, available, style.tabStops, firstLineWidth: firstLineWidth,
+                lines = wrapAtoms(visible, available, style.tabStops, firstLineWidth: firstLineWidth,
                                   tabOffset: indent + leftIndent, firstTabOffset: indent + leftIndent + firstLineOffset)
             } else {
                 var plannedTop = page.cursor
                 let limit = page.bottom
                 let maximumHeight = scaledHeight(atoms)
                 var margins: [(left: Double, right: Double)] = []
-                lines = wrapAtoms(atoms, available, style.tabStops, firstLineWidth: firstLineWidth,
+                lines = wrapAtoms(visible, available, style.tabStops, firstLineWidth: firstLineWidth,
                                   tabOffset: indent + leftIndent, firstTabOffset: indent + leftIndent + firstLineOffset) { completed in
                     while margins.count <= completed.count {
                         if !margins.isEmpty { plannedTop -= scaledHeight(completed[margins.count - 1]) }
@@ -872,16 +904,6 @@ final class PdfBlockRenderer {
         if let anchor {
             outline.addBookmark(anchor, page.currentPageObject, boxTop)
         }
-        for inline in inlines {
-            if let bookmark = inline as? Bookmark, !band {
-                outline.addBookmark(bookmark.name, page.currentPageObject, boxTop)
-                fields.recordBookmark(bookmark.name, page.displayPageNumber)
-            }
-            if !band, let anchor = listAnchor(inline) {
-                outline.addBookmark(anchor, page.currentPageObject, boxTop)
-                fields.recordBookmark(anchor, page.displayPageNumber)
-            }
-        }
         var firstLine = true
         var structurePage = -1
         var flowPage = page.currentPageNumber
@@ -927,6 +949,11 @@ final class PdfBlockRenderer {
 
         var breakAt = planBreak(0)
         for (lineIndex, line) in lines.enumerated() {
+            // A band is clipped there: the lines below it would be drawn on every page for nothing (its height still counts).
+            if page.isBelowBand {
+                page.advance(lineHeights[lineIndex...].reduce(0, +))
+                break
+            }
             if lineIndex == breakAt {
                 closeSegment()
                 try page.nextColumn()
@@ -990,8 +1017,7 @@ final class PdfBlockRenderer {
             let lineWidth = lineWidth(line)
 
             if (style.alignment ?? .left) == .justify, lineIndex < lines.count - 1, !line.isEmpty {
-                let gaps = countSpaceGaps(line)
-                let extra = gaps > 0 ? max(0, lineAvailable - lineWidth) / Double(gaps) : 0
+                let extra = justification(line, lineStart, lineStart + lineAvailable, style.tabStops, page.left)
                 try writeAtoms(line, lineStart, baseline, extra, style.tabStops, mirrorAxis: mirrorAxis,
                                tabOrigin: page.left)
             } else {

@@ -44,6 +44,23 @@ final class DocxSignatureChecks: XCTestCase {
         XCTAssertTrue(try DocxDocumentReader.read(package).document.sections.first?.blocks.isEmpty == false)
     }
 
+    /// The signature is added before the package is encrypted; the reader decrypts with the password itself, and without
+    /// it an encrypted package is refused, not read as damaged (.NET 2198646).
+    func testCombinesWithEncryption() throws {
+        var encryption = try DocxEncryptionOptions(password: "Secret123")
+        encryption.spinCount = 100
+        var encrypted: [UInt8] = []
+        _ = try DocxDocumentWriter.write(document(), to: &encrypted, options: DocxWriteOptions(
+            signature: try DocxSignatureOptions(certificate: certificate(), privateKey: key()), encryption: encryption))
+        let decrypted = try DocxAgileEncryption.decrypt(encrypted, password: "Secret123")
+        XCTAssertEqual(try DocxSignatureReader.read(decrypted).first?.isValid, true)
+        let withPassword = try XCTUnwrap(DocxSignatureReader.read(encrypted, options: DocxSignatureReadOptions(password: "Secret123")).first)
+        XCTAssertTrue(withPassword.isValid, "\(withPassword.problems)")
+        XCTAssertThrowsError(try DocxSignatureReader.read(encrypted)) { error in
+            XCTAssertEqual("\(error)", "\(RegletError.validation("The DOCX is encrypted; a password is required."))")
+        }
+    }
+
     /// A carried certificate in KeyInfo that is not Base64 is left out instead of failing the read (.NET 72109f6).
     func testIgnoresAnUnreadableCarriedCertificate() throws {
         let package = try signed()

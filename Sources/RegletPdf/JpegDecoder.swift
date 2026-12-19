@@ -2,11 +2,11 @@ import Foundation
 import RegletCore
 
 /// A decoded JPEG: 8-bit samples, interleaved, in its own colour model (grey, RGB, or CMYK as stored).
-struct JpegImage {
-    let width: Int
-    let height: Int
-    let components: Int
-    let samples: [UInt8]
+package struct JpegImage {
+    package let width: Int
+    package let height: Int
+    package let components: Int
+    package let samples: [UInt8]
 }
 
 /// A JPEG decoder for PDF images (DCTDecode, ADR-0053 phase 7c), port of the .NET `JpegDecoder`: baseline and
@@ -14,7 +14,7 @@ struct JpegImage {
 /// conventions. It decodes as libjpeg-turbo does by default (the integer inverse DCT, triangle upsampling of 2:1
 /// components, the integer YCbCr conversion). Every read past the data throws where .NET's index check would, and the
 /// inverse DCT wraps in 32 bits as C# does, so that damaged files give the same pixels in both ports.
-enum JpegDecoder {
+package enum JpegDecoder {
     private static let zigZag: [Int] = [
         0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
         28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
@@ -48,7 +48,7 @@ enum JpegDecoder {
     ///   - maxSamples: the most samples (pixels times components) the image may have.
     ///   - maxPixels: the most pixels it may have.
     /// - Throws: `RegletError.image` when the JPEG cannot be decoded.
-    static func decode(_ data: [UInt8], colorTransform: Int?, maxSamples: Int64, maxPixels: Int64 = .max) throws -> JpegImage {
+    package static func decode(_ data: [UInt8], colorTransform: Int?, maxSamples: Int64, maxPixels: Int64 = .max) throws -> JpegImage {
         try Reader(data, maxSamples, maxPixels).read(colorTransform)
     }
 

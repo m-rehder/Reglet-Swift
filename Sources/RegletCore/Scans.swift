@@ -96,6 +96,11 @@ package enum TableScan {
                 for item in list.items {
                     tables.append(contentsOf: enumerate(item.blocks))
                 }
+            case let shape as DrawingShape:
+                // A text box holds tables and lists of its own (ADR-0022).
+                tables.append(contentsOf: enumerate(shape.content ?? []))
+            case let group as ShapeGroup:
+                tables.append(contentsOf: enumerate(group.shapes.flatMap { $0.shape.content ?? [] }))
             default:
                 break
             }

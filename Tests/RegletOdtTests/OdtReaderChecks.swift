@@ -421,8 +421,9 @@ final class OdtReaderChecks: XCTestCase {
     }
 
     func testMissingContentRaisesValidation() throws {
+        // Without content.xml and styles.xml the package holds no document (with styles.xml it is an empty template).
         let writer = ZipWriter()
-        try writer.add("styles.xml", Array("<a/>".utf8))
+        try writer.add("meta.xml", Array("<a/>".utf8))
         XCTAssertThrowsError(try OdtDocumentReader.read(writer.finalize())) { error in
             guard case RegletError.validation = error else {
                 return XCTFail("Expected .validation, got \(error)")

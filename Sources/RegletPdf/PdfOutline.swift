@@ -71,6 +71,9 @@ final class PdfOutline {
         named[name] = (pageObject, y)
     }
 
+    /// Whether a named destination for the bookmark was already recorded.
+    func containsBookmark(_ name: String) -> Bool { named[name] != nil }
+
     /// Writes the outline objects.
     func write() {
         guard hasOutline else { return }

@@ -127,26 +127,11 @@ enum CssPage {
         return units.allSatisfy { letter($0) || ($0 >= 48 && $0 <= 57) || $0 == 95 || $0 == 45 }
     }
 
-    /// The declarations in order, each property once with its last value (as .NET `HtmlStyles.Declarations`).
-    static func declarations(_ body: String) -> [(String, String)] {
-        var result: [(String, String)] = []
-        var index: [String: Int] = [:]
-        for (property, value) in HtmlStylesheet.orderedDeclarations(body) {
-            if let at = index[property] {
-                result[at].1 = value
-            } else {
-                index[property] = result.count
-                result.append((property, value))
-            }
-        }
-        return result
-    }
-
     /// The `@page` rules, the paper and margins of the pages coming from them and from `size` and `margins`.
     static func read(_ root: HtmlNode, _ size: PageSize, _ margins: PageMargins, _ warn: (String) -> Void) -> CssPageSetup {
         var rules: [CssPageRule] = []
         for (selectors, body, boxes) in self.rules(root, warn) {
-            let declarations = self.declarations(body)
+            let declarations = HtmlStylesheet.allDeclarations(body)
             // Margin boxes inherit from the page context; its other properties (border, padding, width) belong to the page box.
             let context = body.split(separator: ";", omittingEmptySubsequences: false).filter { (part: Substring) -> Bool in
                 guard let colon = part.firstIndex(of: ":"), colon > part.startIndex else { return false }

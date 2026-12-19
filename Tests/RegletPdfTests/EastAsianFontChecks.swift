@@ -129,7 +129,7 @@ final class EastAsianFontChecks: XCTestCase {
         XCTAssertEqual(try FontFace.load(ttc).familyName, "LatinSans", "load takes the first font of a collection")
         let picked = try FontFace.load(ttc, familyName: "latinsans ui")
         XCTAssertEqual(picked.familyName, "LatinSans UI", "the family name picks the font, case-insensitively")
-        XCTAssertTrue(picked.rawData.count < ttc.count / 2 && Array(picked.rawData[0..<4]) == [0, 1, 0, 0],
+        XCTAssertTrue(try picked.rawData.count < ttc.count / 2 && Array(try picked.rawData[0..<4]) == [0, 1, 0, 0],
                       "only the chosen font is kept, as a file of its own")
         XCTAssertEqual(try FontFace.load(picked.rawData).familyName, "LatinSans UI")
         XCTAssertThrowsError(try FontFace.load(ttc, familyName: "Missing")) { error in
@@ -143,6 +143,14 @@ final class EastAsianFontChecks: XCTestCase {
         XCTAssertTrue(fonts.contains("LatinSans UI") && fonts.contains("KanjiSans"), "a directory's collection adds every font of it")
         XCTAssertEqual(try self.fonts(try document(try TextRun(text: "Hello" + japanese, eastAsianFontFamily: "KanjiSans")), fonts).count, 2,
                        "the PDF draws with fonts from a collection")
+        // An installed font of a collection is read as that one font; when its file is gone, writing is an error.
+        let installed = FontFace.scan(directory.appendingPathComponent("fonts.ttc").path)
+        XCTAssertEqual(try XCTUnwrap(installed.first { $0.familyName == "LatinSans UI" }).rawData, try picked.rawData)
+        let gone = try FontCollection.empty.addDefault(try XCTUnwrap(installed.first { $0.familyName == "LatinSans" }))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("fonts.ttc"))
+        XCTAssertThrowsError(try self.fonts(try document(TextRun(text: "Hello")), gone)) { error in
+            XCTAssertTrue("\(error)".contains("fonts.ttc"), "the missing file is named: \(error)")
+        }
     }
 
     func testHostileCollectionsAreRejected() throws {

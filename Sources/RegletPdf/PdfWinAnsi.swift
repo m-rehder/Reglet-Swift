@@ -23,7 +23,8 @@ enum PdfWinAnsi {
             } else if let mapped = specials[Character(scalar)] {
                 bytes.append(mapped)
             } else {
-                bytes.append(UInt8(ascii: "?"))
+                // One "?" per UTF-16 unit, as .NET: a character outside the BMP gives two.
+                bytes.append(contentsOf: repeatElement(UInt8(ascii: "?"), count: scalar.utf16.count))
             }
         }
         return bytes

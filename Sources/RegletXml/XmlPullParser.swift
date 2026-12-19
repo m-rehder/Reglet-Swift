@@ -12,10 +12,13 @@ public struct XmlParserOptions: Sendable {
     public var maxDepth: Int
     /// Maximum number of attributes per element.
     public var maxAttributes: Int
+    /// Namespace URIs read as other URIs (a declared URI → the one names resolve to).
+    public var namespaceAliases: [String: String]
 
-    public init(maxDepth: Int = 256, maxAttributes: Int = 4096) {
+    public init(maxDepth: Int = 256, maxAttributes: Int = 4096, namespaceAliases: [String: String] = [:]) {
         self.maxDepth = maxDepth
         self.maxAttributes = maxAttributes
+        self.namespaceAliases = namespaceAliases
     }
 
     public static let `default` = XmlParserOptions()
@@ -230,7 +233,7 @@ public final class XmlPullParser {
                     throw XmlError("The default namespace must not be the XML namespace.", offset: offset)
                 }
             }
-            namespaces[prefix] = uri
+            namespaces[prefix] = options.namespaceAliases[uri] ?? uri
         }
 
         let name = try resolveName(qualified)

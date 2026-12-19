@@ -85,6 +85,26 @@ final class HtmlChecks: XCTestCase {
         }
     }
 
+    /// The label of a line or path in a positioned area stands as its own box, aligned as in the PDF and not clipped by the
+    /// line's box (.NET 4295bc1, abb6c8c).
+    func testWriterPlacesLabels() throws {
+        func pt(_ value: Double) throws -> Length { try Length(points: value) }
+        func html(_ shape: DrawingShape) throws -> String {
+            let document = try PortableDocument(DocumentMetadata(), sections: [try Section(blocks: [try PositionedArea(width: pt(120), height: pt(50), items: [shape])])])
+            var output: [UInt8] = []
+            _ = try HtmlDocumentWriter.write(document, to: &output)
+            return String(decoding: output, as: UTF8.self)
+        }
+        let label: [Block] = [Paragraph(TextRun(text: "No"))]
+        let bent = try html(try DrawingShape(.freeform, width: pt(60), height: pt(30), content: label, path: [
+            ShapePathStep(.moveTo, x: pt(0), y: pt(0)), ShapePathStep(.lineTo, x: pt(60), y: pt(0)), ShapePathStep(.lineTo, x: pt(60), y: pt(30)),
+        ], outline: .black, offsetX: pt(10), offsetY: pt(5)))
+        XCTAssertTrue(bent.contains("left:40pt;top:20pt") && bent.contains(">No<"), bent)
+        let right = try html(try DrawingShape(.line, width: pt(100), height: pt(0), content: label, outline: .black,
+                                              labelHorizontalAlignment: .right, labelOffsetY: pt(-5), offsetX: pt(10), offsetY: pt(10)))
+        XCTAssertTrue(right.contains("translate(-100%,-50%);white-space:nowrap;left:110pt;top:5pt"), right)
+    }
+
     /// ' and ; were removed from a font name, but browsers decode &#39 and &#59 in the attribute: the
     /// name could add any declaration (position:fixed, url() of a foreign server) (.NET c05ddc8).
     func testWriterKeepsCssClosed() throws {
@@ -150,6 +170,13 @@ final class HtmlChecks: XCTestCase {
     }
 
     func testReadsStylesheets() throws {
+        // A function the reader does not know leaves the value before it, also one of another rule; !important is no part of a value.
+        let kept = try XCTUnwrap(blocks(try read("<style>p{color:#ff0000;color:color-mix(in srgb,red,blue)} .a{font-size:20pt} p.a{font-size:calc(1pt + 1vw)}</style>"
+            + "<p class=a style='text-align:right !important'>x"))[0] as? Paragraph)
+        let keptRun = try XCTUnwrap(kept.inlines[0] as? TextRun)
+        XCTAssertTrue(keptRun.color?.red == 255 && keptRun.color?.green == 0 && keptRun.color?.blue == 0 && keptRun.fontSize?.points == 20
+            && kept.style.alignment == .right, "values before an unknown function")
+
         // ADR-0049: rules of <style> by type, class, id, compound and descendant; specificity, then order; the style attribute wins.
         let html = """
             <html><head><style type="text/css">

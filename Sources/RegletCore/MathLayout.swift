@@ -45,9 +45,12 @@ package struct MathLayout {
     package static func estimateWidth(_ text: String, _ italic: Bool, _ size: Double) -> Double {
         var sum = 0.0
         for scalar in text.utf16 {
-            let character = Character(UnicodeScalar(scalar) ?? " ")
-            if character.isNumber || character == " " { sum += 0.5 }
-            else if character.isLetter { sum += 0.55 }
+            let unit = UnicodeScalar(scalar)
+            let character = Character(unit ?? " ")
+            // As .NET's char.IsDigit and char.IsLetter: by general category, so "²" is no digit.
+            let category = unit?.properties.generalCategory
+            if category == .decimalNumber || character == " " { sum += 0.5 }
+            else if [.uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter].contains(category) { sum += 0.55 }
             else if binaryOperators.contains(character) { sum += 0.6 }
             else { sum += 0.4 }
         }

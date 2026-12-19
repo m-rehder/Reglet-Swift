@@ -18,7 +18,7 @@ final class PdfTrueTypeFontManager {
     private var fonts: [String: [(face: FontFace, font: PdfEmbeddedFont)]] = [:]
     private var order: [PdfEmbeddedFont] = []
     private var finished = false
-    /// A damaged layout table surfaces as a hard error; it is remembered here and
+    /// A damaged layout table or a missing font file surfaces as a hard error; it is remembered here and
     /// rethrown by `finish()` (which runs before the file is complete).
     private var pendingLayoutError: Error?
 
@@ -48,11 +48,12 @@ final class PdfTrueTypeFontManager {
         // The first style of a family keeps the previous key, further ones are numbered.
         let count = fonts[familyKey]!.count
         let key = (family.isEmpty ? "default" : family) + (count == 0 ? "" : ":" + String(count))
-        let font = face.font
-        // A damaged GSUB/GPOS/GDEF is a hard error (like the .NET FontException);
-        // remembering it keeps every call site non-throwing.
+        // A damaged GSUB/GPOS/GDEF is a hard error (like the .NET FontException), as is an installed font whose file is
+        // gone; remembering it keeps every call site non-throwing.
+        var font = face.info
         var layout: OpenTypeLayout?
         do {
+            font = try face.font
             layout = try OpenTypeLayout.tryCreate(font)
         } catch {
             if pendingLayoutError == nil { pendingLayoutError = error }
@@ -103,7 +104,7 @@ final class PdfTrueTypeFontManager {
         let name = subset == nil
             ? font.postScriptName
             : subsetTag(embedded.glyphs) + "+" + font.postScriptName
-        try writeFontFile(file, embedded.fontFileObject, subset ?? embedded.face.rawData)
+        try writeFontFile(file, embedded.fontFileObject, try subset ?? embedded.face.rawData)
         writeDescriptor(file, embedded.descriptorObject, font, name, embedded.fontFileObject)
         writeCidFont(
             file, embedded.cidFontObject, font, name, embedded.descriptorObject,

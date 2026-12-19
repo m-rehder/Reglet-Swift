@@ -73,7 +73,8 @@ final class PdfFontCatalog {
                     metrics: PdfEmbeddedFontMetrics(embedded.font),
                     isEmbedded: true,
                     encode: { text in Self.encodeGlyphs(embedded, text) },
-                    canEncode: { text in Self.canEncodeGlyphs(embedded.font, text) },
+                    // An installed font whose file is gone has no glyphs: `finish()` throws that error, not the missing glyphs.
+                    canEncode: { text in embedded.font.rawData.isEmpty || Self.canEncodeGlyphs(embedded.font, text) },
                     syntheticBold: match.syntheticBold,
                     syntheticItalic: match.syntheticItalic,
                     shaper: embedded.shaper,

@@ -422,6 +422,11 @@ final class RtfReader {
             return
         }
 
+        if closing.shapeOwner, let shape = closing.shape {
+            try finishShape(shape)
+            return
+        }
+
         if let field = closing.field, closing.destination == .fieldGroup {
             try finishField(field)
             return
@@ -494,6 +499,10 @@ final class RtfReader {
                 break
             }
             try inline(entry)
+        case .shapeName:
+            closing.shape?.name = Self.trim(text)
+        case .shapeValue:
+            if let shape = closing.shape, let name = shape.name { shape.properties[name] = Self.trim(text) }
         case .annotationId:
             annotationInitials = Self.trim(text)
         case .annotationAuthor:
@@ -566,7 +575,7 @@ final class RtfReader {
             value = 6
         }
 
-        if picture(key, value) || headerWord(key, value) || characterWord(key, value, on) { return }
+        if shapeWord(key, value) || picture(key, value) || headerWord(key, value) || characterWord(key, value, on) { return }
         if try paragraphWord(key, value) { return }
         if tableWord(key, value) || sectionWord(key, value) { return }
 
@@ -743,7 +752,18 @@ final class RtfReader {
             warn("RTF: an embedded object is read as its picture.")
             return true
         case .shp:
-            warn("RTF: a floating picture is read in line; shapes and text boxes are left out.")
+            // Finished in finishShape: a text box becomes a DrawingShape, a picture stays in line.
+            state.shape = ShapeBuilder()
+            state.shapeOwner = true
+            state.opened = true
+            return true
+        case .sn:
+            guard state.shape != nil else { return false }
+            open(.shapeName)
+            return true
+        case .sv:
+            guard state.shape != nil else { return false }
+            open(.shapeValue)
             return true
         case .shpinst:
             state.destination = .shapeInstance
@@ -795,6 +815,10 @@ final class RtfReader {
             state.destination = .skip
             return true
         case .shptxt:
+            if let shape = state.shape, shape.content == nil, state.destination == .shapeInstance {
+                try openTextBox()
+                return true
+            }
             warn("RTF: a text box is left out.")
             state.destination = .skip
             return true
@@ -980,6 +1004,27 @@ final class RtfReader {
         return true
     }
 
+    /// The place and wrapping of a shape (`\shpinst`), in twips.
+    private func shapeWord(_ key: Keyword, _ value: Int) -> Bool {
+        guard state.destination == .shapeInstance, let shape = state.shape else { return false }
+        switch key {
+        case .shpleft: shape.left = value
+        case .shptop: shape.top = value
+        case .shpright: shape.right = value
+        case .shpbottom: shape.bottom = value
+        case .shpwr: shape.wrap = value
+        case .shpfblwtxt: shape.behind = value != 0
+        case .shpbxpage: shape.horizontal = .page
+        case .shpbxmargin: shape.horizontal = .margin
+        case .shpbxcolumn: shape.horizontal = .column
+        case .shpbypage: shape.vertical = .page
+        case .shpbymargin: shape.vertical = .margin
+        case .shpbypara: shape.vertical = .paragraph
+        default: return false
+        }
+        return true
+    }
+
     private func picture(_ key: Keyword, _ value: Int) -> Bool {
         guard state.destination == .picture, let picture = state.picture else { return false }
         switch key {
@@ -1138,7 +1183,7 @@ final class RtfReader {
             state.picture?.addHex(text.map { $0 < 0x80 ? UInt8($0) : 0x3F })
         case .styleSheet, .infoText, .propertyName, .propertyValue, .part, .levelText, .fieldInstruction, .bookmarkStart,
              .bookmarkEnd, .indexEntry, .annotationId, .annotationAuthor, .annotationReference, .annotationDate, .rangeStart,
-             .rangeEnd:
+             .rangeEnd, .shapeName, .shapeValue:
             if let collected = state.text, collected.units.count < ReaderGuard.maxTextLength {
                 collected.units.append(contentsOf: text)
             }
@@ -2084,10 +2129,75 @@ final class RtfReader {
         state.para = ParaFormat()
     }
 
+    /// The text of a text box (`\shptxt`): a context of its own, like a note.
+    private func openTextBox() throws {
+        try flushRun(state.context)
+        let context = Context(.textBox)
+        row = nil
+        state.context = context
+        state.openedContext = context
+        state.opened = true
+        state.destination = .body
+        state.para = ParaFormat()
+    }
+
+    /// A text box becomes a floating `DrawingShape` before the paragraph it is anchored in, as in DOCX; a shape without text
+    /// (a picture, a line) stays as before.
+    private func finishShape(_ shape: ShapeBuilder) throws {
+        guard let content = shape.content else {
+            warn("RTF: a floating picture is read in line; shapes and text boxes are left out.")
+            return
+        }
+        let width = Double(shape.right - shape.left) / 20
+        let height = Double(shape.bottom - shape.top) / 20
+        let (blocks, simplified) = try TextBoxContent.flatten(content)
+        if simplified {
+            warn("RTF: a box or picture inside a text box gives its blocks when read; other content in it is not mapped.")
+        }
+        guard width > 0, height > 0 else {
+            warn("RTF: a text box without a size is left out.")
+            return
+        }
+        func number(_ name: String) -> Int? { shape.properties[name].flatMap { Int($0) } }
+        // Colours are 0x00BBGGRR; a shape is filled white and outlined black unless fFilled or fLine say 0 (Word's defaults).
+        func bgr(_ value: Int) -> Color {
+            Color(r: UInt8(value & 0xFF), g: UInt8((value >> 8) & 0xFF), b: UInt8((value >> 16) & 0xFF))
+        }
+        let wrap: ImageWrap
+        switch shape.wrap {
+        case 1: wrap = .topAndBottom
+        case 3: wrap = shape.behind ? .behind : .inFront
+        case 4, 5: wrap = .through
+        default: wrap = .square
+        }
+        let format = state.para
+        let level = format.inTable ? min(max(format.depth == 0 ? 1 : format.depth, 1), Self.maxTableDepth) : 0
+        let lineWidth = number("lineWidth").flatMap { $0 > 0 ? Double($0) / 12700 : nil } ?? 0.75
+        // The text insets in EMU; a missing one is Word's default (0.1 in left and right, 0.05 in top and bottom).
+        func inset(_ name: String, _ fallback: Int) throws -> Length {
+            try Length(points: Double(number(name).flatMap { (0...51_206_400).contains($0) ? $0 : nil } ?? fallback) / 12700)
+        }
+        let insets = try PageMargins(top: inset("dyTextTop", 45720), right: inset("dxTextRight", 91440),
+                                     bottom: inset("dyTextBottom", 45720), left: inset("dxTextLeft", 91440))
+        try align(state.context, level).add(try DrawingShape(
+            .textBox, width: try Length(points: width), height: try Length(points: height),
+            content: blocks.isEmpty ? [Paragraph(inlines: [])] : blocks,
+            fill: number("fFilled") == 0 ? nil : bgr(number("fillColor") ?? 0xFFFFFF),
+            outline: number("fLine") == 0 ? nil : bgr(number("lineColor") ?? 0),
+            outlineWidth: try Length(points: lineWidth), wrap: wrap,
+            offsetX: try Length(points: Double(shape.left) / 20), offsetY: try Length(points: Double(shape.top) / 20),
+            horizontalRelativeTo: shape.horizontal, verticalRelativeTo: shape.vertical, textInsets: insets,
+            growsWithText: number("fFitShapeToText") == 1))
+    }
+
     private func closeContext(_ closing: State, _ context: Context) throws {
         row = nil
         _ = try align(context, 0)
         let blocks = context.blocks.toList()
+        if context.kind == .textBox {
+            closing.shape?.content = blocks
+            return
+        }
         if context.kind == .note {
             try inline(Footnote(blocks: blocks.isEmpty ? [Paragraph(inlines: [])] : blocks, kind: closing.endnote ? .endnote : .footnote))
             return
@@ -2310,11 +2420,11 @@ final class RtfReader {
              propertyValue, parts, part, listTable, list, listLevel, levelText, listOverrideTable, listOverride,
              defaultCharacter, fieldGroup, fieldInstruction, picture, shapeInstance, nestTableProperties, bookmarkStart,
              bookmarkEnd, indexEntry, annotationId, annotationAuthor, annotation, annotationReference, annotationDate,
-             rangeStart, rangeEnd, oldList
+             rangeStart, rangeEnd, oldList, shapeName, shapeValue
     }
 
     private enum ContextKind {
-        case body, note, band
+        case body, note, band, textBox
     }
 
     private enum BorderTarget {
@@ -2350,6 +2460,9 @@ final class RtfReader {
         var field: FieldBuilder?
         var picture: PictureBuilder?
         var annotation: AnnotationBuilder?
+        // The shape a \shp group builds; shapeOwner marks the group that finishes it.
+        var shape: ShapeBuilder?
+        var shapeOwner = false
 
         init(_ context: Context) {
             self.context = context
@@ -2369,6 +2482,7 @@ final class RtfReader {
             clone.field = field
             clone.picture = picture
             clone.annotation = annotation
+            clone.shape = shape
             return clone
         }
     }
@@ -2517,6 +2631,18 @@ final class RtfReader {
             self.start = start
             self.paragraphs = paragraphs
         }
+    }
+
+    /// A shape (`\shp`): its place in twips, wrapping, properties (`\sp`) and the text of a text box.
+    private final class ShapeBuilder {
+        var left = 0, top = 0, right = 0, bottom = 0
+        var wrap = 2
+        var behind = false
+        var horizontal = HorizontalAnchor.column
+        var vertical = VerticalAnchor.paragraph
+        var name: String?
+        var properties: [String: String] = [:]
+        var content: [Block]?
     }
 
     private final class PictureBuilder {
@@ -2669,7 +2795,10 @@ final class RtfReader {
              footerr, footerl, footerf, pn, pntext, listtext, pntxta, pntxtb, nonshppict, shprslt, nonesttables, tc, txe, rxe,
              template, filetbl, ftnsep, ftnsepc, ftncn, aftnsep, aftnsepc, aftncn, objdata, objclass, objname, datafield,
              defpap, levelnumbers, listname, `operator`, comment, doccomm, company, manager, category, hlinkbase, revtim,
-             printim, buptim, `private`, atnparent, atntime, atnicn, mmathPr, generator, shptxt
+             printim, buptim, `private`, atnparent, atntime, atnicn, mmathPr, generator, shptxt, sn, sv
+        // Shapes.
+        case shpleft, shptop, shpright, shpbottom, shpwr, shpfblwtxt, shpbxpage, shpbxmargin, shpbxcolumn, shpbypage,
+             shpbymargin, shpbypara
         // Creation time, list override and other words of the main switch.
         case yr, mo, dy, hr, min, ls, up, dn, par, sect, page, column, cell, nestcell, row, nestrow, u, uc, tab, line, emdash,
              endash, bullet, lquote, rquote, ldblquote, rdblquote, emspace, enspace, qmspace, zwj, zwnj, ltrmark, rtlmark,

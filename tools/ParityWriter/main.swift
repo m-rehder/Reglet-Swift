@@ -3,6 +3,7 @@ import Reglet
 import RegletCore
 import RegletOds
 import RegletPdf
+import RegletCss
 
 // Phase 30 cross-parity helper: writes the fixed parity document to DOCX, ODT and
 // PDF so build/cross-parity.sh can compare the XML payloads byte-identically with
@@ -360,35 +361,65 @@ func barcodeDocument() throws -> PortableDocument {
 
 if CommandLine.arguments.count > 2, CommandLine.arguments[1] == "convert" {
     // convert <out-dir> <file>...: read each file and write it in the two other formats.
-    do {
-        let directory = CommandLine.arguments[2]
-        for path in CommandLine.arguments.dropFirst(3) {
-            let read: PortableDocument
+    let directory = CommandLine.arguments[2]
+    for path in CommandLine.arguments.dropFirst(3) {
+        let read: PortableDocument
+        do {
+            read = try DocumentReader.read(path).document
+        } catch RegletError.validation(let message) {
+            // An encrypted gallery example needs its password; both sides leave such a file out.
+            print("read skipped \((path as NSString).lastPathComponent): \(message)")
+            continue
+        } catch {
+            // A damaged file: .NET leaves it out too.
+            print("read skipped \((path as NSString).lastPathComponent): \(error)")
+            continue
+        }
+        let source = (path as NSString).pathExtension
+        for target in ["docx", "odt", "pdf"] where target != source {
+            let name = (path as NSString).lastPathComponent + "." + target
             do {
-                read = try DocumentReader.read(path).document
-            } catch RegletError.validation(let message) {
-                // An encrypted gallery example needs its password; both sides leave such a file out.
-                print("read skipped \((path as NSString).lastPathComponent): \(message)")
-                continue
-            }
-            let source = (path as NSString).pathExtension
-            for target in ["docx", "odt", "pdf"] where target != source {
-                let name = (path as NSString).lastPathComponent + "." + target
-                do {
-                    // (not toFile: its atomic write needs a temporary file, which a sandbox may refuse)
-                    var bytes: [UInt8] = []
-                    _ = try DocumentWriter.write(read, to: &bytes, format: target == "docx" ? .docx : target == "odt" ? .odt : .pdf)
-                    try Data(bytes).write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
-                } catch {
-                    print("convert error \((path as NSString).lastPathComponent) -> \(target): \(error)")
-                }
+                // (not toFile: its atomic write needs a temporary file, which a sandbox may refuse)
+                var bytes: [UInt8] = []
+                let result = try DocumentWriter.write(read, to: &bytes, format: target == "docx" ? .docx : target == "odt" ? .odt : .pdf)
+                try Data(bytes).write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
+                // The write warnings beside the file, one per line, to compare with .NET.
+                try Data(result.warnings.map(\.message).joined(separator: "\n").utf8)
+                    .write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".w"))
+            } catch {
+                print("convert error \((path as NSString).lastPathComponent) -> \(target): \(error)")
             }
         }
-        exit(0)
-    } catch {
-        FileHandle.standardError.write(Data("ParityWriter convert error: \(error)\n".utf8))
-        exit(1)
     }
+    exit(0)
+}
+
+if CommandLine.arguments.count > 3, CommandLine.arguments[1] == "html" {
+    // html <out-dir> <list-file>: each HTML file of the list as PDF (<name>.swift) and its warnings (<name>.wswift).
+    let directory = CommandLine.arguments[2]
+    let files = (try String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)).split(separator: "\n").map(String.init)
+    func one(_ i: Int) {
+        let name = directory + "/" + (files[i] as NSString).lastPathComponent
+        let bytes = [UInt8]((try? Data(contentsOf: URL(fileURLWithPath: files[i]))) ?? Data())
+        var output: [UInt8] = []
+        do {
+            let result = try HtmlPdfWriter.write(bytes, to: &output)
+            try? Data(output).write(to: URL(fileURLWithPath: name + ".swift"))
+            try? Data(result.warnings.map(\.message).joined(separator: "\n").utf8).write(to: URL(fileURLWithPath: name + ".wswift"))
+        } catch {
+            try? Data("error \(error)".utf8).write(to: URL(fileURLWithPath: name + ".swift"))
+        }
+    }
+    // Threads with 16 MB of stack, as the .NET runner: deeply nested documents overflow the 512 KB of a GCD thread.
+    let slots = DispatchSemaphore(value: 8), done = DispatchGroup()
+    for i in files.indices {
+        slots.wait(); done.enter()
+        let thread = Thread { defer { slots.signal(); done.leave() }; one(i) }
+        thread.stackSize = 16 << 20
+        thread.start()
+    }
+    done.wait()
+    exit(0)
 }
 
 if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "dump" {

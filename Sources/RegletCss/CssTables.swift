@@ -256,6 +256,9 @@ final class CssTableSizing {
     private var grids: [ObjectIdentifier: CssTableGrid] = [:]
     private var containsTables: [ObjectIdentifier: Bool] = [:]
 
+    private struct PlacementKey: Hashable { let box: ObjectIdentifier, columns: Int, rows: Int }
+    private var placements: [PlacementKey: CssGrid] = [:]
+
     init(_ inline: CssInlineLayout) { self.inline = inline }
 
     /// The grid of a table with the edges of its cells, built once.
@@ -310,6 +313,13 @@ final class CssTableSizing {
             }
             let gaps = Double(max(0, items - 1)) * Self.fixed(box.style.columnGap)
             result = (result.min + (wraps ? 0 : gaps), result.max + gaps)
+        } else if box.style.gridContainer {
+            // Its columns at their smallest and at their largest content; an automatic repeat stands once.
+            let placed = try placement(box, 1, 1)
+            let gap = Self.fixed(box.style.columnGap)
+            let gaps = gap * Double(max(0, placed.columns.count - 1))
+            result = (try gridColumns(placed, nil, gap, maxContent: false, stretch: false).reduce(gaps, +),
+                      try gridColumns(placed, nil, gap, maxContent: true, stretch: false).reduce(gaps, +))
         } else {
             result = (0, 0)
             for child in box.children {
@@ -319,6 +329,41 @@ final class CssTableSizing {
         }
         intrinsicWidths[ObjectIdentifier(box)] = result
         return result
+    }
+
+    /// The items of a grid container in their places, found once for each number of automatic repeats.
+    func placement(_ box: CssBlock, _ columnRepetitions: Int, _ rowRepetitions: Int) throws -> CssGrid {
+        let key = PlacementKey(box: ObjectIdentifier(box), columns: columnRepetitions, rows: rowRepetitions)
+        if let known = placements[key] { return known }
+        let grid = try CssGrid.build(box, columnRepetitions, rowRepetitions) { cells in
+            slotTotal += cells
+            if slotTotal > Self.maxSlots { throw RegletError.validation("The HTML grids have too many rows and columns.") }
+        }
+        placements[key] = grid
+        return grid
+    }
+
+    /// The widths of a grid's columns: in a width, or (nil) at the smallest or largest content.
+    func gridColumns(_ grid: CssGrid, _ available: Double?, _ gap: Double, maxContent: Bool, stretch: Bool) throws -> [Double] {
+        CssTrackSizing.size(grid.columns, try grid.items.map(demand), available, gap: gap, maxContent: maxContent, stretch: stretch)
+    }
+
+    private func demand(_ item: CssGridItem) throws -> CssTrackDemand {
+        let style = item.box.style
+        let (low, high) = try outer(item.box)
+        let margins = max(0, Self.fixed(style.margin[1])) + max(0, Self.fixed(style.margin[3]))
+        let floor = Self.fixed(style.padding[1]) + Self.fixed(style.padding[3]) + style.border[1].used + style.border[3].used + margins
+        func demand(_ minimum: Double, _ min: Double, _ max: Double, _ floor: Double? = nil) -> CssTrackDemand {
+            CssTrackDemand(start: item.column, span: item.columnSpan, minimum: minimum, min: min, max: max, floor: floor)
+        }
+        if style.width.kind == .points { return demand(low, low, high) }
+        // A picture held to a share of its area may become as narrow as the area does.
+        if item.box.image != nil && style.maxWidth.kind == .percent { return demand(floor, floor, high) }
+        if style.minWidth.kind == .points {
+            let least = max(floor, style.minWidth.value + (style.borderBox ? margins : floor))
+            return demand(least, max(low, least), max(high, least))
+        }
+        return demand(style.overflow == "visible" ? low : floor, low, high, floor)
     }
 
     /// The widths a child takes in its parent: its content's, or its own width, with its margins, borders and padding.

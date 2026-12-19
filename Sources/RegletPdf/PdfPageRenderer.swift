@@ -125,6 +125,10 @@ final class PdfPageRenderer {
     var left: Double { contentLeft }
     var width: Double { contentWidth }
     var height: Double { inBand ? bandMaxHeight : contentTop - contentBottom }
+    /// Where a header or footer being drawn is clipped (negative infinity outside a band).
+    var bandBottom: Double { inBand ? contentTop - bandMaxHeight : -Double.infinity }
+    /// Whether a header or footer being drawn has reached the height it is clipped to.
+    var isBelowBand: Bool { cursorY < bandBottom }
     var cursor: Double { cursorY }
     var bottom: Double { contentBottom }
     var isAtPageTop: Bool { cursorY == contentTop }
@@ -724,8 +728,9 @@ final class PdfPageRenderer {
 
         switch shape.kind {
         case .line:
-            content.moveTo(x, top)
-            content.lineTo(x + width, y)
+            let (start, end) = Self.shortened(shape, (x, top), (x + width, y), (x + width, y), (x, top), width)
+            content.moveTo(start.x, start.y)
+            content.lineTo(end.x, end.y)
         case .ellipse, .roundRectangle:
             if shape.kind == .ellipse {
                 let rx = width / 2, ry = height / 2, cx = x + rx, cy = y + ry
@@ -753,10 +758,23 @@ final class PdfPageRenderer {
             let scaleY = shape.height.points > 0 ? height / shape.height.points : 1
             func px(_ value: Length) -> Double { x + value.points * scaleX }
             func py(_ value: Length) -> Double { top - value.points * scaleY }
-            for step in shape.path ?? [] {
+            let path = shape.path ?? []
+            // A straight first and last segment end under a filled head; a curve keeps its ends.
+            // shortcut: a curve that ends in a filled head is not shortened; cut it when thick curved arrows show the line.
+            var firstPoint = (x: px(path[0].x), y: py(path[0].y))
+            var lastPoint = (x: px(path[path.count - 1].x), y: py(path[path.count - 1].y))
+            if path.count > 1, path[1].command == .lineTo, path[path.count - 1].command == .lineTo, !path.contains(where: { $0.command == .close }) {
+                (firstPoint, lastPoint) = Self.shortened(
+                    shape, firstPoint, lastPoint, (px(path[1].x), py(path[1].y)), (px(path[path.count - 2].x), py(path[path.count - 2].y)), width)
+            }
+            for (index, step) in path.enumerated() {
                 switch step.command {
-                case .moveTo: content.moveTo(px(step.x), py(step.y))
-                case .lineTo: content.lineTo(px(step.x), py(step.y))
+                case .moveTo:
+                    let point: (x: Double, y: Double) = index == 0 ? firstPoint : (px(step.x), py(step.y))
+                    content.moveTo(point.x, point.y)
+                case .lineTo:
+                    let point: (x: Double, y: Double) = index == path.count - 1 ? lastPoint : (px(step.x), py(step.y))
+                    content.lineTo(point.x, point.y)
                 case .cubicTo:
                     content.curveTo(px(step.x1), py(step.y1), px(step.x2), py(step.y2), px(step.x), py(step.y))
                 case .close: content.closePath()
@@ -777,7 +795,134 @@ final class PdfPageRenderer {
         } else {
             content.endPath()
         }
+        if shape.startArrow != .none || shape.endArrow != .none {
+            drawArrows(shape, width, height, x, y)
+        }
         content.restoreState()
+    }
+
+    /// How long and wide an arrowhead is: two, three or five times the line as Word draws a small, medium or large one, and at
+    /// least 0.2 cm for a medium one (in proportion for the others).
+    private static func arrowSize(_ size: ShapeArrowSize, _ lineWidth: Double) -> Double {
+        let factor = size == .small ? 2.0 : size == .large ? 5.0 : 3.0
+        return max(factor * lineWidth, 0.2 * 72 / 2.54 * factor / 3)
+    }
+
+    /// The line width an arrowhead of the shape scales with, drawn at this width.
+    private static func arrowLineWidth(_ shape: DrawingShape, _ width: Double) -> Double {
+        let scale = shape.width.points > 0 ? width / shape.width.points : 1
+        return shape.outlineWidth.points * (scale > 0 ? scale : 1)
+    }
+
+    /// The ends of a line moved back under a filled head that ends at the tip (triangle, stealth), so that a thick line does not
+    /// show past the head's point: the head covers the line there, being wider than it.
+    private static func shortened(
+        _ shape: DrawingShape, _ start: (x: Double, y: Double), _ end: (x: Double, y: Double),
+        _ afterStart: (x: Double, y: Double), _ beforeEnd: (x: Double, y: Double), _ width: Double
+    ) -> ((x: Double, y: Double), (x: Double, y: Double)) {
+        guard shape.outline != nil else { return (start, end) }
+        let lineWidth = arrowLineWidth(shape, width)
+        func back(_ arrow: ShapeArrow, _ length: ShapeArrowSize) -> Double {
+            switch arrow {
+            case .triangle: 0.8 * arrowSize(length, lineWidth)
+            case .stealth: 0.5 * arrowSize(length, lineWidth)
+            default: 0
+            }
+        }
+        func toward(_ from: (x: Double, y: Double), _ to: (x: Double, y: Double), _ by: Double) -> (x: Double, y: Double) {
+            let length = ((to.x - from.x) * (to.x - from.x) + (to.y - from.y) * (to.y - from.y)).squareRoot()
+            return length <= by || length == 0 ? from : (from.x + (to.x - from.x) * by / length, from.y + (to.y - from.y) * by / length)
+        }
+        let (startBack, endBack) = (back(shape.startArrow, shape.startArrowLength), back(shape.endArrow, shape.endArrowLength))
+        // A single segment too short for both cuts stays as it is, so that its ends do not cross.
+        let span = ((end.x - start.x) * (end.x - start.x) + (end.y - start.y) * (end.y - start.y)).squareRoot()
+        if afterStart == end, span <= startBack + endBack { return (start, end) }
+        return (startBack > 0 ? toward(start, afterStart, startBack) : start, endBack > 0 ? toward(end, beforeEnd, endBack) : end)
+    }
+
+    /// The arrowheads of a line or an open path, in the outline colour, sized as Word sizes them (`arrowSize`); a diamond and a
+    /// circle sit centred on the end, the others end at it.
+    private func drawArrows(_ shape: DrawingShape, _ width: Double, _ height: Double, _ x: Double, _ y: Double) {
+        guard let color = shape.outline, shape.kind == .line || shape.kind == .freeform else { return }
+        let top = y + height
+        let lineWidth = Self.arrowLineWidth(shape, width)
+        var points: [(x: Double, y: Double)] = []
+        if shape.kind == .line {
+            points = [(x, top), (x + width, y)]
+        } else {
+            let path = shape.path ?? []
+            if path.contains(where: { $0.command == .close }) { return }
+            let scaleX = shape.width.points > 0 ? width / shape.width.points : 1
+            let scaleY = shape.height.points > 0 ? height / shape.height.points : 1
+            func at(_ px: Length, _ py: Length) -> (x: Double, y: Double) { (x + px.points * scaleX, top - py.points * scaleY) }
+            for step in path {
+                // A curve leaves and reaches its ends along its control points.
+                if step.command == .cubicTo {
+                    points.append(at(step.x1, step.y1))
+                    points.append(at(step.x2, step.y2))
+                }
+                points.append(at(step.x, step.y))
+            }
+        }
+        func toward<S: Sequence>(_ rest: S, _ tip: (x: Double, y: Double)) -> (x: Double, y: Double)? where S.Element == (x: Double, y: Double) {
+            rest.first { abs($0.x - tip.x) > 1e-6 || abs($0.y - tip.y) > 1e-6 }
+        }
+        content.setDash([])
+        content.setFillColor(color)
+        content.setStrokeColor(color)
+        content.setLineWidth(lineWidth)
+        guard points.count >= 2 else { return }
+        if let afterStart = toward(points.dropFirst(), points[0]) {
+            drawArrow(shape.startArrow, points[0], afterStart,
+                      Self.arrowSize(shape.startArrowLength, lineWidth), Self.arrowSize(shape.startArrowWidth, lineWidth))
+        }
+        if let beforeEnd = toward(points.reversed().dropFirst(), points[points.count - 1]) {
+            drawArrow(shape.endArrow, points[points.count - 1], beforeEnd,
+                      Self.arrowSize(shape.endArrowLength, lineWidth), Self.arrowSize(shape.endArrowWidth, lineWidth))
+        }
+    }
+
+    private func drawArrow(
+        _ arrow: ShapeArrow, _ tip: (x: Double, y: Double), _ from: (x: Double, y: Double), _ size: Double, _ across: Double
+    ) {
+        guard arrow != .none else { return }
+        let length = ((tip.x - from.x) * (tip.x - from.x) + (tip.y - from.y) * (tip.y - from.y)).squareRoot()
+        let ux = (tip.x - from.x) / length, uy = (tip.y - from.y) / length, nx = -uy, ny = ux
+        func p(_ along: Double, _ across: Double) -> (x: Double, y: Double) {
+            (tip.x + ux * along + nx * across, tip.y + uy * along + ny * across)
+        }
+        func polygon(_ corners: [(x: Double, y: Double)]) {
+            content.moveTo(corners[0].x, corners[0].y)
+            for corner in corners.dropFirst() { content.lineTo(corner.x, corner.y) }
+            content.closePath()
+            content.fill()
+        }
+        // size runs along the line, across it the head is as wide as its own width.
+        let half = across / 2
+        switch arrow {
+        case .triangle:
+            polygon([tip, p(-size, half), p(-size, -half)])
+        case .stealth:
+            polygon([tip, p(-size, half), p(-size * 0.6, 0), p(-size, -half)])
+        case .diamond:
+            polygon([p(half, 0), p(0, half), p(-half, 0), p(0, -half)])
+        case .oval:
+            let kappa = 0.5522847498
+            let (cx, cy, r) = (tip.x, tip.y, half)
+            content.moveTo(cx + r, cy)
+            content.curveTo(cx + r, cy + kappa * r, cx + kappa * r, cy + r, cx, cy + r)
+            content.curveTo(cx - kappa * r, cy + r, cx - r, cy + kappa * r, cx - r, cy)
+            content.curveTo(cx - r, cy - kappa * r, cx - kappa * r, cy - r, cx, cy - r)
+            content.curveTo(cx + kappa * r, cy - r, cx + r, cy - kappa * r, cx + r, cy)
+            content.closePath()
+            content.fill()
+        default:
+            let (left, right) = (p(-size, half), p(-size, -half))
+            content.moveTo(left.x, left.y)
+            content.lineTo(tip.x, tip.y)
+            content.lineTo(right.x, right.y)
+            content.stroke()
+        }
     }
 
     func writeLine(
@@ -1327,17 +1472,41 @@ final class PdfPageRenderer {
             band: ObjectIdentifier(band), top: top, maxHeight: maxHeight, measureOnly: measureOnly,
             left: fullContentLeft, width: fullContentWidth, pageWidth: pageWidth, pageHeight: pageHeight)
         if let hit = bandCache[key] {
-            if !measureOnly { content.appendBytes(hit.bytes) }
+            if !measureOnly {
+                content.appendBytes(hit.bytes)
+                annotations.append(contentsOf: hit.links)
+                replayWidgets(hit.widgets)
+            }
             return hit.height
         }
         let outer = content
         content = PdfContentWriter()
         defer { content = outer }
+        let firstLink = annotations.count
+        let firstWidget = widgets.count
         let height = try renderBandCore(band, top, maxHeight, measureOnly: measureOnly)
         let drawn = measureOnly ? [] : content.data
-        bandCache[key] = (drawn, height)
+        // The links of the band (no structure element: a band is an artifact) are added again with its bytes, and its
+        // form fields get a widget on each page, tagged where the page's reading order stands.
+        bandCache[key] = BandCacheEntry(
+            bytes: drawn, height: height, links: Array(annotations[firstLink...]),
+            widgets: widgets[firstWidget...].map { ($0.field, $0.x, $0.y, $0.width, $0.height) })
         outer.appendBytes(drawn)
         return height
+    }
+
+    private struct BandCacheEntry {
+        let bytes: [UInt8]
+        let height: Double
+        let links: [(target: String, x1: Double, y1: Double, x2: Double, y2: Double, structKey: Int)]
+        let widgets: [(field: FormField, x: Double, y: Double, width: Double, height: Double)]
+    }
+
+    private func replayWidgets(_ items: [(field: FormField, x: Double, y: Double, width: Double, height: Double)]) {
+        let wasInBand = inBand
+        inBand = true
+        defer { inBand = wasInBand }
+        for item in items { addFormWidget(item.field, item.x, item.y, item.width, item.height) }
     }
 
     private struct BandKey: Hashable {
@@ -1348,16 +1517,27 @@ final class PdfPageRenderer {
     }
 
     /// Laid-out bands of this pass (the band objects live as long as the document being written).
-    private var bandCache: [BandKey: (bytes: [UInt8], height: Double)] = [:]
+    private var bandCache: [BandKey: BandCacheEntry] = [:]
 
-    /// Whether a band draws the same on every page: only text, notes written as text, tabs, constant
-    /// fields, images and charts; page numbers, page references, links, bookmarks and form fields
-    /// differ per page or register something per page.
+    /// Whether a band draws the same on every page of a layout pass (the renderer, and so the cache, lives for one pass):
+    /// text, notes written as text, tabs, images, charts, links (their annotations are cached with the bytes), bookmarks
+    /// (only the first page records one), comments (a band gets no note), form fields (their widgets are cached and
+    /// placed again), and fields whose value is the same on every page of the pass: dates, properties, variables, the page
+    /// count, page references, fields with a stored result and calculated fields other than PAGE, NUMPAGES, SECTIONPAGES
+    /// and SEQ. Blocks a band does not draw (breaks, tables of contents and indexes) do not count. Page numbers and other
+    /// blocks and inlines differ per page or are not known to be the same.
     private static func isPageIndependent(_ band: HeaderFooter) -> Bool {
         func inlines(_ items: [Inline]) -> Bool {
-            items.allSatisfy {
-                $0 is TextRun || $0 is Footnote || $0 is AlignmentTab || $0 is IndexEntry
-                    || $0 is DateField || $0 is DocPropertyField || $0 is DocVariableField
+            items.allSatisfy { inline in
+                switch inline {
+                case let link as Hyperlink: return inlines(link.inlines)
+                case let field as Field: return field.result != nil || !isPageDependentField(field.instruction)
+                default:
+                    return inline is Comment || inline is CommentEnd || inline is TextRun || inline is Footnote
+                        || inline is AlignmentTab || inline is IndexEntry || inline is DateField || inline is DocPropertyField
+                        || inline is DocVariableField || inline is PageCountField || inline is PageRefField || inline is Bookmark
+                        || inline is BookmarkEnd || inline is InlineImage || inline is TrackedChange || inline is TrackedChangeEnd
+                }
             }
         }
         func blocks(_ items: [Block]) -> Bool {
@@ -1367,12 +1547,19 @@ final class PdfPageRenderer {
                 case let heading as Heading: return inlines(heading.inlines)
                 case let list as ListBlock: return blocks(list.items.flatMap(\.blocks))
                 case let table as TableBlock: return blocks(table.rows.flatMap(\.cells).flatMap(\.blocks))
-                case is ImageBlock, is Chart: return true
+                case is ImageBlock, is Chart, is FormField, is PageBreak, is ColumnBreak, is TableOfContents,
+                     is TableOfFigures, is AlphabeticalIndex: return true
                 default: return false
                 }
             }
         }
         return blocks(band.blocks)
+    }
+
+    /// PAGE, NUMPAGES and SECTIONPAGES change with the page or the pass; SEQ counts on.
+    private static func isPageDependentField(_ instruction: String) -> Bool {
+        let upper = instruction.uppercased()
+        return upper.contains("PAGE") || upper.contains("SEQ")
     }
 
     private func renderBandCore(

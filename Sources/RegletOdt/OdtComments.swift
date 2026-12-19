@@ -6,7 +6,7 @@ import RegletXml
 /// end; a reply is an annotation that names its parent in `loext:parent-name`, the done flag is
 /// `loext:resolved` (LibreOffice 7.x writes and reads both).
 enum OdtComments {
-    private static let loext = "urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"
+    private static let loext = OdtNamespaces.libreOffice
     private static let office = OdtNamespaces.office
     private static let text = OdtNamespaces.text
     private static let dc = OdtNamespaces.dublinCore

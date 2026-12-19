@@ -23,7 +23,7 @@ package final class TrueTypeFont {
     private static let sfntCff: UInt32 = 0x4F54_544F // 'OTTO'
     private static let sfntCollection: UInt32 = 0x7474_6366 // 'ttcf'
 
-    private let data: [UInt8]
+    private var data: [UInt8]
     private let tables: [String: (offset: Int, length: Int)]
     private let hmtxOffset: Int
     private let numberOfHMetrics: Int
@@ -147,6 +147,9 @@ package final class TrueTypeFont {
     /// Raw data of the font file (for OpenType layout evaluation).
     package var rawData: [UInt8] { data }
 
+    /// Keeps only what the font says about itself; its glyphs are then all 0. For a font nobody else holds yet.
+    func dropData() { data = [] }
+
     /// Looks up a table's raw range.
     package func table(_ tag: String) -> (offset: Int, length: Int)? { tables[tag] }
 
@@ -260,9 +263,28 @@ package final class TrueTypeFont {
     }
 
     /// Copies one font of a collection, whose table offsets count from the start of the collection, into a file of
-    /// its own. Its tables together cannot be larger than the file: a font whose records all point at one large table
-    /// would otherwise take that many copies of it.
+    /// its own.
     package static func extractMember(_ data: [UInt8], _ offset: Int) throws -> [UInt8] {
+        let tables = try memberTables(data, offset)
+        let directory = 12 + tables.count * 16
+        var result = [UInt8](repeating: 0, count: tables.reduce(directory) { $0 + (($1.length + 3) & ~3) })
+        result.replaceSubrange(0..<12, with: data[offset..<(offset + 12)])
+        var position = directory
+        for (index, table) in tables.enumerated() {
+            let target = 12 + index * 16
+            result.replaceSubrange(target..<(target + 8), with: data[table.record..<(table.record + 8)])
+            for (shift, value) in [(0, UInt32(position)), (4, UInt32(table.length))] {
+                for byte in 0..<4 { result[target + 8 + shift + byte] = UInt8((value >> UInt32(24 - byte * 8)) & 0xFF) }
+            }
+            result.replaceSubrange(position..<(position + table.length), with: data[table.offset..<(table.offset + table.length)])
+            position += (table.length + 3) & ~3
+        }
+        return result
+    }
+
+    /// The tables of one font of a collection. Together they cannot be larger than the file: a font whose records all
+    /// point at one large table would otherwise take that many copies of it.
+    static func memberTables(_ data: [UInt8], _ offset: Int) throws -> [(record: Int, offset: Int, length: Int)] {
         let numTables = Int(readU16(data, offset + 4))
         let directory = 12 + numTables * 16
         guard offset + directory <= data.count else {
@@ -284,19 +306,7 @@ package final class TrueTypeFont {
                 throw FontParseError.malformed("The tables of a font of the collection are larger than the file.")
             }
         }
-        var result = [UInt8](repeating: 0, count: size)
-        result.replaceSubrange(0..<12, with: data[offset..<(offset + 12)])
-        var position = directory
-        for (index, table) in tables.enumerated() {
-            let target = 12 + index * 16
-            result.replaceSubrange(target..<(target + 8), with: data[table.record..<(table.record + 8)])
-            for (shift, value) in [(0, UInt32(position)), (4, UInt32(table.length))] {
-                for byte in 0..<4 { result[target + 8 + shift + byte] = UInt8((value >> UInt32(24 - byte * 8)) & 0xFF) }
-            }
-            result.replaceSubrange(position..<(position + table.length), with: data[table.offset..<(table.offset + table.length)])
-            position += (table.length + 3) & ~3
-        }
-        return result
+        return tables
     }
 
     private static func require(

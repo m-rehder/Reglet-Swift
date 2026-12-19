@@ -8,6 +8,7 @@ import RegletCore
 final class PdfFieldContext {
     private let metadata: DocumentMetadata
     private let bookmarkPages: [String: Int]?
+    private let bandBookmarks: Set<String>
     let context: FieldContext
 
     /// The anchors of the captions and index marks; nil for a header or footer.
@@ -18,13 +19,18 @@ final class PdfFieldContext {
 
     init(
         _ metadata: DocumentMetadata, _ bookmarkPages: [String: Int]?,
-        _ collectedBookmarkPages: [String: Int]?
+        _ collectedBookmarkPages: [String: Int]?, bandBookmarks: [String] = []
     ) {
+        self.bandBookmarks = Set(bandBookmarks)
         self.metadata = metadata
         self.context = FieldContext.fromMetadata(metadata)
         self.bookmarkPages = bookmarkPages
         self.collectedBookmarkPages = collectedBookmarkPages
     }
+
+    /// Whether the bookmark of that name is only in a header or a footer. The PDF records a destination on the first page
+    /// for it; the flag is only used for a page reference that still cannot be resolved.
+    func isBandBookmark(_ name: String) -> Bool { bandBookmarks.contains(name) }
 
     /// Whether a previous pass determined the bookmark pages.
     var hasBookmarkPages: Bool { bookmarkPages != nil }

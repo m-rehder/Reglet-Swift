@@ -28,6 +28,7 @@ public enum OdtDocumentReader {
     private static let textList = name(text, "list")
     private static let textSection = name(text, "section")
     private static let drawFrame = name(draw, "frame")
+    private static let drawGroup = name(draw, "g")
 
     /// Reads an ODT from the bytes into the content model.
     /// - Throws: `RegletError.validation` if the package is malformed.
@@ -54,8 +55,15 @@ public enum OdtDocumentReader {
         sourcePackage: [UInt8],
         isCancelled: () -> Bool
     ) throws -> PortableDocument {
-        var metadata = try readMetadata(zip)
-        guard let content = try readXml(zip, "content.xml") else {
+        var metadata: DocumentMetadata
+        do {
+            metadata = try readMetadata(zip)
+        } catch is XmlError {
+            // LibreOffice opens a document whose meta.xml is damaged; only the properties are lost.
+            warnings.warn("ODT: meta.xml is damaged; the document properties are not read.")
+            metadata = DocumentMetadata()
+        }
+        guard let content = try readXml(zip, "content.xml") ?? emptyContent(zip, warnings) else {
             throw RegletError.validation("The ODT package contains no content.xml.")
         }
         metadata = DocumentMetadata(
@@ -104,6 +112,8 @@ public enum OdtDocumentReader {
         }
         let context = try makeContext(OdtStyleReading.readTextStyles(content, characterStyles), content)
         context.controls = OdtForms.readControls(content)
+        context.shapeDefaults = styles?.descendants(style, "default-style").first { $0.attribute(style, "family") == "graphic" }?
+            .firstElement(style, "graphic-properties")
         context.bookmarkNames = bookmarkNamesOf(content)
         context.datePictures = OdtDates.read(content, styles)
         context.comments = OdtComments.read(content, warn: { warnings.warn($0) })
@@ -118,6 +128,7 @@ public enum OdtDocumentReader {
         // As .NET's `context with`: the bands see the date styles and the bookmarks of the package too.
         bandContext.datePictures = context.datePictures
         bandContext.bookmarkNames = context.bookmarkNames
+        bandContext.shapeDefaults = context.shapeDefaults
         let masterPageBands = try readMasterPageBands(styles, bandContext, pageLayouts)
 
         let sections = try readSections(
@@ -247,6 +258,7 @@ public enum OdtDocumentReader {
                 label: isBullet
                     ? ListNumbers.bulletOrNull(level.attribute(text, "bullet-char"), font, number - 1)
                     : ListNumbers.patternOrNull(labelPattern(level, number), number - 1),
+                legalNumbering: !isBullet && level.attribute(OdtNamespaces.libreOffice, "is-legal") == "true",
                 leftIndent: left,
                 firstLineIndent: firstLine)
         }
@@ -267,6 +279,11 @@ public enum OdtDocumentReader {
         let around = (level.attribute(style, "num-prefix") ?? "") + (level.attribute(style, "num-suffix") ?? "")
         // An empty format shows no number, only the text around it.
         if !around.isEmpty, (level.attribute(style, "num-format") ?? "").isEmpty { return around }
+        // LibreOffice keeps the whole pattern ("%1%/%2%"); one with levels past 9 or a literal % falls back to the attributes.
+        if let listFormat = level.attribute(OdtNamespaces.libreOffice, "num-list-format"),
+           !listFormat.replacingOccurrences(of: "%[1-9]%", with: "", options: .regularExpression).contains("%") {
+            return listFormat.replacingOccurrences(of: "%([1-9])%", with: "%$1", options: .regularExpression)
+        }
         let shown = asciiNumber(level.attribute(text, "display-levels")).map { min(max($0, 1), number) } ?? 1
         let numbers = (number - shown + 1...number).map { "%" + String($0) }.joined(separator: ".")
         return (level.attribute(style, "num-prefix") ?? "") + numbers + (level.attribute(style, "num-suffix") ?? "")
@@ -371,7 +388,7 @@ public enum OdtDocumentReader {
     /// variable declarations).
     private static func isContent(_ element: XmlElement) -> Bool {
         element.name == textP || element.name == textH || element.name == textList
-            || element.name == name(table, "table") || element.name == drawFrame
+            || element.name == name(table, "table") || isDrawing(element)
             || element.name == name(text, "table-of-content")
             || (element.name.namespace == text && otherIndexes.contains(element.name.localName))
     }
@@ -467,7 +484,7 @@ public enum OdtDocumentReader {
     /// A band element is a band even when it is empty; `style:display="false"` hides its content.
     private static func readBand(_ band: XmlElement?, _ context: ReadContext) throws -> [Block]? {
         guard let band else { return nil }
-        return band.attribute(style, "display") == "false" ? [] : try readBlocks(context, band.elements)
+        return band.attribute(style, "display") == "false" ? [] : try readBlocks(context, withoutBareParagraph(band.elements))
     }
 
     private static func readMasterPages(_ styles: XmlElement?) -> [String: String] {
@@ -851,6 +868,8 @@ public enum OdtDocumentReader {
         let tables: TableStyles
         /// The resolved graphic properties per graphic style (a band only sees styles.xml).
         let graphicStyles: [String: XmlElement]
+        /// The graphic properties shapes have without a style of their own.
+        var shapeDefaults: XmlElement?
         let warnings: Warnings
         /// Rows and cells of expanded tables (repeated rows and columns) so far.
         let tableBudget = TableReadBudget()
@@ -1002,7 +1021,7 @@ public enum OdtDocumentReader {
                 blocks.append(PageBreak())
             } else if paragraphStyleName == "ColumnBreak", inlines.isEmpty {
                 blocks.append(ColumnBreak())
-            } else if !inlines.isEmpty {
+            } else if !inlines.isEmpty || isEmptyLine(element) {
                 let namedStyleName = context.namedStyleOf(paragraphStyleName)
                 blocks.append(Paragraph(
                     inlines: inlines,
@@ -1028,12 +1047,14 @@ public enum OdtDocumentReader {
                 context, body.flatMap { $0.name == name(text, "index-title") ? $0.elements : [$0] }, listStyle: listStyle))
         } else if element.name == name(table, "table") {
             blocks.append(try readTable(context, element))
-        } else if element.name == drawFrame {
-            if let block = try readFrame(context, element) { blocks.append(block) }
+        } else if isDrawing(element) {
+            try readDrawing(context, element, parentStyle: nil, &blocks)
         }
     }
 
-    private static let basicShapes: Set<String> = ["rect", "ellipse", "line", "path"]
+    private static let basicShapes: Set<String> = [
+        "rect", "ellipse", "circle", "line", "path", "polygon", "polyline", "connector", "measure", "custom-shape",
+    ]
 
     /// A table of contents: the levels its source names, its title and its entries as the document
     /// showed them. The page number of an entry linked to a heading's bookmark becomes a page
@@ -1067,7 +1088,7 @@ public enum OdtDocumentReader {
         for entry in body.elements where entry.name != name(text, "index-title") && !titleElements.contains(where: { $0 === entry }) {
             try readBlock(context, entry, &entryBlocks)
         }
-        let entries = try entryBlocks.compactMap { $0 as? Paragraph }.map { try withPageReference($0, context.bookmarkNames) }
+        let entries = try entryBlocks.compactMap { $0 as? Paragraph }.filter { !$0.inlines.isEmpty }.map { try withPageReference($0, context.bookmarkNames) }
         return try TableOfContents(
             title: title.isEmpty ? nil : title, maxLevel: maxLevel, entries: entries.isEmpty ? nil : entries)
     }
@@ -1124,238 +1145,475 @@ public enum OdtDocumentReader {
         "illustration-index", "table-index", "object-index", "user-index", "alphabetical-index", "bibliography",
     ]
 
-    private static func isShapeElement(_ element: XmlElement) -> Bool {
-        element.name == drawFrame || (element.name.namespace == draw && basicShapes.contains(element.name.localName))
+    /// A frame, a shape or a group of them.
+    private static func isDrawing(_ element: XmlElement) -> Bool {
+        element.name == drawFrame || element.name == drawGroup
+            || (element.name.namespace == draw && basicShapes.contains(element.name.localName))
     }
 
     /// Images and shapes are anchored to paragraphs in ODT; they are read as block-level images and
-    /// shapes. A frame or shape inside another one belongs to it and is not read on its own.
+    /// shapes. A frame or shape inside another one, or inside a group, belongs to it and is not read on its own.
     private static func readFrames(
         _ context: ReadContext, _ paragraph: XmlElement, _ blocks: inout [Block]
     ) throws {
         // ADR-0024: a form control placed in the paragraph becomes a form field block.
-        for control in paragraph.descendants(draw, "control") {
-            if let formField = OdtForms.toField(control, context.controls) {
-                blocks.append(formField)
-            } else {
-                context.warnings.warn("ODT: a form control that is not a text, check box, list box or radio button is not mapped when reading.")
-            }
-        }
-        func read(_ element: XmlElement, _ inside: Bool) throws {
-            for child in element.elements {
-                let shape = isShapeElement(child)
-                // A group (a diagram, ADR-0030) owns its children; they are not read as loose shapes.
-                let group = child.name.namespace == draw && child.name.localName == "g"
-                if shape && !inside {
-                    if child.name != drawFrame || child.firstElement(draw, "text-box") != nil {
-                        if let shape = try readShape(context, child) { blocks.append(shape) }
-                    } else if let block = try readFrame(context, child, parentStyle: element.attribute(text, "style-name")) {
-                        blocks.append(block)
+        func controls(_ element: XmlElement) {
+            for child in element.elements where !isDrawing(child) {
+                if child.name == name(draw, "control") {
+                    if let formField = OdtForms.toField(child, context.controls) {
+                        blocks.append(formField)
+                    } else {
+                        context.warnings.warn("ODT: a form control that is not a text, check box, list box or radio button is not mapped when reading.")
                     }
                 }
-                try read(child, inside || shape || group)
+                controls(child)
             }
         }
-        try read(paragraph, false)
-    }
+        controls(paragraph)
 
-    /// Reads a shape or text box (ADR-0022): `draw:rect`, `draw:ellipse`, `draw:line`, `draw:path` and
-    /// a frame with a text box. Solid fill and outline are mapped; a rotated line comes back as an
-    /// unrotated line between its end points.
-    private static func readShape(_ context: ReadContext, _ element: XmlElement) throws -> DrawingShape? {
-        let warnings = context.warnings
-        let properties = element.attribute(draw, "style-name").flatMap { context.graphicStyles[$0] }
-        let anchorType = element.attribute(text, "anchor-type")
-        let anchored = anchorType != nil && anchorType != "as-char"
-        let placement = anchored ? readFramePlacement(properties, warnings) : FloatPlacement()
-        let wrapValue = properties?.attribute(style, "wrap")
-        let shapeWrap: ImageWrap
-        if !anchored {
-            shapeWrap = .none
-        } else {
-            switch wrapValue {
-            case "none": shapeWrap = .topAndBottom
-            case "run-through": shapeWrap = properties?.attribute(style, "run-through") == "foreground" ? .inFront : .behind
-            default: shapeWrap = .square
-            }
-        }
-
-        let isLine = element.name.localName == "line"
-        var width: Length?
-        var height: Length?
-        var x = 0.0, y = 0.0
-        if isLine {
-            let points = ["x1", "y1", "x2", "y2"].map { readImageLength(element.attribute(svg, $0), positive: false, warnings)?.points }
-            guard let x1 = points[0], let y1 = points[1], let x2 = points[2], let y2 = points[3] else {
-                warnings.warn("ODT: a line without end points is not mapped when reading.")
-                return nil
-            }
-            width = try? Length(points: abs(x2 - x1))
-            height = try? Length(points: abs(y2 - y1))
-            x = min(x1, x2)
-            y = min(y1, y2)
-            if (x2 - x1) * (y2 - y1) < 0 {
-                warnings.warn("ODT: a line that rises from left to right is approximated when reading.")
-            }
-        } else {
-            width = readImageLength(element.attribute(svg, "width"), positive: true, warnings)
-            height = readImageLength(element.attribute(svg, "height"), positive: true, warnings)
-            x = readImageLength(element.attribute(svg, "x"), positive: false, warnings)?.points ?? 0
-            y = readImageLength(element.attribute(svg, "y"), positive: false, warnings)?.points ?? 0
-        }
-        guard let width, let height else {
-            if let drawingName = element.attribute(draw, "name"), !drawingName.trimmingCharacters(in: .whitespaces).isEmpty {
-                warnings.warn("ODT: the drawing object 'draw:\(element.name.localName)' ('\(drawingName)') is not mapped when reading.")
-            } else {
-                warnings.warn("ODT: the drawing object 'draw:\(element.name.localName)' is not mapped when reading.")
-            }
-            return nil
-        }
-
-        // "rotate (a) translate (tx ty)": the shape turns about its top left corner, then moves by t.
-        var rotation = 0.0
-        if !isLine, let transform = element.attribute(draw, "transform") {
-            let pattern = #"^\s*rotate\s*\(\s*(\S+?)\s*\)\s*translate\s*\(\s*(\S+)\s+(\S+?)\s*\)\s*$"#
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: transform, range: NSRange(transform.startIndex..., in: transform)),
-               let radians = Range(match.range(at: 1), in: transform).flatMap({ Double(transform[$0]) }), radians.isFinite,
-               let tx = Range(match.range(at: 2), in: transform).flatMap({ readImageLength(String(transform[$0]), positive: false, warnings) }),
-               let ty = Range(match.range(at: 3), in: transform).flatMap({ readImageLength(String(transform[$0]), positive: false, warnings) }) {
-                rotation = -radians * 180.0 / Double.pi
-                let halfWidth = width.points / 2, halfHeight = height.points / 2
-                let turned = OdtShapes.rotate(halfWidth, halfHeight, 0, 0, rotation)
-                x = tx.points + turned.x - halfWidth
-                y = ty.points + turned.y - halfHeight
-            } else {
-                warnings.warn("ODT: a shape transform other than rotate and translate is not mapped when reading.")
-            }
-        }
-
-        let fillKind = properties?.attribute(draw, "fill")
-        var fill: Color?
-        if fillKind == "solid", let color = Color.parseHex(properties?.attribute(draw, "fill-color")) {
-            fill = color
-        } else if let fillKind, fillKind != "none", fillKind != "solid" {
-            warnings.warn("ODT: the shape fill '\(fillKind)' is not mapped when reading.")
-        }
-
-        let strokeKind = properties?.attribute(draw, "stroke")
-        var outline: Color?
-        var dash = ShapeDash.solid
-        var outlineWidth: Length?
-        if strokeKind == "solid" || strokeKind == "dash" {
-            outline = Color.parseHex(properties?.attribute(svg, "stroke-color")) ?? .black
-            if let strokeWidth = OdtStyleReading.parseLength(properties?.attribute(svg, "stroke-width")), strokeWidth.points > 0 {
-                outlineWidth = strokeWidth
-            }
-            if strokeKind == "dash" {
-                dash = (properties?.attribute(draw, "stroke-dash") ?? "").lowercased().contains("dot") ? .dot : .dash
-            }
-        } else if let strokeKind, strokeKind != "none" {
-            warnings.warn("ODT: the shape outline '\(strokeKind)' is not mapped when reading.")
-        }
-
-        let kind: ShapeKind
-        var content: [Block]?
-        var steps: [ShapePathStep]?
-        let shapeText = element.elements.filter { $0.name.namespace == text && !$0.allText.isEmpty }
-        if !shapeText.isEmpty, element.name.localName != "rect" {
-            warnings.warn("ODT: the text in a drawing object other than a rectangle is not mapped when reading.")
-        }
-        switch element.name.localName {
-        // A rectangle with text is a text box, as in DOCX.
-        case "frame",
-             "rect" where !shapeText.isEmpty:
-            kind = .textBox
-            let listDepth = context.listDepth
-            context.listDepth = 0 // the lists of a box are its own
-            defer { context.listDepth = listDepth }
-            var collected: [Block] = []
-            for child in element.firstElement(draw, "text-box")?.elements ?? shapeText {
-                var read: [Block] = []
-                try readBlock(context, child, &read)
-                collected.append(contentsOf: read.filter { $0 is Paragraph || $0 is Heading })
-                if read.contains(where: { !($0 is Paragraph || $0 is Heading) }) {
-                    warnings.warn("ODT: a text box holds only paragraphs when read; other content in it is not mapped.")
+        func read(_ element: XmlElement) throws {
+            for child in element.elements {
+                if isDrawing(child) {
+                    try readDrawing(context, child, parentStyle: element.attribute(text, "style-name"), &blocks)
+                } else {
+                    try read(child)
                 }
             }
-            content = collected
-        case "ellipse": kind = .ellipse
-        case "line": kind = .line
-        case "path":
-            kind = .freeform
-            steps = readShapePath(element, width, height)
-            if steps == nil {
-                warnings.warn("ODT: a path other than absolute M, L, C and Z commands is not mapped when reading.")
-                return nil
+        }
+        try read(paragraph)
+    }
+
+    /// Reads a frame, a shape or a group.
+    private static func readDrawing(
+        _ context: ReadContext, _ drawing: XmlElement, parentStyle: String?, _ blocks: inout [Block]
+    ) throws {
+        let block: Block?
+        if drawing.name == drawGroup {
+            block = try readGroup(context, drawing)
+        } else if drawing.name != drawFrame || drawing.firstElement(draw, "text-box") != nil {
+            block = try readShape(context, drawing)
+        } else {
+            block = try readFrame(context, drawing, parentStyle: parentStyle)
+        }
+        if let block { blocks.append(block) }
+    }
+
+    private static let maxGroupDepth = 32
+
+    /// Reads a group (`draw:g`) as a `PositionedArea` (ADR-0048). A group has no place or size of its own: the area is the
+    /// box around its members, whose offsets hold the place of a floating group.
+    private static func readGroup(_ context: ReadContext, _ group: XmlElement) throws -> PositionedArea? {
+        let warnings = context.warnings
+        var members: [(element: XmlElement, place: OdtShapeGeometry.Place)] = []
+        func collect(_ parent: XmlElement, _ depth: Int) {
+            for member in parent.elements where member.name.namespace == draw {
+                let local = member.name.localName
+                if member.name == drawGroup || local == "a" {
+                    if depth < maxGroupDepth {
+                        collect(member, depth + 1)
+                    } else {
+                        warnings.warn("ODT: shape groups nested too deep are not mapped when reading.")
+                    }
+                } else if !isDrawing(member) && local != "control" {
+                    if local != "glue-point" { warnUnmapped(warnings, member) }
+                } else if let place = readPlace(member, warnings) {
+                    members.append((member, place))
+                } else {
+                    warnUnmapped(warnings, member)
+                }
             }
-        default:
-            kind = (element.attribute(draw, "corner-radius").flatMap { OdtStyleReading.parseLength($0) }?.points ?? 0) > 0
-                ? .roundRectangle : .rectangle
+        }
+        collect(group, 0)
+        if members.count > PositionedArea.maxItems {
+            warnings.warn("ODT: only the first \(PositionedArea.maxItems) shapes of a shape group are mapped when reading.")
+            members.removeLast(members.count - PositionedArea.maxItems)
+        }
+
+        var left = Double.greatestFiniteMagnitude, top = left, right = -left, bottom = -left
+        for (_, place) in members {
+            // A turned shape keeps the offset of its unturned box, so the area holds both.
+            let cx = place.x + (place.width / 2), cy = place.y + (place.height / 2)
+            for (x, y) in [(place.x, place.y), (place.x + place.width, place.y), (place.x + place.width, place.y + place.height),
+                           (place.x, place.y + place.height)] {
+                let turned = OdtShapes.rotate(x, y, cx, cy, place.rotation)
+                (left, right) = (min(left, x, turned.x), max(right, x, turned.x))
+                (top, bottom) = (min(top, y, turned.y), max(bottom, y, turned.y))
+            }
+        }
+
+        var items: [DrawingShape] = []
+        for (element, place) in members {
+            var place = place
+            place.x -= left
+            place.y -= top
+            if let item = try readMember(context, element, place) { items.append(item) }
+        }
+        if items.isEmpty { return nil }
+
+        let (wrap, placement) = readWrap(context, group)
+        return try PositionedArea(
+            width: Length(points: max(1, right - left)), height: Length(points: max(1, bottom - top)), items: items,
+            altText: group.firstElement(svg, "title")?.text, wrap: wrap,
+            horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
+            horizontalAlignment: placement.horizontalAlignment, verticalAlignment: placement.verticalAlignment,
+            offsetX: wrap == .none ? nil : Length(points: left), offsetY: wrap == .none ? nil : Length(points: top))
+    }
+
+    /// Reads the member of a group; a picture or a form field becomes the content of a text box.
+    private static func readMember(
+        _ context: ReadContext, _ element: XmlElement, _ place: OdtShapeGeometry.Place
+    ) throws -> DrawingShape? {
+        let content: Block?
+        if element.name.localName == "control" {
+            content = OdtForms.toField(element, context.controls)
+            if content == nil {
+                context.warnings.warn("ODT: a form control that is not a text, check box, list box or radio button is not mapped when reading.")
+            }
+        } else if element.name != drawFrame || element.firstElement(draw, "text-box") != nil {
+            return try readShape(context, element, inGroup: place)
+        } else {
+            let read = try readFrame(context, element)
+            content = (read as? ImageBlock).map { Paragraph(inlines: [InlineImage($0)]) }
+            if read != nil, content == nil {
+                context.warnings.warn("ODT: a chart, formula or other object in a shape group is not mapped when reading.")
+            }
+        }
+        guard let content, place.width > 0, place.height > 0 else { return nil }
+        return try DrawingShape(
+            .textBox, width: Length(points: place.width), height: Length(points: place.height), content: [content],
+            rotation: place.rotation, offsetX: Length(points: place.x), offsetY: Length(points: place.y))
+    }
+
+    private static func warnUnmapped(_ warnings: Warnings, _ element: XmlElement) {
+        if let drawingName = element.attribute(draw, "name"), !drawingName.trimmingCharacters(in: .whitespaces).isEmpty {
+            warnings.warn("ODT: the drawing object 'draw:\(element.name.localName)' ('\(drawingName)') is not mapped when reading.")
+        } else {
+            warnings.warn("ODT: the drawing object 'draw:\(element.name.localName)' is not mapped when reading.")
+        }
+    }
+
+    /// The wrapping and the anchors of a shape or group; none for one that stands in the line.
+    private static func readWrap(_ context: ReadContext, _ element: XmlElement) -> (wrap: ImageWrap, placement: FloatPlacement) {
+        guard let anchor = element.attribute(text, "anchor-type"), anchor != "as-char" else { return (.none, FloatPlacement()) }
+        let properties = element.attribute(draw, "style-name").flatMap { context.graphicStyles[$0] }
+        let wrap: ImageWrap
+        switch properties?.attribute(style, "wrap") {
+        case "none": wrap = .topAndBottom
+        case "run-through": wrap = properties?.attribute(style, "run-through") == "foreground" ? .inFront : .behind
+        default: wrap = .square
+        }
+        return (wrap, readFramePlacement(properties, context.warnings))
+    }
+
+    /// The unturned box of a shape and its rotation; nil without a size or end points.
+    private static func readPlace(_ element: XmlElement, _ warnings: Warnings) -> OdtShapeGeometry.Place? {
+        func number(_ attribute: String) -> Double? { readImageLength(element.attribute(svg, attribute), positive: false, warnings)?.points }
+        if ["line", "connector", "measure"].contains(element.name.localName) {
+            if let route = OdtShapeGeometry.connector(element) { return route.place }
+            let ends = ["x1", "y1", "x2", "y2"].map(number)
+            guard let x1 = ends[0], let y1 = ends[1], let x2 = ends[2], let y2 = ends[3] else { return nil }
+            return OdtShapeGeometry.Place(x: min(x1, x2), y: min(y1, y2), width: abs(x2 - x1), height: abs(y2 - y1))
+        }
+
+        // A text frame that grows with its text states the least size in the text box; readShape makes it fit.
+        let box = element.firstElement(draw, "text-box")
+        func least(_ attribute: String) -> Double? { OdtStyleReading.parseLength(box?.attribute(fo, attribute))?.points }
+        guard let width = number("width") ?? least("min-width"), width >= 0,
+              let height = number("height") ?? least("min-height"), height >= 0 else { return nil }
+        let place = OdtShapeGeometry.Place(x: number("x") ?? 0, y: number("y") ?? 0, width: width, height: height)
+        guard let transform = element.attribute(draw, "transform") else { return place }
+        let turned = OdtShapeGeometry.transform(transform, width, height) { readImageLength($0, positive: false, warnings)?.points }
+        if turned.place == nil || !turned.exact {
+            warnings.warn("ODT: a shape transform other than move, turn and scale is not mapped when reading.")
+        }
+        return turned.place ?? place
+    }
+
+    /// The padding of a text box (fo:padding and its sides); a frame without one has none (the ODF default), another shape
+    /// with text keeps the default of the format it is written to.
+    private static func textInsets(_ properties: XmlElement?, frame: Bool) -> PageMargins? {
+        let all = OdtStyleReading.parseLength(properties?.attribute(fo, "padding"))
+        func side(_ name: String) -> Length? { OdtStyleReading.parseLength(properties?.attribute(fo, "padding-" + name)) ?? all }
+        let (top, right, bottom, left) = (side("top"), side("right"), side("bottom"), side("left"))
+        if top == nil && right == nil && bottom == nil && left == nil && !frame { return nil }
+        func valid(_ length: Length?) -> Length { if let length, (0...4032).contains(length.points) { return length } else { return .zero } }
+        return try? PageMargins(top: valid(top), right: valid(right), bottom: valid(bottom), left: valid(left))
+    }
+
+    /// Reads a shape or text box (ADR-0022): the drawing objects of `basicShapes` and a frame with a text box. Solid fill
+    /// and outline are mapped; a rotated line comes back as an unrotated line between its end points. The member of a
+    /// group has the place worked out for it and no wrapping.
+    private static func readShape(
+        _ context: ReadContext, _ element: XmlElement, inGroup: OdtShapeGeometry.Place? = nil
+    ) throws -> DrawingShape? {
+        let warnings = context.warnings
+        guard let place = inGroup ?? readPlace(element, warnings),
+              var width = try? Length(points: place.width), var height = try? Length(points: place.height) else {
+            warnUnmapped(warnings, element)
+            return nil
+        }
+        let (wrap, placement) = inGroup == nil ? readWrap(context, element) : (.none, FloatPlacement())
+        let hasOffset = inGroup != nil || wrap != .none
+
+        let shape = element.name.localName
+        var look = readLook(context, element)
+        let kind: ShapeKind
+        var grows = false
+        var content: [Block]?
+        var steps: [ShapePathStep]?
+        let geometry = element.firstElement(draw, "enhanced-geometry")
+        let type = geometry?.attribute(draw, "type")
+        var shapeText = element.elements.filter { $0.name.namespace == text }
+        if shapeText.allSatisfy({ $0.allText.isEmpty }) { shapeText = [] }
+        // The text of a line or a path is its label (a path of the model has no text box).
+        let isLine = ["line", "connector", "measure", "path", "polyline", "polygon"].contains(shape)
+        let hasArea = place.width > 0 && place.height > 0
+        if shape == "frame" || (!shapeText.isEmpty && !isLine && hasArea) {
+            // A shape with text is a text box, as in DOCX; the model has text in no other outline.
+            kind = .textBox
+            if type?.hasPrefix("fontwork") == true || geometry?.attribute(draw, "text-path") == "true" {
+                warnings.warn("ODT: the text of a Fontwork object is read as plain text.")
+                (look.fill, look.outline) = (nil, nil) // they belong to the letters
+            } else if shape != "frame", shape != "rect", look.fill != nil || look.outline != nil,
+                      !["rectangle", "ooxml-rect", "round-rectangle", "ooxml-roundRect", "flowchart-process"].contains(type) {
+                warnings.warn("ODT: a shape with text is read as a rectangular text box.")
+            }
+            let blocks = try readBoxContent(context, element.firstElement(draw, "text-box")?.elements ?? shapeText)
+            content = blocks
+            if shape == "frame", element.attribute(svg, "width") == nil {
+                let paragraphs = blocks.compactMap { $0 as? Paragraph }
+                let picture = paragraphs.flatMap(\.inlines).compactMap { ($0 as? InlineImage)?.image.width?.points }.max() ?? 0
+                // Spelled out: as one expression the Linux compiler gives up type-checking it.
+                var words = 0.0
+                for paragraph in paragraphs {
+                    var line = 0.0
+                    for case let run as TextRun in paragraph.inlines {
+                        let size: Length = run.fontSize ?? paragraph.style.fontSize ?? context.defaultFontSize
+                        line += Double(run.text.utf16.count) * size.points * 0.6
+                    }
+                    words = max(words, line)
+                }
+                width = try Length(points: min(context.availableWidth, max(width.points, picture, words)))
+            }
+            // A frame whose text box states a least height, or a shape set to grow, is as tall as its text needs.
+            let properties = element.attribute(draw, "style-name").flatMap { context.graphicStyles[$0] }
+            grows = (element.firstElement(draw, "text-box")?.attribute(fo, "min-height").flatMap { OdtStyleReading.parseLength($0) } != nil
+                        && element.attribute(svg, "height") == nil)
+                || properties?.attribute(draw, "auto-grow-height") == "true"
+                || (shape == "frame" && properties?.attribute(fo, "min-height") != nil)
+            if grows && height.points <= 0 {
+                // A least height of zero (fo:min-height="0cm"): the box is only as tall as its text, the model needs a size.
+                height = try Length(points: 1)
+            }
+        } else {
+            switch shape {
+            case "ellipse", "circle": kind = .ellipse
+            case "line", "connector", "measure":
+                if hasArea, let route = OdtShapeGeometry.connector(element), route.steps.count > 2 {
+                    kind = .freeform
+                    steps = route.steps
+                    look.fill = nil
+                    break
+                }
+                if shape == "connector", hasArea, element.attribute(draw, "type") != "line" {
+                    warnings.warn("ODT: a connector is read as a straight line.")
+                }
+                func end(_ name: String) -> Double { OdtStyleReading.parseLength(element.attribute(svg, name))?.points ?? 0 }
+                // A line of the model falls to the right; one that rises is a path.
+                let rises = (end("x2") - end("x1")) * (end("y2") - end("y1")) < 0
+                kind = rises ? .freeform : .line
+                steps = rises ? [ShapePathStep(.moveTo, x: .zero, y: height), ShapePathStep(.lineTo, x: width, y: .zero)] : nil
+            case "rect":
+                kind = (element.attribute(draw, "corner-radius").flatMap { OdtStyleReading.parseLength($0) }?.points ?? 0) > 0
+                    ? .roundRectangle : .rectangle
+            case "custom-shape" where !hasArea: kind = .line
+            case "custom-shape" where ["rectangle", "ooxml-rect", "flowchart-process"].contains(type): kind = .rectangle
+            case "custom-shape" where ["round-rectangle", "ooxml-roundRect", "flowchart-alternate-process"].contains(type):
+                kind = .roundRectangle
+            case "custom-shape" where ["ellipse", "circle", "ooxml-ellipse", "flowchart-connector"].contains(type): kind = .ellipse
+            default:
+                kind = .freeform
+                if shape != "custom-shape" {
+                    steps = OdtShapeGeometry.path(element, width, height)
+                    if shape == "polyline" { look.fill = nil }
+                } else if let geometry, let path = OdtShapeGeometry.enhanced(geometry, width, height) {
+                    steps = path.steps
+                    if !path.filled { look.fill = nil }
+                }
+                if steps == nil {
+                    warnings.warn("ODT: the outline of a shape ('\(type ?? "draw:" + shape)') is not mapped when reading.")
+                    return nil
+                }
+            }
+        }
+
+        var label = (look.labelX, look.labelY)
+        if !shapeText.isEmpty, kind != .textBox {
+            if kind == .line || kind == .freeform {
+                content = try readBoxContent(context, shapeText)
+            } else {
+                warnings.warn("ODT: the text of a shape without a size is not mapped when reading.")
+            }
+        }
+        if content == nil || kind == .textBox { label = ((.center, 0), (.center, 0)) }
+
+        // The markers of a line or an open path; a line drawn from right to left (or upwards) runs the other way than the model's.
+        var (startArrow, endArrow) = (ShapeArrow.none, ShapeArrow.none)
+        var (startSize, endSize) = (ShapeArrowSize.medium, ShapeArrowSize.medium)
+        if kind == .line || kind == .freeform, look.fill == nil {
+            (startArrow, endArrow) = (OdtShapes.arrow(of: look.startMarker), OdtShapes.arrow(of: look.endMarker))
+            // A marker has one width; LibreOffice keeps its proportions, so the length follows it.
+            let lineWidth = look.outlineWidth?.points ?? 1
+            (startSize, endSize) = (OdtShapes.arrowSize(markerWidth: look.startMarkerWidth, lineWidth: lineWidth),
+                                    OdtShapes.arrowSize(markerWidth: look.endMarkerWidth, lineWidth: lineWidth))
+            if ["line", "measure", "connector"].contains(shape), steps == nil || steps?.count == 2 {
+                func end(_ name: String) -> Double { OdtStyleReading.parseLength(element.attribute(svg, name))?.points ?? 0 }
+                let (x, y) = (end("x2") - end("x1"), end("y2") - end("y1"))
+                if x < 0 || (x == 0 && y < 0) {
+                    (startArrow, endArrow) = (endArrow, startArrow)
+                    (startSize, endSize) = (endSize, startSize)
+                }
+            }
         }
 
         do {
             return try DrawingShape(
                 kind, width: width, height: height, content: content, path: steps,
-                fill: fill, outline: outline, outlineWidth: outlineWidth, dash: dash, rotation: rotation,
-                wrap: shapeWrap,
-                offsetX: anchored ? try Length(points: x) : nil,
-                offsetY: anchored ? try Length(points: y) : nil,
+                fill: look.fill, outline: look.outline, outlineWidth: look.outlineWidth, dash: look.dash,
+                startArrow: startArrow, endArrow: endArrow,
+                startArrowWidth: startSize, startArrowLength: startSize, endArrowWidth: endSize, endArrowLength: endSize,
+                labelHorizontalAlignment: label.0.0, labelVerticalAlignment: label.1.0,
+                labelOffsetX: try Length(points: label.0.1), labelOffsetY: try Length(points: label.1.1),
+                rotation: place.rotation,
+                wrap: wrap,
+                offsetX: hasOffset ? try Length(points: place.x) : nil,
+                offsetY: hasOffset ? try Length(points: place.y) : nil,
                 horizontalRelativeTo: placement.horizontalRelativeTo, verticalRelativeTo: placement.verticalRelativeTo,
                 horizontalAlignment: placement.horizontalAlignment, verticalAlignment: placement.verticalAlignment,
-                altText: element.firstElement(svg, "title")?.text)
+                altText: element.firstElement(svg, "title")?.text,
+                textInsets: kind == .textBox
+                    ? textInsets(element.attribute(draw, "style-name").flatMap { context.graphicStyles[$0] }, frame: shape == "frame") : nil,
+                growsWithText: kind == .textBox && grows)
         } catch is RegletError {
             warnings.warn("ODT: a shape with an invalid size or path is not mapped when reading.")
             return nil
         }
     }
 
-    /// The steps of `svg:d` (absolute M, L, C, Z), scaled from the view box to the shape's size.
-    private static func readShapePath(_ element: XmlElement, _ width: Length, _ height: Length) -> [ShapePathStep]? {
-        let box = (element.attribute(svg, "viewBox") ?? "")
-            .split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\t" }).compactMap { Double($0) }
-        guard box.count == 4, box.allSatisfy({ $0.isFinite }), box[2] > 0, box[3] > 0,
-              let regex = try? NSRegularExpression(pattern: #"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"#)
-        else { return nil }
-        let data = element.attribute(svg, "d") ?? ""
-        let tokens = regex.matches(in: data, range: NSRange(data.startIndex..., in: data))
-            .compactMap { Range($0.range, in: data).map { String(data[$0]) } }
-        let scaleX = width.points / box[2], scaleY = height.points / box[3]
-        var steps: [ShapePathStep] = []
-        var index = 0
-        func take(_ count: Int) -> [Length]? {
-            var values: [Length] = []
-            for i in 0..<count {
-                guard index < tokens.count, let number = Double(tokens[index]), number.isFinite,
-                      let length = try? Length(points: i % 2 == 0 ? (number - box[0]) * scaleX : (number - box[1]) * scaleY)
-                else { return nil }
-                index += 1
-                values.append(length)
-            }
-            return values
-        }
-        while index < tokens.count {
-            let command = tokens[index]
-            index += 1
-            switch command {
-            case "M", "L":
-                guard let p = take(2) else { return nil }
-                steps.append(ShapePathStep(command == "M" ? .moveTo : .lineTo, x: p[0], y: p[1]))
-            case "C":
-                guard let c = take(6) else { return nil }
-                steps.append(ShapePathStep(.cubicTo, x: c[4], y: c[5], x1: c[0], y1: c[1], x2: c[2], y2: c[3]))
-            case "Z", "z":
-                steps.append(ShapePathStep(.close, x: .zero, y: .zero))
-            default:
-                return nil
+    /// The paragraphs of a text box or a shape with text.
+    private static func readBoxContent(_ context: ReadContext, _ elements: [XmlElement]) throws -> [Block] {
+        let listDepth = context.listDepth
+        context.listDepth = 0 // the lists of a box are its own
+        defer { context.listDepth = listDepth }
+        var blocks: [Block] = []
+        for child in elements {
+            var read: [Block] = []
+            try readBlock(context, child, &read)
+            // A picture at the start of a paragraph, as in a frame with a caption, stands above the text.
+            if case .element(let first)? = child.children.first, isDrawing(first) || first.name == name(draw, "a") {
+                blocks.append(contentsOf: read.filter { $0 is ImageBlock })
+                blocks.append(contentsOf: read.filter { !($0 is ImageBlock) })
+            } else {
+                blocks.append(contentsOf: read)
             }
         }
-        return steps.isEmpty ? nil : steps
+        let content = try TextBoxContent.flatten(blocks)
+        if content.simplified {
+            context.warnings.warn("ODT: a box or picture inside a text box gives its blocks when read; other content in it is not mapped.")
+        }
+        return content.blocks
+    }
+
+    private struct ShapeLook {
+        var fill: Color?
+        var outline: Color?
+        var outlineWidth: Length?
+        var dash = ShapeDash.solid
+        var startMarker: String?
+        var endMarker: String?
+        var startMarkerWidth: Double?
+        var endMarkerWidth: Double?
+        var labelX: (HorizontalFloatAlignment, Double) = (.center, 0)
+        var labelY: (VerticalFloatAlignment, Double) = (.center, 0)
+    }
+
+    /// The fill and the outline of a shape or frame.
+    private static func readLook(_ context: ReadContext, _ element: XmlElement) -> ShapeLook {
+        let warnings = context.warnings
+        let properties = element.attribute(draw, "style-name").flatMap { context.graphicStyles[$0] }
+        // LibreOffice states the colours of a shape among the defaults and leaves out that it is filled and outlined.
+        let isFrame = element.name == drawFrame
+        let defaults = isFrame ? nil : context.shapeDefaults
+        func value(_ namespace: String, _ name: String) -> String? {
+            properties?.attribute(namespace, name) ?? defaults?.attribute(namespace, name)
+        }
+        var look = ShapeLook()
+        let fillText = value(draw, "fill-color")
+        let fillKind = value(draw, "fill") ?? (defaults != nil && fillText != nil ? "solid" : nil)
+        if fillKind == "solid", let color = Color.parseHex(fillText) {
+            look.fill = color
+        } else if let fillKind, fillKind != "none", fillKind != "solid" {
+            warnings.warn("ODT: the shape fill '\(fillKind)' is not mapped when reading.")
+        }
+
+        // The text area of a label is the box less its padding (negative: more); the label is aligned in it.
+        func pad(_ side: String) -> Double {
+            OdtStyleReading.parseLength(value(fo, "padding-" + side) ?? value(fo, "padding"))?.points ?? 0
+        }
+        switch value(draw, "textarea-horizontal-align") {
+        case "left": look.labelX = (.left, pad("left"))
+        case "right": look.labelX = (.right, -pad("right"))
+        default: look.labelX = (.center, (pad("left") - pad("right")) / 2)
+        }
+        switch value(draw, "textarea-vertical-align") {
+        case "top": look.labelY = (.top, pad("top"))
+        case "bottom": look.labelY = (.bottom, -pad("bottom"))
+        default: look.labelY = (.center, (pad("top") - pad("bottom")) / 2)
+        }
+        look.startMarker = value(draw, "marker-start")
+        look.startMarkerWidth = OdtStyleReading.parseLength(value(draw, "marker-start-width"))?.points
+        look.endMarkerWidth = OdtStyleReading.parseLength(value(draw, "marker-end-width"))?.points
+        look.endMarker = value(draw, "marker-end")
+        let strokeText = value(svg, "stroke-color")
+        let strokeKind = value(draw, "stroke") ?? (defaults != nil && strokeText != nil ? "solid" : nil)
+        if strokeKind == "solid" || strokeKind == "dash" {
+            look.outline = Color.parseHex(strokeText) ?? .black
+            if let strokeWidth = OdtStyleReading.parseLength(value(svg, "stroke-width")), strokeWidth.points > 0 {
+                look.outlineWidth = strokeWidth
+            }
+            if strokeKind == "dash" {
+                look.dash = (value(draw, "stroke-dash") ?? "").lowercased().contains("dot") ? .dot : .dash
+            }
+        } else if let strokeKind, strokeKind != "none" {
+            warnings.warn("ODT: the shape outline '\(strokeKind)' is not mapped when reading.")
+        }
+
+        // A text frame has a border and a background like a paragraph.
+        if isFrame {
+            if look.fill == nil, fillKind == nil { look.fill = Color.parseHex(properties?.attribute(fo, "background-color")) }
+            if look.outline == nil, let border = try? OdtStyleReading.parseBorder(properties?.attribute(fo, "border")) {
+                (look.outline, look.outlineWidth) = (border.color, border.width)
+                look.dash = border.style == .dotted ? .dot : border.style == .dashed ? .dash : .solid
+            }
+        }
+        return look
     }
 
     /// The break before a paragraph is represented by a separate page break block.
     private static func withoutBreak(_ style: ParagraphStyle) -> ParagraphStyle {
         style.pageBreakBefore == true ? style.with(pageBreakBefore: false) : style
+    }
+
+    /// Whether a paragraph is empty in the file and so a line of its own. One whose drawing or field was not mapped is not.
+    private static func isEmptyLine(_ p: XmlElement) -> Bool {
+        p.allText.isEmpty && p.descendants().allSatisfy { $0.name == name(text, "span") || $0.name == name(text, "soft-page-break") }
+    }
+
+    /// The content of a cell, header or footer; the bare paragraph an empty one holds is left out.
+    private static func withoutBareParagraph(_ elements: [XmlElement]) -> [XmlElement] {
+        guard elements.count == 1, elements[0].name == textP, elements[0].attribute(text, "style-name") == nil, isEmptyLine(elements[0])
+        else { return elements }
+        return []
     }
 
     private static func isPageBreakParagraph(_ p: XmlElement) -> Bool {
@@ -1541,7 +1799,7 @@ public enum OdtDocumentReader {
             let previousRows = budget.rows, previousCells = budget.cells
             try budget.add(0, count)
             let cell = try TableCell(
-                blocks: try readBlocks(context, tc.elements),
+                blocks: try readBlocks(context, withoutBareParagraph(tc.elements)),
                 verticalAlignment: cellStyle?.alignment ?? .top, columnSpan: span, rowSpan: rowSpan,
                 background: cellStyle?.background,
                 padding: cellStyle.flatMap { $0.padding.horizontal == $0.padding.vertical ? $0.padding.horizontal : nil },
@@ -1598,7 +1856,7 @@ public enum OdtDocumentReader {
             }
             return equation
         }
-        guard let root = try? XmlPullParser.parse(bytes), root.firstElement(office, "body")?.firstElement(office, "chart") != nil else {
+        guard let root = try? XmlPullParser.parse(bytes, options: odfNamespaces), root.firstElement(office, "body")?.firstElement(office, "chart") != nil else {
             context.warnings.warn("ODT: the embedded object '\(href)' is not a chart and is not mapped when reading.")
             return nil
         }
@@ -1943,15 +2201,10 @@ public enum OdtDocumentReader {
                 } else {
                     inlines.append(contentsOf: inner)
                 }
-            } else if childName == drawFrame || (childName.namespace == draw && basicShapes.contains(childName.localName))
-                        || childName == name(draw, "control") {
-                // Read as a block-level image, shape or form field by readBlock.
+            } else if isDrawing(element) || childName == name(draw, "control") {
+                // Read as a block-level image, shape, group or form field by readBlock.
             } else if childName.namespace == draw {
-                if let drawingName = element.attribute(draw, "name"), !drawingName.trimmingCharacters(in: .whitespaces).isEmpty {
-                    warnings.warn("ODT: the drawing object 'draw:\(childName.localName)' ('\(drawingName)') is not mapped when reading.")
-                } else {
-                    warnings.warn("ODT: the drawing object 'draw:\(childName.localName)' is not mapped when reading.")
-                }
+                warnUnmapped(warnings, element)
             } else if childName == name(text, "note") {
                 buffer.flush(format, &inlines)
                 let endnote = element.attribute(text, "note-class") == "endnote"
@@ -2153,14 +2406,30 @@ public enum OdtDocumentReader {
 
     // MARK: - XML
 
+    /// A template of styles only (LibreOffice's Default, Modern and Simple) has no content.xml; LibreOffice opens it as an
+    /// empty document with its styles and page layout. Without styles.xml either the package holds no document.
+    private static func emptyContent(_ zip: ZipReader, _ warnings: Warnings) throws -> XmlElement? {
+        guard zip.allEntries.contains(where: { $0.name == "styles.xml" }) else { return nil }
+        warnings.warn("ODT: the package has no content.xml (a template of styles only); it is read as an empty document.")
+        let o = OdtNamespaces.office
+        return try XmlPullParser.parse(Array("<office:document-content xmlns:office=\"\(o)\"><office:body><office:text/></office:body></office:document-content>".utf8))
+    }
+
     private static func readXml(_ zip: ZipReader, _ part: String) throws -> XmlElement? {
         guard let entry = zip.allEntries.first(where: { $0.name == part }) else {
             return nil
         }
         let bytes = try ReaderGuard.readBoundedBytes(
             zip, entry, limit: ReaderGuard.maxDecodedBytes)
-        return try XmlPullParser.parse(bytes)
+        return try XmlPullParser.parse(bytes, options: odfNamespaces)
     }
+
+    /// Older documents (among them templates LibreOffice still ships) declare fo: and svg: with the W3C namespaces;
+    /// LibreOffice reads them as the ODF ones. Without this the positions, sizes, margins and fonts in them were lost.
+    static let odfNamespaces = XmlParserOptions(namespaceAliases: [
+        "http://www.w3.org/1999/XSL/Format": OdtNamespaces.fo,
+        "http://www.w3.org/2000/svg": OdtNamespaces.svg,
+    ])
 
     /// Collects read warnings as unique messages (a document reports each
     /// unmappable feature once).

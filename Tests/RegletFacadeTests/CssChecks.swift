@@ -66,6 +66,42 @@ final class CssChecks: XCTestCase {
         XCTAssertLessThanOrEqual(abs(after - plain), 1, "text after letter-spacing ends at \(after), without at \(plain)")
     }
 
+    /// An invalid or unknown value leaves the valid one before it, in one rule, over several and in the style attribute.
+    func testKeepsTheValidValue() throws {
+        // A red box of 40 x 40 at the top left, each time with a later declaration that does not count.
+        let box = "background-color: red; width: 40pt; height: 40pt; border: 4pt solid blue; box-sizing: border-box"
+        let square = Self.square
+        for wrong in [
+            "width: min(1pt, 2pt)", "width: 10", "height: calc(1pt + 2pt)", "background-color: color-mix(in srgb, red, blue)", "background-color: rde",
+            "background: linear-gradient(red, blue)", "background: nonsense", "border: 1pt wrong green", "border: 1pt 2pt solid green", "background: green blue",
+            "border: 1pt solid var(--x)", "border-color: green wrong", "border-width: 1pt x", "box-sizing: other", "float: middle", "display: other",
+            "font: 12x serif", "width: revert; width: 40pt", "width: 7pt; width: 40pt !important",
+        ] {
+            for html in [
+                "<style>\(square) div { \(box); \(wrong) }</style><div></div>",
+                "<style>\(square) div { \(box) } div.a { \(wrong) }</style><div class=a></div>",
+                "<style>\(square)</style><div style='\(box); \(wrong)'></div>",
+                "<style>\(square) div { \(box) }</style><div style='\(wrong)'></div>",
+            ] {
+                let page = try page(write(html).pdf)
+                XCTAssertTrue(page.isColor(20, 20, 255, 0, 0) && page.isColor(2, 20, 0, 0, 255) && page.isColor(38, 38, 0, 0, 255)
+                    && page.isColor(42, 20, 255, 255, 255) && page.isColor(20, 42, 255, 255, 255), "the valid value stays before \(wrong): \(html)")
+            }
+        }
+
+        // What is valid still replaces what is before it, the keywords of every property as well.
+        let plain = try page(write("<style>\(square) div { \(box); width: 100pt; max-width: 5pt; max-width: initial; border: currentcolor 4pt solid }</style><div></div>").pdf)
+        XCTAssertTrue(plain.isColor(90, 20, 255, 0, 0) && plain.isColor(98, 20, 0, 0, 0), "later valid values win")
+        let cleared = try write("<style>\(square) div { \(box); background: url(x.png); background: none }</style><div></div>")
+        XCTAssertTrue(try page(cleared.pdf).isColor(20, 20, 255, 255, 255) && cleared.result.warnings.isEmpty, "a replaced value reports nothing")
+        let flex = try page(write("<style>\(square) div { display: flex; display: other } p { margin: 0; width: 40pt; height: 40pt; background: red }</style><div><p></p><p></p></div>").pdf)
+        XCTAssertTrue(flex.isColor(60, 20, 255, 0, 0) && flex.isColor(20, 60, 255, 255, 255), "an unknown display leaves flex")
+        let link = try page(write("<style>\(square) a { font: 40pt Helvetica; color: rde; text-decoration: wrong; font: wrong 2pt Courier }</style><a href=x>HHH</a>").pdf)
+        XCTAssertGreaterThan((0..<(60 * 100)).filter { link.isColor($0 % 100, $0 / 100, 0, 0, 238) }.count, 200, "a link with an invalid colour keeps its blue and its size")
+        let margin = try texts(write("<style>@page { size: 200pt 300pt; size: 5furlong; @top-center { content: 'A'; content: counter(page) } }</style><p>x</p>").pdf)
+        XCTAssertTrue(margin[0].contains("1"), "margin box content")
+    }
+
     func testDrawsTheBoxModel() throws {
         let box = try page(write("<style>\(Self.square) div { margin: 10pt; padding: 10pt; border: 5pt solid blue; background: red; height: 20pt }</style><div></div>").pdf)
 
@@ -216,6 +252,15 @@ final class CssChecks: XCTestCase {
         let below = try XCTUnwrap(firstY(picture, x: 100, from: 50, 255, 0, 0))
         XCTAssertTrue(picture.isColor(91, below + 5, 255, 0, 0) && picture.isColor(88, below + 5, 255, 255, 255), "block image centred")
         XCTAssertTrue(result.warnings.isEmpty, "no warnings")
+
+        // The same picture twice is written once; another one keeps its own colour.
+        func images(_ pdf: [UInt8]) -> Int { String(decoding: pdf, as: UTF8.self).components(separatedBy: "/Subtype /Image").count - 1 }
+        var pixels = [UInt8](repeating: 0, count: 4 * 4 * 4)
+        for i in 0..<16 { (pixels[i * 4 + 2], pixels[i * 4 + 3]) = (255, 255) }
+        let blue = Data(try PngEncoder.encode(width: 4, height: 4, rgba: pixels, alpha: false)).base64EncodedString()
+        let two = try write("<style>\(Self.square) img { display: block; width: 40pt }</style><img src='data:image/png;base64,\(png)'><p><img src='data:image/png;base64,\(blue)'>").pdf
+        XCTAssertTrue(try images(pdf) == 1 && images(two) == 2 && page(two).isColor(20, 20, 255, 0, 0) && page(two).isColor(20, 60, 0, 0, 255),
+            "one picture once, two pictures each in its colour: \(images(pdf)), \(images(two))")
         let (missing, missingResult) = try write("<img src='https://example.com/a.png' alt='Alt text'>")
         XCTAssertTrue(try texts(missing)[0].contains("Alt text") && missingResult.warnings.contains { $0.message.contains("data: URI") }, "remote image: alt text and a warning")
     }
@@ -584,10 +629,144 @@ final class CssChecks: XCTestCase {
                       "hostile wrapping input: \(Date().timeIntervalSince(start))")
     }
 
+    private static let gridColors = ["#f00", "#00f", "#0f0", "#ff0", "#0ff", "#f0f"]
+
+    private func gridItem(_ index: Int, _ style: String = "", _ content: String = "") -> String {
+        "<div style='height: 10pt; background: \(Self.gridColors[index]); \(style)'>\(content)</div>"
+    }
+
+    /// The colour at a place as the index of its item, -1 for white.
+    private func gridAt(_ page: Picture, _ x: Int, _ y: Int) -> Int {
+        Self.gridColors.firstIndex { color in
+            let parts = color.dropFirst().map { $0 == "f" ? 255 : 0 }
+            return page.isColor(x, y, parts[0], parts[1], parts[2])
+        } ?? -1
+    }
+
+    /// Phase 15: tracks, placement and alignment of grids, on a 200pt square page; the places are Chromium's.
+    func testLaysOutGrids() throws {
+        let item = { (index: Int, style: String) in self.gridItem(index, style) }
+        func items(_ count: Int) -> String { (0..<count).map { gridItem($0) }.joined() }
+        // Each case: the container, its items, and places with the item that shows there.
+        func check(_ name: String, _ container: String, _ items: String, _ places: (Int, Int, Int)...) throws {
+            let (pdf, result) = try write("<style>\(Self.square)</style><div style='display: grid; \(container)'>\(items)</div>")
+            let page = try page(pdf)
+            for (x, y, expected) in places { XCTAssertEqual(gridAt(page, x, y), expected, "grid, \(name): at \(x), \(y)") }
+            XCTAssertTrue(result.warnings.isEmpty, "grid, \(name): nothing to report")
+        }
+        let wide = { (width: Int) in "<p style='margin: 0; width: \(width)pt'></p>" }
+
+        try check("fixed and fr", "grid-template-columns: 40pt 1fr 3fr", items(4), (38, 5, 0), (42, 5, 1), (78, 5, 1), (82, 5, 2), (198, 5, 2), (38, 15, 3), (42, 15, -1))
+        try check("gaps", "grid-template-columns: repeat(2, 1fr); gap: 10pt 20pt", items(3), (88, 5, 0), (100, 5, -1), (112, 5, 1), (5, 15, -1), (5, 25, 2))
+        try check("percent and minmax", "grid-template-columns: 25% minmax(30pt, 60pt) minmax(0, 1fr)", items(3), (48, 5, 0), (52, 5, 1), (108, 5, 1), (112, 5, 2))
+        try check("auto-fill keeps empty tracks", "grid-template-columns: repeat(auto-fill, minmax(45pt, 1fr))", items(2), (48, 5, 0), (98, 5, 1), (102, 5, -1))
+        try check("auto-fit drops them", "grid-template-columns: repeat(auto-fit, minmax(45pt, 1fr))", items(2), (98, 5, 0), (102, 5, 1), (198, 5, 1))
+        try check("lines and spans", "grid-template-columns: repeat(4, 50pt)", item(0, "grid-column: 2 / span 2") + item(1, "grid-column: -2 / -1; grid-row: 2") + item(2, "") + item(3, "grid-column: 1 / -1"),
+                  (48, 5, -1), (52, 5, 0), (148, 5, 0), (152, 5, 2), (152, 15, 1), (5, 15, -1), (5, 25, 3), (198, 25, 3))
+        let spans = item(0, "grid-column: span 2") + item(1, "grid-column: span 2") + item(2, "")
+        try check("sparse", "grid-template-columns: repeat(3, 1fr)", spans, (190, 5, -1), (5, 15, 1), (190, 15, 2))
+        try check("dense", "grid-template-columns: repeat(3, 1fr); grid-auto-flow: dense", spans, (190, 5, 2), (5, 15, 1), (190, 15, -1))
+        try check("flow by columns", "grid-auto-flow: column; grid-template-rows: 20pt 20pt; grid-auto-columns: 30pt 40pt", items(4), (28, 5, 0), (28, 25, 1), (32, 5, 2), (68, 25, 3), (72, 5, -1))
+        try check("areas", "grid-template: \"a a\" 20pt \"b c\" 30pt / 50pt 1fr", item(0, "grid-area: c; height: auto") + item(1, "grid-area: a; height: auto") + item(2, "grid-area: b; height: auto"),
+                  (198, 18, 1), (48, 22, 2), (48, 48, 2), (52, 48, 0), (52, 52, -1))
+        try check("named lines", "grid-template-columns: [left] 50pt [middle] 50pt [right middle] 100pt", item(0, "grid-column: middle / right") + item(1, "grid-column: middle 2"), (48, 5, -1), (52, 5, 0), (98, 5, 0), (102, 5, 1))
+        try check("content sizes", "grid-template-columns: min-content auto 1fr", gridItem(0, "", wide(30)) + gridItem(1, "", wide(50)) + gridItem(2), (28, 5, 0), (32, 5, 1), (78, 5, 1), (82, 5, 2))
+        try check("a span over content tracks", "grid-template-columns: auto auto; justify-content: start", item(0, "grid-column: span 2; width: 100pt") + gridItem(1, "", wide(20)) + gridItem(2),
+                  (98, 5, 0), (58, 15, 1), (62, 15, 2), (98, 15, 2), (102, 15, -1))
+        try check("justify-content", "grid-template-columns: 40pt 40pt; justify-content: space-between", items(2), (38, 5, 0), (42, 5, -1), (158, 5, -1), (162, 5, 1))
+        try check("align-content", "height: 60pt; align-content: end", items(2), (5, 38, -1), (5, 42, 0), (5, 52, 1))
+        try check("items in their areas", "grid-template-columns: 100pt 100pt; grid-auto-rows: 40pt; place-items: center end", item(0, "width: 20pt") + item(1, "width: 20pt; place-self: end start"),
+                  (78, 20, -1), (82, 20, 0), (98, 12, -1), (98, 24, 0), (102, 28, -1), (102, 38, 1), (118, 38, 1), (122, 38, -1))
+        try check("auto margins and percentages", "grid-template-columns: 100pt 100pt; grid-auto-rows: 40pt", item(0, "margin: auto; width: 20pt") + item(1, "width: 50%; height: 50%"),
+                  (38, 20, -1), (50, 20, 0), (148, 18, 1), (152, 18, -1), (148, 22, -1))
+        try check("rows of fr", "height: 90pt; grid-template-rows: auto 1fr 2fr", item(0, "height: 30pt") + item(1, "height: auto") + item(2, "height: auto"), (5, 28, 0), (5, 32, 1), (5, 48, 1), (5, 52, 2), (5, 88, 2))
+        try check("order", "grid-template-columns: repeat(3, 1fr)", item(0, "order: 1") + item(1, "") + item(2, "order: -1"), (5, 5, 2), (100, 5, 1), (198, 5, 0))
+        try check("order beyond 32 bits is not valid", "grid-template-columns: repeat(2, 1fr)", item(0, "order: 2147483648") + item(1, ""), (5, 5, 0), (198, 5, 1))
+
+        // What fit-content() cannot take of a span goes to the other track, and a limit a span made is final.
+        let blocks = String(repeating: "<i style='display: inline-block; width: 50pt; height: 5pt'></i>", count: 2)
+        try check("a span over fit-content", "grid-template-columns: auto fit-content(20pt); justify-content: start", gridItem(0, "grid-column: span 2; line-height: 0", blocks) + gridItem(1) + gridItem(2),
+                  (98, 5, 0), (102, 5, -1), (73, 15, 1), (77, 15, 2), (98, 15, 2), (102, 15, -1))
+
+        // Text directly in the container is an item, read in the order of the document; inline-grid is as wide as its columns.
+        let text = try texts(write("<style>\(Self.square)</style><div style='display: grid; grid-template-columns: 1fr 1fr'>Alpha<span style='order: -1'>Beta</span></div>").pdf)[0]
+        XCTAssertTrue(text.contains("Alpha") && text.contains("Beta") && !text.trimmingCharacters(in: .whitespacesAndNewlines).contains("\n"), "text items of a grid: " + text)
+        let cells = items(2).replacingOccurrences(of: "div", with: "span")
+        let inline = try page(write("<style>\(Self.square)</style><div><span style='display: inline-grid; grid-template-columns: 30pt 20pt'>\(cells)</span></div>").pdf)
+        let line = try XCTUnwrap((0..<40).first { gridAt(inline, 5, $0) == 0 })
+        XCTAssertTrue(gridAt(inline, 32, line) == 1 && gridAt(inline, 48, line) == 1 && gridAt(inline, 52, line) == -1, "inline-grid")
+
+        // A declaration that is not valid leaves the one before it.
+        for invalid in ["50pt nonsense", "repeat(0, 1fr)", "minmax(1fr, 2pt)", "[a 50pt", "1fr / 1fr"] {
+            try check("not valid: " + invalid, "grid-template-columns: " + invalid, items(2), (5, 5, 0), (198, 5, 0), (5, 15, 1))
+        }
+    }
+
+    /// Phase 15: rows of a grid over page breaks, on a 200pt square page.
+    func testBreaksGridsAcrossPages() throws {
+        func grid(_ before: Int, _ container: String, _ items: String) throws -> [UInt8] {
+            try write("<style>\(Self.square) p { margin: 0; font: 8pt/10pt Helvetica }</style><div style='height: \(before)pt'></div><div style='display: grid; \(container)'>\(items)</div>").pdf
+        }
+        func at(_ pdf: [UInt8], _ number: Int, _ x: Int, _ y: Int) throws -> Int { gridAt(try page(pdf, number), x, y) }
+        let two = "grid-template-columns: 1fr 1fr"
+
+        // A row that fits on the next page moves there whole; the next one follows it.
+        let moved = try grid(170, two, gridItem(0, "height: 50pt") + gridItem(1, "height: auto") + gridItem(2))
+        XCTAssertTrue(try at(moved, 1, 5, 190) == -1 && at(moved, 2, 5, 48) == 0 && at(moved, 2, 150, 48) == 1 && at(moved, 2, 5, 55) == 2, "a row moves whole")
+
+        // A row higher than a page breaks inside its items and grows by what they move down; no line is lost.
+        let lines = (0..<45).map { "<p>line\($0).</p>" }.joined()
+        let broken = try grid(95, two, gridItem(0, "height: auto", lines) + gridItem(1, "height: auto") + gridItem(2))
+        let all = try texts(broken)
+        XCTAssertTrue((0..<45).allSatisfy { index in all.contains { $0.contains("line\(index).") } } && all.count == 3, "a row over three pages")
+        let last = try page(broken, 3)
+        XCTAssertTrue(try at(broken, 2, 150, 100) == 1 && (140..<200).contains { gridAt(last, 95, $0) == 2 }, "the item beside it and the next row")
+
+        // An item over several rows breaks where they do; a picture-like one takes its rows along.
+        let spanning = try grid(150, two, gridItem(0, "grid-row: span 2; height: auto") + gridItem(1, "height: 40pt") + gridItem(2, "height: 40pt"))
+        XCTAssertTrue(try at(spanning, 1, 5, 195) == 0 && at(spanning, 1, 150, 185) == 1 && at(spanning, 2, 150, 5) == 2 && at(spanning, 2, 5, 35) == 0 && at(spanning, 2, 5, 45) == -1, "an item over two rows breaks between them")
+        let kept = try grid(150, two, gridItem(0, "grid-row: span 2; height: 80pt; break-inside: avoid") + gridItem(1, "height: 40pt") + gridItem(2, "height: 40pt"))
+        XCTAssertTrue(try at(kept, 1, 5, 160) == -1 && at(kept, 2, 5, 78) == 0 && at(kept, 2, 150, 78) == 2, "break-inside: avoid over two rows")
+
+        // Forced breaks: of any item of a row, also the first.
+        let forced = try grid(20, two, gridItem(0) + gridItem(1) + gridItem(2) + gridItem(3, "break-before: page"))
+        XCTAssertTrue(try at(forced, 1, 5, 25) == 0 && at(forced, 1, 5, 35) == -1 && at(forced, 2, 5, 5) == 2 && at(forced, 2, 150, 5) == 3, "break-before in a row")
+        let first = try grid(20, two, gridItem(0) + gridItem(1, "break-before: page"))
+        XCTAssertTrue(try at(first, 1, 5, 25) == -1 && at(first, 2, 5, 5) == 0 && texts(first).count == 2, "break-before in the first row")
+        let after = try grid(20, "", gridItem(0, "break-after: page") + gridItem(1))
+        XCTAssertTrue(try at(after, 1, 5, 25) == 0 && at(after, 2, 5, 5) == 1, "break-after between rows")
+    }
+
+    func testResistsHostileGrids() throws {
+        let start = Date()
+        let many = (0..<20000).map { "<i style='grid-column: span \($0 % 7 + 1)'>x</i>" }.joined()
+        XCTAssertTrue(try texts(write("<div style='display: grid; grid-auto-flow: dense; grid-template-columns: repeat(20, auto)'>\(many)</div>").pdf)[0].contains("x"), "many items")
+        XCTAssertFalse(try texts(write("<div style='display: grid; grid-auto-flow: column; grid-auto-columns: 1fr'>" + String(repeating: "<i>x</i>", count: 20000) + "</div>").pdf).isEmpty, "many columns")
+        XCTAssertTrue(try texts(write(String(repeating: "<div style='display: grid; grid-template-columns: auto 1fr'>", count: 200) + "<div>deep</div>").pdf)[0].contains("deep"), "nested grids")
+        XCTAssertTrue(try texts(write(String(repeating: "<div style='display: grid'>", count: 100) + String(repeating: "<p>line</p>", count: 200)).pdf).count > 1, "nested grids over pages")
+
+        // Whether the document is laid out; a refused one ends with the error for it.
+        func lays(_ html: String) throws -> Bool {
+            do { return try !texts(write(html).pdf).isEmpty } catch RegletError.validation { return false }
+        }
+        for style in [
+            "grid-template-columns: repeat(999999999, 1e300fr)", "grid-template-columns: repeat(auto-fill, 0)", "grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 1e9pt",
+            "grid-auto-columns: 1e9%", "grid: \"\" / \"\"", "grid-template: \"a\" \"b\" \"]\" \"[\" / [ ", "grid-template-areas: \"a b\" \"b a\"",
+            "grid-template-columns: repeat(2, repeat(2, 1fr)) [", "grid: auto-flow dense /",
+        ] {
+            _ = try lays("<div style='display: grid; \(style)'><i style='grid-area: a'>x</i><i style='grid-row: -999999999 / 999999999; grid-column: span 0'>y</i><i style='grid-area: 1 / 2 / 3 / 4 / 5'>z</i></div>")
+        }
+
+        // Too many pages, and a hundred million cells, as a table of as many.
+        XCTAssertFalse(try lays("<div style='display: grid; grid-auto-rows: 1e9pt'><i style='grid-row: 9999'>x</i></div>"), "pages without end")
+        XCTAssertFalse(try lays("<div style='display: grid'><i style='grid-area: 1 / 1 / 9999 / 9999'>x</i></div>"), "cells without end")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 60, "hostile grids")
+    }
+
     func testReportsWhatItLeavesOut() throws {
-        let result = try write("<span style='display: grid'>a</span><div style='float: left'>f</div><span style='position: relative'>p</span><input>").result
+        let result = try write("<span style='display: grid; grid-template-columns: subgrid'>a</span><div style='float: left'>f</div><span style='position: relative'>p</span><input>").result
         let messages = result.warnings.map(\.message).joined(separator: "; ")
-        XCTAssertTrue(messages.contains("'grid'") && !messages.contains("float") && messages.contains("relatively positioned inline") && messages.contains("<input>"), messages)
+        XCTAssertTrue(messages.contains("subgrid") && !messages.contains("float") && messages.contains("relatively positioned inline") && messages.contains("<input>"), messages)
         XCTAssertEqual(result.warnings.count, Set(result.warnings).count, "each warning once")
     }
 

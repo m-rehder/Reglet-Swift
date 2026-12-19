@@ -26,6 +26,24 @@ final class SectionFormattingChecks: XCTestCase {
         XCTAssertNotNil(read.sections[0].evenFooter)
     }
 
+    /// The starting page number of the first section stands on its first paragraph, without a page break; the one of a later
+    /// section on its section break (as .NET).
+    func testWritesPageNumberStarts() throws {
+        let first = try Section(blocks: [Paragraph(TextRun(text: "Body"))], pageNumberStart: 5)
+        let second = try Section(blocks: [Paragraph(TextRun(text: "Next"))], pageNumberStart: 9)
+        var bytes: [UInt8] = []
+        let result = try OdtDocumentWriter.write(PortableDocument(DocumentMetadata(), sections: [first, second]), to: &bytes)
+        let content = String(decoding: try XCTUnwrap(try ZipReader(bytes).read("content.xml")), as: UTF8.self)
+        XCTAssertTrue(content.contains("<style:paragraph-properties style:page-number=\"5\""), content)
+        XCTAssertTrue(content.contains("fo:break-before=\"page\" style:page-number=\"9\""), content)
+        XCTAssertFalse(result.warnings.contains { $0.message.contains("starting page number") })
+
+        // Without a block that can carry it, it is reported.
+        var empty: [UInt8] = []
+        let lost = try OdtDocumentWriter.write(PortableDocument(DocumentMetadata(), sections: [Section(blocks: [PageBreak()], pageNumberStart: 5)]), to: &empty)
+        XCTAssertTrue(lost.warnings.contains { $0.message.contains("starting page number of the first section") })
+    }
+
     func testChangedBordersAreNotHiddenByPreservedStyles() throws {
         let original = try PortableDocumentBuilder().paragraph("Text").build()
         var bytes: [UInt8] = []

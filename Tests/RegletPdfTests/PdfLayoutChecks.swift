@@ -402,6 +402,82 @@ final class PdfLayoutChecks: XCTestCase {
         }
         XCTAssertEqual(try XCTUnwrap(position("ffff")), 166, accuracy: 0.01)
         XCTAssertEqual(try XCTUnwrap(position("gggg")), 10, accuracy: 0.01)
+
+        // As in Word, a line with a tab widens only the gaps after it, from the tab stop (36 pt from the margin) to the limit:
+        // "aa", a tab to 46, then six words of 18 pt and five gaps of 6 pt, 1.2 pt wider each.
+        let tabbed = try Section(
+            blocks: [Paragraph(inlines: [try TextRun(text: "aa\tbbb ccc ddd eee fff ggg hhh iii", fontFamily: "Courier New", fontSize: try Length(points: 10))], style: style)],
+            pageSize: try PageSize(width: try Length(points: 200), height: try Length(points: 200)),
+            margins: try PageMargins(try Length(points: 10)))
+        let tabbedContent = PdfStreams.decompress(try write(try PortableDocument(DocumentMetadata(), tabbed)))
+        func at(_ word: String) throws -> Double {
+            let regex = try NSRegularExpression(pattern: #"([0-9.]+) [0-9.]+ Td\n\("# + word + #"\) Tj"#)
+            let match = try XCTUnwrap(regex.firstMatch(in: tabbedContent, range: NSRange(tabbedContent.startIndex..., in: tabbedContent)))
+            return Double(tabbedContent[Range(match.range(at: 1), in: tabbedContent)!])!
+        }
+        XCTAssertEqual(try at("bbb"), 46, accuracy: 0.01)
+        XCTAssertEqual(try at("ggg") + 18, 190, accuracy: 0.01, "a justified line with a tab ends at the limit")
+        XCTAssertEqual(try at("hhh"), 10, accuracy: 0.01)
+    }
+
+    /// A decimal tab lines up the last "." or "," of the text after it, as .NET's `AlignsDecimalTab`; without one the text
+    /// ends at the stop.
+    func testAlignsDecimalTab() throws {
+        let style = try ParagraphStyle(tabStops: [try TabStop(position: try Length(points: 100), alignment: .decimal)])
+        let lines = try ["\t123.45", "\t1,5", "\t77"].map {
+            Paragraph(inlines: [try TextRun(text: $0, fontFamily: "Courier New", fontSize: try Length(points: 10))], style: style)
+        }
+        let section = try Section(
+            blocks: lines,
+            pageSize: try PageSize(width: try Length(points: 200), height: try Length(points: 200)),
+            margins: try PageMargins(try Length(points: 10)))
+        let content = PdfStreams.decompress(try write(try PortableDocument(DocumentMetadata(), section)))
+        func at(_ word: String) throws -> Double {
+            let regex = try NSRegularExpression(pattern: #"([0-9.]+) [0-9.]+ Td\n\("# + NSRegularExpression.escapedPattern(for: word) + #"\) Tj"#)
+            let match = try XCTUnwrap(regex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)), content)
+            return Double(content[Range(match.range(at: 1), in: content)!])!
+        }
+        // Courier: 6 pt a character at 10 pt; the stop stands at 110.
+        XCTAssertEqual(try at("123.45"), 110 - 18, accuracy: 0.01)
+        XCTAssertEqual(try at("1,5"), 110 - 6, accuracy: 0.01)
+        XCTAssertEqual(try at("77"), 110 - 12, accuracy: 0.01)
+    }
+
+    /// A word too wide for its line is split as .NET splits it: one piece at a time to the width of the line at that moment,
+    /// and a piece that wraps goes whole onto the next line. Here the first line (5 pt after a 25 pt indent) is narrower than
+    /// a letter: "a" stays there, and "bcdef" fits the 30 pt of the next line whole.
+    func testSplitsAWordWiderThanItsLine() throws {
+        let style = ParagraphStyle.default.with(firstLineIndent: try Length(points: 25))
+        let section = try Section(
+            blocks: [Paragraph(inlines: [try TextRun(text: "abcdef", fontFamily: "Courier New", fontSize: try Length(points: 10))], style: style)],
+            pageSize: try PageSize(width: try Length(points: 50), height: try Length(points: 200)),
+            margins: try PageMargins(try Length(points: 10)))
+        let content = PdfStreams.decompress(try write(try PortableDocument(DocumentMetadata(), section)))
+        let words = try NSRegularExpression(pattern: #"\(([a-z]+)\) Tj"#)
+            .matches(in: content, range: NSRange(content.startIndex..., in: content))
+            .map { String(content[Range($0.range(at: 1), in: content)!]) }
+        XCTAssertEqual(words, ["a", "bcdef"], content)
+    }
+
+    /// A bookmark is a target where it stands in its line (the top of that line's text), also alone in an empty paragraph,
+    /// as .NET places it; a character outside the BMP is two "?" in a standard font, one per UTF-16 unit as in .NET.
+    func testPlacesBookmarksInTheirLine() throws {
+        let style = ParagraphStyle.default
+        let run = try TextRun(text: "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj", fontFamily: "Courier New", fontSize: try Length(points: 10))
+        let section = try Section(
+            blocks: [Paragraph(inlines: [run, try Bookmark(name: "second"), try TextRun(text: "x", fontFamily: "Courier New", fontSize: try Length(points: 10))], style: style),
+                     Paragraph(inlines: [try Bookmark(name: "alone")]), Paragraph(TextRun(text: "\u{1F600}"))],
+            pageSize: try PageSize(width: try Length(points: 200), height: try Length(points: 200)),
+            margins: try PageMargins(try Length(points: 10)))
+        let pdf = String(decoding: try write(try PortableDocument(DocumentMetadata(), section)), as: UTF8.self)
+        let content = PdfStreams.decompress(try write(try PortableDocument(DocumentMetadata(), section)))
+        // "jjjjx" is on the second line; its target is that line's top, not the paragraph's.
+        let second = try NSRegularExpression(pattern: #"\(second\) \[\d+ 0 R /XYZ 0 ([\d.]+) 0 \]"#)
+        let match = try XCTUnwrap(second.firstMatch(in: pdf, range: NSRange(pdf.startIndex..., in: pdf)))
+        let y = try XCTUnwrap(Double(pdf[Range(match.range(at: 1), in: pdf)!]))
+        XCTAssertLessThan(y, 185, "below the first line")
+        XCTAssertTrue(pdf.contains("(alone) ["), "a bookmark in an empty paragraph is a target")
+        XCTAssertTrue(content.contains("(??) Tj"), content)
     }
 
     func testEmbedsImages() throws {

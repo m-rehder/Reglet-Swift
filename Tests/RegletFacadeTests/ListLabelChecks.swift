@@ -84,9 +84,28 @@ final class ListLabelChecks: XCTestCase {
 
         XCTAssertTrue(content.contains("style:num-format=\"01, 02, 03, ...\""), "zero-padded numbers")
 
-        // ODF has no legal numbering: the pattern stays, the article's number keeps its own format.
-        try sameLabels(read, "ODT", keepsLegal: false, keepsZero: true)
-        Self.requireInOrder(try text(read), ["ARTICLE I.", "Section I.01", "(a)", "ARTICLE II.", "Section II.01", "\u{27A2}"], "ODT read back")
+        // ODF has no legal numbering; LibreOffice's loext:is-legal keeps it (.NET 1ddba4f). A pattern that prefix, display
+        // levels and suffix keep gets no loext:num-list-format ("Section %1.%2").
+        let sectionLevel = try XCTUnwrap(content.range(of: "<text:list-level-style-number text:level=\"2\"[^>]*>", options: .regularExpression)
+            .map { String(content[$0]) })
+        XCTAssertTrue(sectionLevel.contains("loext:is-legal=\"true\"") && !sectionLevel.contains("num-list-format"), sectionLevel)
+        try sameLabels(read, "ODT", keepsLegal: true, keepsZero: true)
+        Self.requireInOrder(try text(read), Self.expected, "ODT read back")
+
+        // Other separators between the numbers, and a level that shows only its parent's number, need LibreOffice's
+        // loext:num-list-format ("%1%/%2%"); they came back as "1.1" and "%2)".
+        let slashes = try PortableDocument(
+            DocumentMetadata(),
+            sections: [Section(blocks: [ListBlock(numberingName: "Slash", items: [item("One", ListBlock(numberingName: "Slash", items: [item("Two")]))])])],
+            numbering: [NumberingDefinition(name: "Slash", levels: [NumberingLevel(label: "%1/"), NumberingLevel(label: "%1/%2"), NumberingLevel(label: "%2)")])])
+        var slashPackage: [UInt8] = []
+        try OdtDocumentWriter.write(slashes, to: &slashPackage)
+        XCTAssertTrue(try ListIndentChecks.entry(slashPackage, "content.xml").contains("loext:num-list-format=\"%1%/%2%\""), "the list format of %1/%2")
+        let slashRead = try OdtDocumentReader.read(slashPackage).document
+        let slashBack = try XCTUnwrap(slashRead.numbering.first { $0.name == "Slash" })
+        XCTAssertTrue([nil, "%1/"].contains(slashBack.levels[0].label) && slashBack.levels[1].label == "%1/%2" && slashBack.levels[2].label == "%2)",
+                      "\(slashBack.levels.prefix(3).map(\.label))")
+        Self.requireInOrder(try text(slashRead), ["1/", "One", "1/1", "Two"], "ODT read back with slashes")
     }
 
     func testReadsWordRtfLabels() throws {

@@ -41,6 +41,10 @@ public final class FormField: Block {
     public let fontSize: Length?
     /// The name a screen reader or tooltip shows (the PDF entry `TU`).
     public let toolTip: String?
+    /// The text a text or choice field shows while it is empty, such as Word's "[Phone]" or "Click here to enter text."
+    /// (DOCX `w:showingPlcHdr`, the HTML `placeholder`, drawn grey in the PDF). It is not a value. ODT and RTF form fields
+    /// have none. Nil for none.
+    public let placeholder: String?
 
     /// Creates a form field.
     /// - Parameters:
@@ -56,7 +60,7 @@ public final class FormField: Block {
         _ kind: FormFieldKind, name: String, width: Length? = nil, height: Length? = nil, options: [String]? = nil,
         value: String? = nil, isChecked: Bool = false, exportValue: String? = nil, multiline: Bool = false,
         maxLength: Int? = nil, readOnly: Bool = false, required: Bool = false, fontSize: Length? = nil,
-        toolTip: String? = nil
+        toolTip: String? = nil, placeholder: String? = nil
     ) throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RegletError.invalidArgument("A field name must not be empty.")
@@ -96,6 +100,7 @@ public final class FormField: Block {
         self.required = required
         self.fontSize = fontSize
         self.toolTip = toolTip
+        self.placeholder = placeholder
         super.init()
     }
 }

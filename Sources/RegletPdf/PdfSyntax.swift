@@ -438,15 +438,106 @@ package enum PdfTextString {
     /// A URI as 7-bit ASCII (ISO 32000-1, 12.6.4.7): non-ASCII characters are
     /// percent-encoded as UTF-8.
     static func toAsciiUri(_ target: String) -> String {
+        let target = canonicalUri(target)
         var result = ""
         for value in Array(target.utf8) {
-            if value > 32, value < 127 {
+            // .NET's Uri.AbsoluteUri escapes these too (as Reglet for Java).
+            if value > 32, value < 127, !"\"<>^`{|}".utf8.contains(value) {
                 result.append(Character(UnicodeScalar(value)))
             } else {
                 result += "%" + String(format: "%02X", value)
             }
         }
         return result
+    }
+
+    /// What .NET's Uri.AbsoluteUri makes of a hierarchical URI: scheme and host in lower case, an IDN host as punycode,
+    /// and "/" for an empty path; a mailto address gets its host in lower case.
+    static func canonicalUri(_ target: String) -> String {
+        if let separator = target.range(of: "://"),
+           let first = target.first, first.isASCII, first.isLetter,
+           target[..<separator.lowerBound].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "+.-".contains($0)) }) {
+            let scheme = target[..<separator.lowerBound].lowercased()
+            let afterScheme = target[separator.upperBound...]
+            let authorityEnd = afterScheme.firstIndex { "/?#".contains($0) } ?? afterScheme.endIndex
+            let authority = afterScheme[..<authorityEnd]
+            guard !authority.isEmpty else { return target }
+            var rest = String(afterScheme[authorityEnd...])
+            let at = authority.lastIndex(of: "@")
+            let user = at.map { String(authority[...$0]) } ?? ""
+            let hostPort = at.map { authority[authority.index(after: $0)...] } ?? authority
+            var hostEnd = hostPort.endIndex
+            if hostPort.hasPrefix("[") {
+                hostEnd = hostPort.firstIndex(of: "]").map { hostPort.index(after: $0) } ?? hostPort.endIndex
+            } else if let colon = hostPort.lastIndex(of: ":") {
+                hostEnd = colon
+            }
+            let host = hostPort[..<hostEnd].split(separator: ".", omittingEmptySubsequences: false)
+                .map { idnLabel(String($0)) }.joined(separator: ".")
+            if rest.isEmpty || rest.hasPrefix("?") || rest.hasPrefix("#") { rest = "/" + rest }
+            return scheme + "://" + user + host + hostPort[hostEnd...] + rest
+        }
+        if target.lowercased().hasPrefix("mailto:"), let at = target.firstIndex(of: "@"), target.lastIndex(of: "@") == at {
+            let query = target.firstIndex(of: "?") ?? target.endIndex
+            if at < query {
+                let start = target.index(target.startIndex, offsetBy: 7)
+                return "mailto:" + target[start..<at] + target[at..<query].lowercased() + target[query...]
+            }
+        }
+        return target
+    }
+
+    /// A host label in lower case, as punycode (RFC 3492) when it is not ASCII.
+    /// shortcut: lower case only, not the whole IDNA mapping; enough for the names documents link to.
+    static func idnLabel(_ label: String) -> String {
+        let lower = label.lowercased()
+        guard !lower.unicodeScalars.allSatisfy(\.isASCII) else { return lower }
+        let input = lower.unicodeScalars.map { Int($0.value) }
+        var output = input.filter { $0 < 0x80 }.map { Character(UnicodeScalar(UInt8($0))) }
+        let basic = output.count
+        var handled = basic
+        if basic > 0 { output.append("-") }
+        let (base, tMin, tMax, skew, damp) = (36, 1, 26, 38, 700)
+        func digit(_ value: Int) -> Character {
+            Character(UnicodeScalar(UInt8(value < 26 ? value + 97 : value + 22)))
+        }
+        func adapt(_ delta: Int, _ count: Int, _ first: Bool) -> Int {
+            var delta = first ? delta / damp : delta / 2
+            delta += delta / count
+            var k = 0
+            while delta > ((base - tMin) * tMax) / 2 {
+                delta /= base - tMin
+                k += base
+            }
+            return k + (base - tMin + 1) * delta / (delta + skew)
+        }
+        var (n, delta, bias) = (0x80, 0, 72)
+        while handled < input.count {
+            let m = input.filter { $0 >= n }.min()!
+            delta += (m - n) * (handled + 1)
+            n = m
+            for code in input {
+                if code < n { delta += 1 }
+                if code == n {
+                    var q = delta
+                    var k = base
+                    while true {
+                        let t = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias
+                        if q < t { break }
+                        output.append(digit(t + (q - t) % (base - t)))
+                        q = (q - t) / (base - t)
+                        k += base
+                    }
+                    output.append(digit(q))
+                    bias = adapt(delta, handled + 1, handled == basic)
+                    delta = 0
+                    handled += 1
+                }
+            }
+            delta += 1
+            n += 1
+        }
+        return "xn--" + String(output)
     }
 
     static func utf16BE(_ text: String) -> [UInt8] {

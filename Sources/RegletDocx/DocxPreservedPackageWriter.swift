@@ -36,7 +36,8 @@ enum DocxPreservedPackageWriter {
                 throw RegletError.write("The write operation was cancelled.")
             }
             let name = entry.name
-            if name.hasSuffix("/") || name.isEmpty || isSignature(name) { continue }
+            // (Word's [trash] folder holds the leftovers of deleted parts, which may hold removed content.)
+            if name.hasSuffix("/") || name.isEmpty || isSignature(name) || name.lowercased().hasPrefix("[trash]/") { continue }
             // ADR-0028: the VBA project travels only when the model carries it.
             let dropMacro = document.metadata.macroProject == nil
             if dropMacro, name.lowercased() == DocxConstants.vbaProjectPart.lowercased() { continue }

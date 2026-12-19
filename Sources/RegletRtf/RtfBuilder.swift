@@ -53,6 +53,8 @@ final class RtfBuilder {
     private var listLevel = 0
     private var inBody = true
     private var pendingBreak: String?
+    // Text boxes wait for the next paragraph, which anchors them as in Word.
+    private var pendingShapes: [(shape: DrawingShape, area: PositionedArea?)] = []
 
     // Where the last paragraph's \par ends, so a cell's last paragraph can end with \cell instead.
     private var lastParagraphEnd = -1
@@ -387,6 +389,23 @@ final class RtfBuilder {
             }
             try paragraph(.default, [try Field(instruction: tocCode, result: "")], compact: false, nil)
             try notice("a table of contents is written as a field without entries; Word fills it when the fields are updated.")
+        case let shape as DrawingShape where !(shape.content ?? []).isEmpty:
+            if shape.kind != .textBox { try notice("a shape with text is written as a text box.") }
+            pendingShapes.append((shape, nil))
+        case let area as PositionedArea:
+            // RTF has no groups: each text box of the area floats on its own at its place in the area.
+            try notice("a positioned area is written as separate text boxes.")
+            for item in area.items {
+                if !(item.content ?? []).isEmpty {
+                    pendingShapes.append((item, area))
+                } else {
+                    try report("a shape without text in a positioned area")
+                }
+            }
+        case let field as FormField where (field.kind == .text || field.kind == .dropDown) && !(field.value ?? "").isEmpty:
+            // RTF form fields are not written: the value a text or choice field shows stays as text, as in plain text.
+            try notice("a text or choice form field is written as the text of its value.")
+            try paragraph(.default, [TextRun(text: field.value!)], compact: spacing.isCompact(Self.probe), nil)
         case is PageBreak:
             try flushBreak()
             pendingBreak = "\\page"
@@ -409,7 +428,7 @@ final class RtfBuilder {
 
     /// A break the model holds as a block is written at the start of the next paragraph, as Word does.
     private func flushBreak() throws {
-        if pendingBreak != nil { try paragraph(Self.tight(.default), [], compact: true, nil) }
+        if pendingBreak != nil || !pendingShapes.isEmpty { try paragraph(Self.tight(.default), [], compact: true, nil) }
     }
 
     private func effectiveStyle(of paragraph: Paragraph) -> ParagraphStyle {
@@ -476,6 +495,11 @@ final class RtfBuilder {
         if let pending = pendingBreak {
             out += pending + " "
             pendingBreak = nil
+        }
+        if !pendingShapes.isEmpty {
+            let shapes = pendingShapes
+            pendingShapes.removeAll()
+            for (shape, area) in shapes { try self.shape(shape, area) }
         }
         // (before and after: the start and end of a field whose result runs over several paragraphs)
         if let before { out += before }
@@ -767,7 +791,76 @@ final class RtfBuilder {
         }
         // A break left at the end of the note has no paragraph after it in the note; it must not move into the text.
         (tableDepth, inBody, lastParagraphEnd, pendingBreak) = (depth, outer, last, nil)
+        if !pendingShapes.isEmpty {
+            try report("a text box at the end of a note")
+            pendingShapes.removeAll()
+        }
         out += "}"
+    }
+
+    // ---- text boxes ----
+
+    /// A text box as Word writes it: a shape group with its position, wrap, fill and outline, and its blocks in \shptxt.
+    /// The RTF reader reads it back as a floating text box.
+    private func shape(_ shape: DrawingShape, _ area: PositionedArea?) throws {
+        // An item of a positioned area is placed in the area, and the area by its own anchors and wrap.
+        let left = Self.twips(shape.offsetX ?? .zero) + (area.map { Self.twips($0.offsetX ?? .zero) } ?? 0)
+        let top = Self.twips(shape.offsetY ?? .zero) + (area.map { Self.twips($0.offsetY ?? .zero) } ?? 0)
+        let horizontal = area?.horizontalRelativeTo ?? shape.horizontalRelativeTo
+        let vertical = area?.verticalRelativeTo ?? shape.verticalRelativeTo
+        let shapeWrap = area.map { $0.wrap == .none ? .topAndBottom : $0.wrap } ?? shape.wrap
+        out += "{\\shp{\\*\\shpinst\\shpleft\(left)\\shptop\(top)"
+        out += "\\shpright\(left + Self.twips(shape.width))\\shpbottom\(top + Self.twips(shape.height))"
+        switch horizontal {
+        case .page: out += "\\shpbxpage"
+        case .margin: out += "\\shpbxmargin"
+        default: out += "\\shpbxcolumn"
+        }
+        switch vertical {
+        case .page: out += "\\shpbypage"
+        case .margin: out += "\\shpbymargin"
+        default: out += "\\shpbypara"
+        }
+        let wrap: Int
+        switch shapeWrap {
+        case .topAndBottom: wrap = 1
+        case .through: wrap = 4
+        case .behind, .inFront: wrap = 3
+        default: wrap = 2
+        }
+        out += "\\shpwr\(wrap)\\shpfblwtxt\(shapeWrap == .behind ? 1 : 0)"
+        let aligned = area.map { $0.horizontalAlignment != nil || $0.verticalAlignment != nil }
+            ?? (shape.horizontalAlignment != nil || shape.verticalAlignment != nil)
+        if aligned {
+            try notice("the alignment of a text box is written as its offset.")
+        }
+
+        // Colours are 0x00BBGGRR.
+        func bgr(_ color: Color) -> Int { Int(color.red) | (Int(color.green) << 8) | (Int(color.blue) << 16) }
+        func property(_ name: String, _ value: Int) { out += "{\\sp{\\sn \(name)}{\\sv \(value)}}" }
+        property("shapeType", 202)
+        property("fFilled", shape.fill == nil ? 0 : 1)
+        if let fill = shape.fill { property("fillColor", bgr(fill)) }
+        property("fLine", shape.outline == nil ? 0 : 1)
+        if let outline = shape.outline {
+            property("lineColor", bgr(outline))
+            property("lineWidth", Int((shape.outlineWidth.points * 12700).rounded(.toNearestOrEven)))
+        }
+        if let insets = shape.textInsets {
+            for (name, inset) in [("dxTextLeft", insets.left), ("dyTextTop", insets.top), ("dxTextRight", insets.right), ("dyTextBottom", insets.bottom)] {
+                property(name, Int((inset.points * 12700).rounded(.toNearestOrEven)))
+            }
+        }
+        if shape.growsWithText { property("fFitShapeToText", 1) }
+        out += "{\\shptxt "
+
+        // The box's paragraphs are not in the table or list around its anchor; a list in it starts at the top level.
+        let (depth, outer, last, pending, level) = (tableDepth, inBody, lastParagraphEnd, pendingBreak, listLevel)
+        (tableDepth, pendingBreak, listLevel) = (0, nil, 0)
+        try blocks(shape.content ?? [], shape.width.points)
+        try flushBreak()
+        (tableDepth, inBody, lastParagraphEnd, pendingBreak, listLevel) = (depth, outer, last, pending, level)
+        out += "}}}"
     }
 
     private func noteParagraph(_ style: ParagraphStyle, _ inlines: [Inline]) throws {

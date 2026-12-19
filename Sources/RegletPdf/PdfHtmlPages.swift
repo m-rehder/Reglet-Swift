@@ -133,7 +133,7 @@ extension PdfDocumentReader {
             + ".\(p)page{position:relative;overflow:hidden;background:#fff;margin:0 auto 12pt}"
             + ".\(p)page>svg{display:block;width:100%;height:100%}"
             + ".\(p)page text{white-space:pre}"
-        painter.writeStyles(&html)
+        try painter.writeStyles(&html)
         html += "</style>\n<svg width=\"0\" height=\"0\" style=\"position:absolute\" aria-hidden=\"true\"><defs>"
         html += painter.definitions
         html += "</defs></svg>\n" + body + "</div>\n"
@@ -244,16 +244,17 @@ private final class HtmlPagePainter {
     /// The font file to embed: reduced to the glyphs of the characters the page text writes with it (with the browser's
     /// cmap kept for them), as in the PDF; the whole file when the license forbids subsetting or the reduction is not
     /// possible. The glyphs come from the characters, not from the PDF's glyph ids, since the browser lays out the text.
-    private static func embedded(_ face: FontFace, _ written: Set<Int>?) -> [UInt8] {
-        guard face.allowsSubsetting, let written else { return face.fileData }
-        let glyphs = Set(written.map { face.font.glyphId($0) }.filter { $0 != 0 })
-        return TrueTypeSubsetter.trySubset(face.font, glyphs) ?? face.fileData
+    private static func embedded(_ face: FontFace, _ written: Set<Int>?) throws -> [UInt8] {
+        guard face.allowsSubsetting, let written else { return try face.rawData }
+        let font = try face.font
+        let glyphs = Set(written.map { font.glyphId($0) }.filter { $0 != 0 })
+        return TrueTypeSubsetter.trySubset(font, glyphs) ?? font.rawData
     }
 
-    func writeStyles(_ output: inout String) {
+    func writeStyles(_ output: inout String) throws {
         for name in faceOrder {
             guard let entry = faces[name] else { continue }
-            output += "@font-face{font-family:\"\(entry.family)\";src:url(data:font/ttf;base64,"
+            output += try "@font-face{font-family:\"\(entry.family)\";src:url(data:font/ttf;base64,"
                 + Data(Self.embedded(entry.face, written[name])).base64EncodedString() + ") format(\"truetype\")}"
         }
         for style in textClassOrder {

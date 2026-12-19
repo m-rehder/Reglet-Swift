@@ -495,8 +495,8 @@ final class RasterFont {
         for candidate in candidates where !candidate.isEmpty {
             if let match = cache.fonts.match(candidate, bold: bold, italic: italic), let program = cache.standIn(match.face) {
                 substitute = program
-                substituteFont = match.face.font
-                substituteData = match.face.canEmbed ? match.face.data : nil
+                substituteFont = try match.face.font
+                substituteData = match.face.canEmbed ? try match.face.rawData : nil
                 syntheticItalic = match.syntheticItalic
                 return
             }
@@ -543,7 +543,7 @@ final class FontCache {
     func standIn(_ face: FontFace) -> TrueTypeProgram? {
         let key = ObjectIdentifier(face)
         if let known = standIns[key] { return known }
-        let program = (try? TrueTypeProgram.load(face.data)) as? TrueTypeProgram
+        let program = (try? TrueTypeProgram.load(face.rawData)) as? TrueTypeProgram
         standIns[key] = .some(program)
         return program
     }

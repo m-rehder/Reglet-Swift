@@ -81,10 +81,10 @@ public enum TextDocumentWriter {
                 for block in list {
                     switch block {
                     case let paragraph as Paragraph:
-                        text += prefix + (try inlines(paragraph.inlines, report)) + "\n"
+                        text += prefix + (try inlines(paragraph.inlines, report, document.metadata.variables)) + "\n"
                         prefix = continuation(prefix)
                     case let heading as Heading:
-                        text += prefix + (try inlines(heading.inlines, report)) + "\n"
+                        text += prefix + (try inlines(heading.inlines, report, document.metadata.variables)) + "\n"
                         prefix = continuation(prefix)
                     case let list as ListBlock:
                         // Inside an item a list takes the item's indentation; at the top its nesting level gives it.
@@ -166,13 +166,17 @@ public enum TextDocumentWriter {
         text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
-    private static func inlines(_ list: [Inline], _ report: (String) throws -> Void) throws -> String {
+    private static func inlines(_ list: [Inline], _ report: (String) throws -> Void, _ variables: [String: String]?) throws -> String {
         var text = ""
         for inline in list {
             switch inline {
             case let run as TextRun: text += run.text.replacingOccurrences(of: "\r\n", with: "\n")
-            case let link as Hyperlink: text += try inlines(link.inlines, report)
+            case let link as Hyperlink: text += try inlines(link.inlines, report, variables)
             case let field as Field where field.result != nil: text += lineFeeds(field.result ?? "")
+            // The page number the source shows (the plain text has no pages of its own).
+            case let reference as PageRefField where reference.result != nil: text += reference.result ?? ""
+            // The value the field shows, as the PDF writer resolves it.
+            case let variable as DocVariableField where variables?[variable.name] != nil: text += lineFeeds(variables?[variable.name] ?? "")
             case is AlignmentTab: text += "\t"
             case is Bookmark, is BookmarkEnd: break
             case is InlineImage: try report("an image")

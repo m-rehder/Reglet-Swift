@@ -35,6 +35,12 @@ final class OdtSignatureChecks: XCTestCase {
         XCTAssertTrue(info.signedParts.contains("content.xml") && info.signedParts.contains("mimetype"), "\(info.signedParts)")
         XCTAssertTrue(try OdtDocumentReader.read(package).document.sections.first?.blocks.isEmpty == false)
         XCTAssertTrue(try OdtSignatureReader.read(OdtDocumentWriterFixture.unsigned()).isEmpty)
+
+        // LibreOffice verifies the signature element rebuilt without the declarations of the root: a prefix declared there
+        // (dsig:version) changed the canonical SignedInfo, and LibreOffice reported the signature as invalid (.NET fca217b).
+        let file = String(decoding: try XCTUnwrap(try ZipReader(package).read("META-INF/documentsignatures.xml")), as: UTF8.self)
+        let rootTag = try XCTUnwrap(file.range(of: "<document-signatures[^>]*>", options: .regularExpression).map { String(file[$0]) })
+        XCTAssertEqual(rootTag, "<document-signatures xmlns=\"urn:oasis:names:tc:opendocument:xmlns:digitalsignature:1.0\">")
     }
 
     func testDetectsChangedPart() throws {

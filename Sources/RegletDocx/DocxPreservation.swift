@@ -303,8 +303,12 @@ enum DocxPreservation {
                 anchorIndex = 0
             }
         }
+        // After the last w:num (or the abstract definitions): Word's w:numIdMacAtCleanup must stay the last child.
+        var numIndex = merged.elements(w, "num").last.flatMap { childIndex(merged, $0) } ?? anchorIndex
         for num in generated.elements(w, "num") {
-            merged.appendChild(num)
+            let index = (numIndex ?? -1) + 1
+            merged.insertChild(num, at: index)
+            numIndex = index
         }
 
         try package.addBinaryPart(DocxConstants.numberingPart, try TemplatePackage.saveXml(merged))
@@ -379,6 +383,9 @@ enum DocxPreservation {
             if name.isEmpty || name.hasSuffix("/") || package.hasWritten(name) || package.isReserved(name) {
                 continue
             }
+            // Word's [trash] folder holds the leftovers of deleted parts: no content type, nothing points to them, and
+            // they may hold removed content.
+            if name.lowercased().hasPrefix("[trash]/") { continue }
             // Headers, notes, media and charts come from the model; a source copy nothing points to any more
             // would keep removed content in the package (ADR-0036).
             if let owner = modelPartOwner(name), !reachable.contains(owner.lowercased()) { continue }

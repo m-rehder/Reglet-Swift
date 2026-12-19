@@ -52,7 +52,13 @@ public struct DocxSignatureReadOptions: Sendable {
     public static let `default` = DocxSignatureReadOptions()
     /// The trusted root certificates. Without them only the signature is checked.
     public var trustedRoots: [X509Certificate] = []
-    public init(trustedRoots: [X509Certificate] = []) { self.trustedRoots = trustedRoots }
+    /// The password of an encrypted DOCX (as Word writes it, Agile Encryption): its signatures are read from the
+    /// decrypted package. Nil for a package that is not encrypted; an encrypted one without it is refused.
+    public var password: String?
+    public init(trustedRoots: [X509Certificate] = [], password: String? = nil) {
+        self.trustedRoots = trustedRoots
+        self.password = password
+    }
 }
 
 enum DocxSignatureWriter {
@@ -216,6 +222,14 @@ public enum DocxSignatureReader {
         _ package: [UInt8], options: DocxSignatureReadOptions = .default
     ) throws -> [DocxSignatureInfo] {
         try ReaderGuard.run("DOCX signature") {
+            var package = package
+            // An encrypted DOCX is a compound file; its signatures are in the package inside it.
+            if DocxAgileEncryption.isEncrypted(package) {
+                guard let password = options.password, !password.isEmpty else {
+                    throw RegletError.validation("The DOCX is encrypted; a password is required.")
+                }
+                package = try DocxAgileEncryption.decrypt(package, password: password)
+            }
             let zip = try ZipReader(package)
             var total = 0
             for entry in zip.allEntries {

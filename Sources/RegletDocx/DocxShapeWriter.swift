@@ -95,6 +95,21 @@ enum DocxShapeWriter {
                 writer.attribute("", "val", "", shape.dash == .dash ? "dash" : "sysDot")
                 writer.endElement()
             }
+            // After the dash, as CT_LineProperties orders them.
+            if shape.kind == .line || shape.kind == .freeform {
+                let ends = [("headEnd", shape.startArrow, shape.startArrowWidth, shape.startArrowLength),
+                            ("tailEnd", shape.endArrow, shape.endArrowWidth, shape.endArrowLength)]
+                for (name, arrow, width, length) in ends where arrow != .none {
+                    writer.startElement("a", name, a)
+                    let types: [ShapeArrow: String] = [.triangle: "triangle", .stealth: "stealth", .diamond: "diamond", .oval: "oval", .open: "arrow"]
+                    writer.attribute("", "type", "", types[arrow]!)
+                    // Medium is Word's default and left out (CT_LineEndProperties: type, w, len).
+                    for (attribute, size) in [("w", width), ("len", length)] where size != .medium {
+                        writer.attribute("", attribute, "", size == .small ? "sm" : "lg")
+                    }
+                    writer.endElement()
+                }
+            }
         } else {
             writer.startElement("a", "noFill", a)
             writer.endElement()
@@ -102,6 +117,9 @@ enum DocxShapeWriter {
         writer.endElement()
         writer.endElement()
 
+        if shape.kind != .textBox, shape.content != nil, shape.hasLabelPlacement {
+            try context.handler.report("DOCX: the alignment and offset of the label of a line are not written; Word draws no text on a line.")
+        }
         if let content = shape.content {
             writer.startElement("wps", "txbx", wps)
             writer.startElement("w", "txbxContent", DocxConstants.wordprocessingML)
@@ -119,11 +137,22 @@ enum DocxShapeWriter {
         }
 
         writer.startElement("wps", "bodyPr", wps)
-        if insetScale < 1 {
+        if shape.kind == .textBox, let insets = shape.textInsets {
+            // The shape's own insets, shrunk with a shrunk diagram (an area's shapes keep theirs).
+            let scale = insetScale > 0 && insetScale < 1 ? insetScale : 1
+            for (name, inset) in [("lIns", insets.left), ("tIns", insets.top), ("rIns", insets.right), ("bIns", insets.bottom)] {
+                writer.attribute("", name, "", String(DocxXml.emu(inset.points * scale)))
+            }
+        } else if insetScale < 1 {
             // A shrunk diagram shrinks the text margins too (Word's defaults: 0.1 in left and right, 0.05 in top and bottom).
             for (name, emu) in [("lIns", 91440.0), ("tIns", 45720.0), ("rIns", 91440.0), ("bIns", 45720.0)] {
                 writer.attribute("", name, "", String(Int64((emu * insetScale).rounded(.toNearestOrAwayFromZero))))
             }
+        }
+        if shape.kind == .textBox && shape.growsWithText {
+            // The box grows with its text; its extent is the least height.
+            writer.startElement("a", "spAutoFit", a)
+            writer.endElement()
         }
         writer.endElement()
         writer.endElement()

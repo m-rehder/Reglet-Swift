@@ -81,10 +81,22 @@ enum OdtPackageBuilder {
         let fieldMessages = Set(BookmarkScan.collect(document).fields.filter { OdtFields.map($0.instruction) == nil }
             .map { "ODT: the field '\($0.instruction)' is written as text; ODF has no element for it." })
         for message in fieldMessages.sorted() { try handler.report(message) }
+        // A marker has one width and keeps its proportions: an arrowhead longer or shorter than wide loses that.
+        if OdtShapes.enumerate(document).contains(where: { item in
+            let shape = item.0
+            return shape.outline != nil && (shape.kind == .line || shape.kind == .freeform)
+                && ((shape.startArrow != .none && shape.startArrowLength != shape.startArrowWidth)
+                    || (shape.endArrow != .none && shape.endArrowLength != shape.endArrowWidth))
+        }) {
+            try handler.report("ODT: the length of an arrowhead is written as its width; a LibreOffice marker keeps its proportions.")
+        }
         if TableScan.enumerate(document).contains(where: { ($0.cornerRadius?.points ?? 0) > 0 }) {
             try handler.report("ODT: rounded table corners are not supported; the table is written with square corners.")
         }
         try TableScan.reportEmptyTables(document, handler, "ODT")
+        if OdtForms.collect(document).contains(where: { $0.field.placeholder != nil }) {
+            try handler.report("ODT: the placeholder of a form field is not written; ODF form fields have none.")
+        }
         if TableScan.enumerate(document).contains(where: TableLayout.usesAutoFit) {
             try handler.report("ODT: column widths by content (AutoFit) are not supported; the columns are written equally wide.")
         }
@@ -122,9 +134,12 @@ enum OdtPackageBuilder {
                     try handler.report("ODT: form fields in the \(label) are not written.")
                 }
             }
-            if section.pageNumberStart != nil {
-                sectionMessages.insert("ODT: the starting page number is not rendered.")
-            }
+        }
+
+        // A page-number start in the first section needs a block that can carry the master page (a paragraph or table
+        // style). Later sections carry it on their section break.
+        if document.sections.first?.pageNumberStart != nil, !OdtBreakPlan.create(document).isPageNumberStartApplied(1) {
+            sectionMessages.insert("ODT: the starting page number of the first section is not rendered because it has no block that can carry it.")
         }
 
         for message in sectionMessages.sorted() {
@@ -139,6 +154,12 @@ enum OdtPackageBuilder {
         }
         for message in noteMessages.sorted() {
             try handler.report(message)
+        }
+
+        // OF-C03: a link or a page reference whose bookmark is missing or sits in a band is written, but the jump leads
+        // nowhere; Word and LibreOffice show an error for it.
+        for reference in ReferenceScan.find(document) {
+            try handler.report("ODT: \(reference.message)")
         }
     }
 }

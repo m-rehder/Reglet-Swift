@@ -51,6 +51,14 @@ enum PdfDocumentBuilder {
         }
         try options.signature?.validate()
 
+        // OF-C03: an internal link whose bookmark is absent or sits in a header/footer is drawn without a working
+        // destination; the reader of the PDF cannot jump, so say so. A page reference is reported by the layout, which knows
+        // the pages of the bookmarks.
+        for reference in ReferenceScan.find(document, bandBookmarksAreTargets: true)
+        where reference.kind == .link || reference.kind == .fieldReference {
+            try handler.report("PDF: \(reference.message)")
+        }
+
         // The table of contents, the total page count (NUMPAGES) and page
         // references (PAGEREF) need numbers that only a layout pass knows; the
         // iteration stabilises the layout.
@@ -225,7 +233,7 @@ enum PdfDocumentBuilder {
         // warnings are collected here and reported once each.
         let pageHandler = UnsupportedFeatureHandler(handler.behavior)
 
-        let images = PdfImageManager(file, resources, options.limits, pdfA: options.pdfA != .none)
+        let images = PdfImageManager(file, resources, options.limits, handler: handler, pdfA: options.pdfA != .none)
         var pictureExtGState: String?
         var pictureImage: ImageBlock?
         var pictureHandle: PdfImageHandle?
@@ -265,7 +273,8 @@ enum PdfDocumentBuilder {
         renderer.forms = forms
 
         let fields = PdfFieldContext(
-            document.metadata, pass.bookmarkPages, pass.collectBookmarks ? [:] : nil)
+            document.metadata, pass.bookmarkPages, pass.collectBookmarks ? [:] : nil,
+            bandBookmarks: ReferenceScan.bandOnlyBookmarks(document))
         fields.context.bookmarks = BookmarkScan.collect(document).texts
         fields.lists = FigureIndexScan.hasListBlock(document) ? PdfListMarks.collect(document) : nil
         let headings = HeadingScan.collect(document, maxLevel: 6)

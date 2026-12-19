@@ -51,6 +51,7 @@ final class DrawingShapeChecks: XCTestCase {
         XCTAssertThrowsError(try DrawingShape(
             .freeform, width: pt(10), height: pt(10), path: [ShapePathStep(.lineTo, x: pt(1), y: pt(1))]))
         XCTAssertThrowsError(try DrawingShape(.rectangle, width: pt(10), height: pt(10), outlineWidth: pt(0)))
+        XCTAssertThrowsError(try DrawingShape(.ellipse, width: pt(10), height: pt(10), content: [Paragraph(inlines: [TextRun(text: "No label")])]))
     }
 
     func testWritesAndReadsDocx() throws {
@@ -212,6 +213,180 @@ final class DrawingShapeChecks: XCTestCase {
         let text = try PdfDocumentReader.readPageTexts(output).joined(separator: "\n")
         XCTAssertTrue(text.contains("In the header"), text)
         XCTAssertTrue(text.contains("Inline box text") && text.contains("Body text"), text)
+    }
+
+    /// Arrowheads of lines and open paths: DOCX (a:headEnd, a:tailEnd), ODT (markers) and the PDF (.NET 8f4784a).
+    func testKeepsArrowheads() throws {
+        let path = [ShapePathStep(.moveTo, x: try pt(0), y: try pt(50)), ShapePathStep(.lineTo, x: try pt(100), y: try pt(0))]
+        func shapes(_ arrows: Bool) throws -> [Block] {
+            [try DrawingShape(.line, width: pt(100), height: pt(50), outline: .black,
+                              startArrow: arrows ? .oval : .none, endArrow: arrows ? .triangle : .none),
+             try DrawingShape(.freeform, width: pt(100), height: pt(50), path: path, outline: .black,
+                              startArrow: arrows ? .open : .none, endArrow: arrows ? .stealth : .none),
+             try DrawingShape(.line, width: pt(80), height: pt(0), outline: .black, outlineWidth: pt(3), endArrow: arrows ? .diamond : .none),
+             Paragraph(inlines: [TextRun(text: "After")])]
+        }
+        let document = try PortableDocument(DocumentMetadata(), Section(blocks: try shapes(true)))
+        func arrows(_ read: PortableDocument) -> [[ShapeArrow]] {
+            read.sections[0].blocks.compactMap { $0 as? DrawingShape }.map { [$0.startArrow, $0.endArrow] }
+        }
+        let expected: [[ShapeArrow]] = [[.oval, .triangle], [.open, .stealth], [.none, .diamond]]
+
+        var docx: [UInt8] = []
+        _ = try DocxDocumentWriter.write(document, to: &docx)
+        let body = try part(docx, "word/document.xml")
+        XCTAssertTrue(body.contains("<a:headEnd type=\"oval\"") && body.contains("<a:tailEnd type=\"triangle\""), body)
+        XCTAssertEqual(arrows(try DocxDocumentReader.read(docx).document), expected)
+        // A line flipped horizontally runs from its right end: its head is at the model's end.
+        let flipped = try rewrite(docx, "word/document.xml", Array(body.replacingOccurrences(of: "<a:xfrm>", with: "<a:xfrm flipH=\"1\" flipV=\"1\">").utf8))
+        XCTAssertEqual(arrows(try DocxDocumentReader.read(flipped).document).first, [.triangle, .oval])
+
+        var odt: [UInt8] = []
+        _ = try OdtDocumentWriter.write(document, to: &odt)
+        XCTAssertTrue(try part(odt, "styles.xml").contains("draw:name=\"Arrow\""))
+        let content = try part(odt, "content.xml")
+        XCTAssertTrue(content.contains("draw:marker-end=\"Arrow\""), content)
+        XCTAssertEqual(arrows(try OdtDocumentReader.read(odt).document), expected)
+        let regex = try NSRegularExpression(pattern: #"svg:x1="([^"]*)" svg:y1="([^"]*)" svg:x2="([^"]*)" svg:y2="([^"]*)""#)
+        let reversed = regex.stringByReplacingMatches(in: content, range: NSRange(content.startIndex..., in: content),
+                                                      withTemplate: #"svg:x1="$3" svg:y1="$4" svg:x2="$1" svg:y2="$2""#)
+        XCTAssertEqual(arrows(try OdtDocumentReader.read(try rewrite(odt, "content.xml", Array(reversed.utf8))).document).first, [.triangle, .oval])
+
+        func pdf(_ blocks: [Block]) throws -> String {
+            var output: [UInt8] = []
+            _ = try PdfDocumentWriter.write(try PortableDocument(DocumentMetadata(), Section(blocks: blocks)), to: &output)
+            return PdfStreams.decompress(output)
+        }
+        let (with, without) = (try pdf(try shapes(true)), try pdf(try shapes(false)))
+        // Filled heads (oval, triangle, stealth, diamond) and the open one stroked.
+        func count(_ text: String, _ op: String) -> Int { text.split(separator: "\n").filter { $0 == op || $0.hasSuffix(" " + op) }.count }
+        XCTAssertEqual(count(with, "f") - count(without, "f"), 4, with)
+        XCTAssertEqual(count(with, "S") - count(without, "S"), 1, with)
+    }
+
+    /// Arrowhead sizes (Word's w and len), the line cut back under a filled head in the PDF, and the arrows of a VML line
+    /// (.NET f5e6f60).
+    func testKeepsArrowSizes() throws {
+        let sized = try DrawingShape(
+            .line, width: pt(100), height: pt(0), outline: .black, outlineWidth: pt(2),
+            startArrow: .triangle, endArrow: .stealth,
+            startArrowWidth: .large, startArrowLength: .small, endArrowWidth: .small, endArrowLength: .small)
+        let document = try PortableDocument(DocumentMetadata(), Section(blocks: [sized]))
+        func sizes(_ shape: DrawingShape) -> String {
+            "\(shape.startArrowWidth)/\(shape.startArrowLength) \(shape.endArrowWidth)/\(shape.endArrowLength)"
+        }
+
+        var docx: [UInt8] = []
+        _ = try DocxDocumentWriter.write(document, to: &docx)
+        let body = try part(docx, "word/document.xml")
+        XCTAssertTrue(body.contains("<a:headEnd type=\"triangle\" w=\"lg\" len=\"sm\""), body)
+        let fromDocx = try XCTUnwrap(try DocxDocumentReader.read(docx).document.sections[0].blocks.first as? DrawingShape)
+        XCTAssertEqual(sizes(fromDocx), "large/small small/small")
+
+        // ODT has the width of a marker only; the length follows it, and a length of its own is reported.
+        var odt: [UInt8] = []
+        let odtResult = try OdtDocumentWriter.write(document, to: &odt)
+        XCTAssertTrue(odtResult.warnings.contains { $0.message.contains("length of an arrowhead") })
+        let fromOdt = try XCTUnwrap(try OdtDocumentReader.read(odt).document.sections[0].blocks.first as? DrawingShape)
+        XCTAssertEqual(sizes(fromOdt), "large/large small/small")
+
+        // In the PDF a filled head covers the end of the line: the line stops short of the tips. Both heads are small along
+        // the line, 2 x 2 pt; a triangle cuts 0.8 of it, a stealth 0.5.
+        var pdf: [UInt8] = []
+        _ = try PdfDocumentWriter.write(document, to: &pdf)
+        let stream = PdfStreams.decompress(pdf)
+        let match = try XCTUnwrap(try NSRegularExpression(pattern: #"([\d.]+) ([\d.]+) m\n([\d.]+) ([\d.]+) l\nS"#)
+            .firstMatch(in: stream, range: NSRange(stream.startIndex..., in: stream)))
+        let x1 = try XCTUnwrap(Double(stream[Range(match.range(at: 1), in: stream)!]))
+        let x2 = try XCTUnwrap(Double(stream[Range(match.range(at: 3), in: stream)!]))
+        XCTAssertEqual(x1, 72 + 0.8 * 4, accuracy: 0.05, stream)
+        XCTAssertEqual(x2, 172 - 0.5 * 4, accuracy: 0.05, stream)
+
+        // A VML line (Word 2007 and older): its ends, outline and arrows, drawn backwards so that its ends swap.
+        var plain: [UInt8] = []
+        _ = try DocxDocumentWriter.write(try PortableDocument(DocumentMetadata(), Section(blocks: [Paragraph(inlines: [TextRun(text: "VMLLINE")])])), to: &plain)
+        let xml = try part(plain, "word/document.xml")
+        let replaced = try NSRegularExpression(pattern: #"<w:r>(?:(?!<w:r>).)*?VMLLINE</w:t></w:r>"#)
+            .stringByReplacingMatches(in: xml, range: NSRange(xml.startIndex..., in: xml), withTemplate:
+                "<w:r><w:pict><v:line xmlns:v=\"urn:schemas-microsoft-com:vml\" from=\"120pt,10pt\" to=\"20pt,10pt\" strokecolor=\"#FF0000\" strokeweight=\"1.5pt\">"
+                + "<v:stroke dashstyle=\"dash\" startarrow=\"block\" startarrowwidth=\"wide\" endarrow=\"oval\" endarrowlength=\"short\"/></v:line></w:pict></w:r>")
+        let vml = try DocxDocumentReader.read(try rewrite(plain, "word/document.xml", Array(replaced.utf8)))
+        let line = try XCTUnwrap(vml.document.sections[0].blocks.compactMap { $0 as? DrawingShape }.first, "\(vml.warnings)")
+        XCTAssertEqual(line.kind, .line)
+        XCTAssertEqual(line.dash, .dash)
+        XCTAssertEqual([line.startArrow, line.endArrow], [.oval, .triangle])
+        XCTAssertEqual(line.endArrowWidth, .large)
+        XCTAssertEqual(line.startArrowLength, .small)
+        XCTAssertEqual(line.width.points, 100)
+        XCTAssertEqual(line.height.points, 0)
+        XCTAssertEqual(line.outline, try Color(hex: "#FF0000"))
+        XCTAssertEqual(line.outlineWidth.points, 1.5)
+    }
+
+    /// The label of a line or an open path (the text of an ODT connector), its alignment and offset: DOCX, ODT and the PDF.
+    func testKeepsLabels() throws {
+        let bent = try DrawingShape(.freeform, width: pt(60), height: pt(30), content: [Paragraph(inlines: [TextRun(text: "No")])], path: [
+            ShapePathStep(.moveTo, x: pt(0), y: pt(0)), ShapePathStep(.lineTo, x: pt(60), y: pt(0)), ShapePathStep(.lineTo, x: pt(60), y: pt(30)),
+        ], outline: .black)
+        let blocks: [Block] = [
+            try DrawingShape(.line, width: pt(0), height: pt(40), content: [Paragraph(inlines: [TextRun(text: "Yes")])], outline: .black, endArrow: .triangle),
+            bent, Paragraph(inlines: [TextRun(text: "After")]),
+        ]
+        let document = try PortableDocument(DocumentMetadata(), Section(blocks: blocks))
+        func labels(_ read: PortableDocument) -> [String] {
+            read.sections[0].blocks.compactMap { $0 as? DrawingShape }.map { shape in
+                "\(shape.kind):" + (shape.content ?? []).compactMap { $0 as? Paragraph }.flatMap(\.inlines).compactMap { ($0 as? TextRun)?.text }.joined()
+            }
+        }
+        var docx: [UInt8] = []
+        _ = try DocxDocumentWriter.write(document, to: &docx)
+        let fromDocx = try DocxDocumentReader.read(docx)
+        XCTAssertEqual(labels(fromDocx.document), ["line:Yes", "freeform:No"])
+        XCTAssertTrue(fromDocx.warnings.isEmpty, "\(fromDocx.warnings)")
+        var odt: [UInt8] = []
+        _ = try OdtDocumentWriter.write(document, to: &odt)
+        let fromOdt = try OdtDocumentReader.read(odt)
+        XCTAssertEqual(labels(fromOdt.document), ["line:Yes", "freeform:No"])
+        XCTAssertTrue(fromOdt.warnings.isEmpty, "\(fromOdt.warnings)")
+
+        let long = "A label that is much longer than the line it belongs to"
+        var pdf: [UInt8] = []
+        _ = try PdfDocumentWriter.write(try PortableDocument(DocumentMetadata(), Section(blocks: Array(blocks.prefix(2)) + [
+            try DrawingShape(.line, width: pt(0), height: pt(30), content: [Paragraph(inlines: [TextRun(text: long)])], outline: .black),
+        ])), to: &pdf)
+        let text = try PdfDocumentReader.readPageTexts(pdf).joined(separator: "\n")
+        XCTAssertTrue(text.contains("Yes") && text.contains("No") && text.contains(long), text)
+
+        // Alignment and offset, as LibreOffice's text area: kept by ODT, reported by DOCX, applied by the PDF.
+        func placed(_ across: HorizontalFloatAlignment, _ down: VerticalFloatAlignment, _ dx: Double, _ dy: Double) throws -> DrawingShape {
+            try DrawingShape(.line, width: pt(100), height: pt(0), content: [Paragraph(inlines: [TextRun(text: "Lbl")])], outline: .black,
+                             labelHorizontalAlignment: across, labelVerticalAlignment: down, labelOffsetX: pt(dx), labelOffsetY: pt(dy))
+        }
+        let moved = try placed(.left, .bottom, -3, 2.5)
+        let movedDocument = try PortableDocument(DocumentMetadata(), Section(blocks: [moved]))
+        var movedOdt: [UInt8] = []
+        _ = try OdtDocumentWriter.write(movedDocument, to: &movedOdt)
+        let back = try XCTUnwrap(try OdtDocumentReader.read(movedOdt).document.sections[0].blocks.first as? DrawingShape)
+        XCTAssertEqual(back.labelHorizontalAlignment, .left)
+        XCTAssertEqual(back.labelVerticalAlignment, .bottom)
+        XCTAssertEqual(back.labelOffsetX.points, -3, accuracy: 0.05)
+        XCTAssertEqual(back.labelOffsetY.points, 2.5, accuracy: 0.05)
+        var movedDocx: [UInt8] = []
+        XCTAssertTrue(try DocxDocumentWriter.write(movedDocument, to: &movedDocx).warnings.contains { $0.message.contains("label") })
+
+        // In the PDF the label starts at the left end of the line (plus 2 pt padding, minus the offset) or ends at its right end.
+        func labelX(_ shape: DrawingShape) throws -> Double {
+            var output: [UInt8] = []
+            _ = try PdfDocumentWriter.write(try PortableDocument(DocumentMetadata(), Section(blocks: [shape])), to: &output)
+            let stream = PdfStreams.decompress(output)
+            let head = String(stream[..<stream.range(of: "(Lbl) Tj")!.lowerBound])
+            let match = try NSRegularExpression(pattern: #"([\d.]+) [\d.]+ Td"#).matches(in: head, range: NSRange(head.startIndex..., in: head)).last!
+            return Double(head[Range(match.range(at: 1), in: head)!])!
+        }
+        XCTAssertEqual(try labelX(try placed(.left, .center, 0, 0)), 74, accuracy: 0.5)
+        XCTAssertEqual(try labelX(moved), 71, accuracy: 0.5)
+        let right = try labelX(try placed(.right, .center, 0, 0))
+        XCTAssertTrue(right > 140 && right < 172, "\(right)")
     }
 
     /// PDF/A-2b with shapes and a text box in the header, validated with veraPDF when it and a

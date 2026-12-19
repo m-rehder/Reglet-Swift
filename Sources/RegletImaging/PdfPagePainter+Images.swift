@@ -482,7 +482,7 @@ extension PdfPagePainter {
                         continue
                     }
 
-                    let (r, g, b) = Self.cmykToRgb(
+                    let (r, g, b) = PdfDeviceColors.cmykToRgb(
                         Double(lookup[0][samples.get(x, y, 0)]) / 255, Double(lookup[1][samples.get(x, y, 1)]) / 255,
                         Double(lookup[2][samples.get(x, y, 2)]) / 255, Double(lookup[3][samples.get(x, y, 3)]) / 255)
                     rgb[at] = UInt8(clampToInt(r * 255, 0, 255))

@@ -19,11 +19,12 @@ public struct NumberingLevel: Hashable, Sendable {
     /// 1 to 9, each in its own level's format: `"%1.%2"`, `"(%3)"`, `"Section %1.%2"`, `"ARTICLE %1."`. For a bullet
     /// level the bullet character. Nil (default) means the level's number with a dot (`"%N."`), or the writer's own
     /// bullet. DOCX (`w:lvlText`) and RTF (`\leveltext`) keep any pattern; ODT keeps the text before and after the
-    /// numbers and how many levels are shown.
+    /// numbers and how many levels are shown, and any other pattern in LibreOffice's `loext:num-list-format`.
     public package(set) var label: String?
     /// The numbers of the levels above this one in `label` are written as Arabic numerals, whatever their own format;
     /// this level's own number keeps its format, as Word shows it (Word's legal numbering, `w:isLgl`: "Section 1.01"
-    /// under "ARTICLE I", the 01 being this level's zero-padded number). False (default) uses each level's format.
+    /// under "ARTICLE I", the 01 being this level's zero-padded number). False (default) uses each level's format. ODT
+    /// keeps it in LibreOffice's `loext:is-legal`.
     public package(set) var legalNumbering: Bool
     /// Where the text of an item at this level starts, from the left edge of the text area (Word's `w:ind` of the
     /// level, RTF's `\li` of `\listlevel`, ODT's `fo:margin-left` of the level). Nil (default) means 0.5 inch per level
@@ -168,6 +169,11 @@ package enum ListScan {
                 for row in table.rows {
                     for cell in row.cells { collect(cell.blocks, &lists) }
                 }
+            } else if let shape = block as? DrawingShape, let content = shape.content {
+                // A text box holds tables and lists of its own (ADR-0022).
+                collect(content, &lists)
+            } else if let group = block as? ShapeGroup { // a diagram or a positioned area
+                collect(group.shapes.flatMap { $0.shape.content ?? [] }, &lists)
             }
         }
     }

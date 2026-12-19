@@ -93,7 +93,7 @@ let package = Package(
         // comparison against the .NET reference. Build tool, not shipped.
         .executableTarget(
             name: "ParityWriter",
-            dependencies: ["Reglet", "RegletCore", "RegletOds"],
+            dependencies: ["Reglet", "RegletCore", "RegletOds", "RegletCss"],
             path: "tools/ParityWriter"),
         .testTarget(
             name: "RegletCoreTests",

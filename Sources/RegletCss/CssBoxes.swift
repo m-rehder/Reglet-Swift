@@ -30,7 +30,7 @@ final class CssBlock {
 
     init(_ style: CssStyle) { self.style = style }
 
-    /// In a flex container, a box that is no flex item: an anonymous box holding only out-of-flow boxes, anchors and
+    /// In a flex or grid container, a box that is no item: an anonymous box holding only out-of-flow boxes, anchors and
     /// collapsible white space (css-flexbox-1 §4: absolutely positioned children are not items).
     var outsideFlex: Bool {
         guard element == nil, let inlines else { return false }
@@ -212,10 +212,10 @@ final class CssBoxBuilder {
         var ordinal = element.name == "ol" ? (Self.integer(element.attribute("start")).map { $0 - 1 } ?? 0) : 0
         for child in element.children {
             if !child.isText && child.name == "li", let value = Self.integer(child.attribute("value")) { ordinal = value - 1 }
-            ordinal = try walk(child, style, span, block, &inlines, depth + 1, ordinal, blockify: style.flexContainer)
+            ordinal = try walk(child, style, span, block, &inlines, depth + 1, ordinal, blockify: style.itemContainer)
         }
-        // Text directly in a flex container is an anonymous item of its own (css-flexbox-1 §4).
-        try flush(block, &inlines, last: !style.flexContainer)
+        // Text directly in a flex or grid container is an anonymous item of its own (css-flexbox-1 §4, css-grid-1 §6).
+        try flush(block, &inlines, last: !style.itemContainer)
         return block
     }
 
@@ -247,14 +247,13 @@ final class CssBoxBuilder {
         if style.display == .none { return ordinal }
 
         if blockify && !style.outOfFlow && name != "br" {
-            // A flex item is a block whatever its display, and does not float (css-flexbox-1 §4). A line break is no item:
+            // A flex or grid item is a block whatever its display, and does not float (css-flexbox-1 §4). A line break is no item:
             // it belongs to the text around it, as in browsers.
             if style.display == .inline || style.display == .inlineBlock { style.display = .block }
             style.inlineTable = false
             style.float = "none"
         }
 
-        report(style)
         if ["input", "select", "textarea", "button", "svg", "math", "iframe", "object", "embed", "video", "audio", "canvas"].contains(name) {
             warn("HTML to PDF: <\(name)> is not drawn in this step.")
             return ordinal
@@ -311,10 +310,11 @@ final class CssBoxBuilder {
         if style.display == .table {
             try flush(block, &inlines, last: false)
             if blockify {
-                // A table as a flex item: laid out as a box holding it, which takes the item's flex properties.
+                // A table as an item: laid out as a box holding it, which takes the properties of the item.
                 let item = try tableBox(node, style, depth)
                 (item.style.flexGrow, item.style.flexShrink, item.style.flexBasis, item.style.flexBasisContent, item.style.alignSelf, item.style.order)
                     = (style.flexGrow, style.flexShrink, style.flexBasis, style.flexBasisContent, style.alignSelf, style.order)
+                (item.style.gridLines, item.style.justifySelf) = (style.gridLines, style.justifySelf)
                 block.children.append(item)
             } else {
                 block.children.append(try buildTable(node, style, depth))
@@ -422,7 +422,6 @@ final class CssBoxBuilder {
             }
             let childStyle = CssCascade.compute(child, style, rootFontSize, warn)
             if childStyle.display == .none { continue }
-            report(childStyle)
             if ![.tableCell, .inline, .block, .listItem, .table].contains(childStyle.display) { openRow = nil }
             switch childStyle.display {
             case .tableCaption:
@@ -509,7 +508,6 @@ final class CssBoxBuilder {
             }
             let childStyle = CssCascade.compute(child, style, rootFontSize, warn)
             if childStyle.display == .none { continue }
-            report(childStyle)
             if childStyle.display == .tableRow {
                 try cells.close()
                 openRow = nil
@@ -539,8 +537,7 @@ final class CssBoxBuilder {
             if childStyle.display == .none { continue }
             if childStyle.display == .tableCell {
                 try cells.close()
-                report(childStyle)
-                row.cells.append(try buildCell(child, childStyle, depth + 1))
+                    row.cells.append(try buildCell(child, childStyle, depth + 1))
             } else {
                 try cells.add(child, row, style)
             }
@@ -604,8 +601,8 @@ final class CssBoxBuilder {
         if inlines.isEmpty { return }
         let collapsible = inlines.allSatisfy { inline in
             if case let .text(text, style, _) = inline {
-                // In a flex container white space alone is no item, also where it is preserved (css-flexbox-1 §4).
-                if block.style.flexContainer { return CssBlock.documentWhiteSpace(text) }
+                // In a flex or grid container white space alone is no item, also where it is preserved (css-flexbox-1 §4).
+                if block.style.itemContainer { return CssBlock.documentWhiteSpace(text) }
                 return !style.preservesSpaces && text.unicodeScalars.allSatisfy { $0.properties.isWhitespace }
             }
             return false
@@ -658,12 +655,5 @@ final class CssBoxBuilder {
         guard let colon = target.firstIndex(of: ":"), URL(string: target) != nil else { return nil }
         let scheme = target[..<colon].lowercased()
         return ["http", "https", "mailto", "ftp", "tel"].contains(scheme) ? target : nil
-    }
-
-    /// What step 10a lays out otherwise than CSS says, reported once per kind.
-    private func report(_ style: CssStyle) {
-        if let display = style.displayAsBlock {
-            warn("HTML to PDF: display '\(display)' is laid out as a block in this step.")
-        }
     }
 }

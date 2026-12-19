@@ -155,7 +155,12 @@ package enum DiagramLayout {
                 path: shape.path?.map { ShapePathStep($0.command, x: s($0.x), y: s($0.y), x1: s($0.x1), y1: s($0.y1), x2: s($0.x2), y2: s($0.y2)) },
                 fill: shape.fill, outline: shape.outline,
                 outlineWidth: try Length(points: max(0.1, shape.outlineWidth.points * scale)),
-                dash: shape.dash, rotation: shape.rotation, altText: shape.altText)
+                dash: shape.dash, startArrow: shape.startArrow, endArrow: shape.endArrow,
+                startArrowWidth: shape.startArrowWidth, startArrowLength: shape.startArrowLength,
+                endArrowWidth: shape.endArrowWidth, endArrowLength: shape.endArrowLength,
+                labelHorizontalAlignment: shape.labelHorizontalAlignment, labelVerticalAlignment: shape.labelVerticalAlignment,
+                labelOffsetX: s(shape.labelOffsetX), labelOffsetY: s(shape.labelOffsetY),
+                rotation: shape.rotation, altText: shape.altText)
             return PlacedShape(shape: scaled, x: s(placed.x), y: s(placed.y))
         }
     }

@@ -329,6 +329,11 @@ final class PdfFormWriter {
             try? handler.report("PDF: the value of the field '\(field.name)' has characters the font cannot show; the field is drawn empty.")
             text = ""
         }
+        // An empty field shows its placeholder in grey, as Word prints it; the value stays empty.
+        var color = Color.black
+        if text.isEmpty, let placeholder = field.placeholder, !placeholder.isEmpty, font.canEncode(placeholder) {
+            (text, color) = (placeholder, Color(r: 128, g: 128, b: 128))
+        }
 
         content.saveState().rectangle(1, 1, max(0, width - 2), max(0, height - 2)).clip().endPath()
         let line = font.metrics.lineHeightEm * fontSize
@@ -340,7 +345,7 @@ final class PdfFormWriter {
         var y = top
         for var part in text.components(separatedBy: "\n") {
             if part.hasSuffix("\r") { part.removeLast() }
-            PdfPageRenderer.writeLineTo(content, font, part, fontSize, .black, Self.padding + 1, y)
+            PdfPageRenderer.writeLineTo(content, font, part, fontSize, color, Self.padding + 1, y)
             y -= line
         }
 
