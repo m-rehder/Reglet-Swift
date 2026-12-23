@@ -45,6 +45,36 @@ final class TrueTypeFontValidationTests: XCTestCase {
         XCTAssertThrowsError(try FontFace.load(font))
     }
 
+    func testCmapFormat4Segments() throws {
+        // '0'–'9' → 10–19 by the delta, 'A'–'C' → 3, 0, 5 by the glyph array, U+0410–U+0412 → 20–22, then the 0xFFFF segment.
+        let words: [UInt16] = [
+            0, 1, 3, 1, 0, 12, // one subtable at offset 12
+            4, 54, 0, 8, 0, 0, 0,
+            0x39, 0x43, 0x412, 0xFFFF, 0,
+            0x30, 0x41, 0x410, 0xFFFF,
+            UInt16(bitPattern: 10 - 0x30), 0, UInt16(bitPattern: 20 - 0x410), 1,
+            0, 6, 0, 0,
+            3, 0, 5,
+        ]
+        let font = try TrueTypeFont.load(SyntheticTrueTypeFont.build([
+            ("head", SyntheticTrueTypeFont.head(unitsPerEm: 1000, xMin: 0, yMin: 0, xMax: 1, yMax: 1)),
+            ("hhea", SyntheticTrueTypeFont.hhea(ascender: 800, descender: -200, lineGap: 0, numberOfHMetrics: 1)),
+            ("maxp", SyntheticTrueTypeFont.maxp(numGlyphs: 23)),
+            ("hmtx", SyntheticTrueTypeFont.hmtx([(500, 0)])),
+            ("cmap", words.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] }),
+        ]))
+        var expected = (0..<10).map { (0x30 + $0, UInt16(10 + $0)) }
+        expected += [(0x41, 3), (0x43, 5), (0x410, 20), (0x411, 21), (0x412, 22)]
+        let mappings = font.enumerateMappings()
+        XCTAssertEqual(mappings.map(\.codePoint), expected.map(\.0))
+        XCTAssertEqual(mappings.map(\.glyphId), expected.map(\.1))
+        // A single lookup gives the same for every code point, in the gaps and outside the plane too.
+        let glyphs = Dictionary(uniqueKeysWithValues: expected)
+        for codePoint in -1...0x10001 {
+            XCTAssertEqual(font.glyphId(codePoint), glyphs[codePoint] ?? 0, "U+\(String(codePoint, radix: 16))")
+        }
+    }
+
     func testHmtxTooShort() {
         let font = SyntheticTrueTypeFont.build([
             ("head", SyntheticTrueTypeFont.head(unitsPerEm: 1000, xMin: 0, yMin: 0, xMax: 1, yMax: 1)),

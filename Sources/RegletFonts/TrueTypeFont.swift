@@ -155,7 +155,20 @@ package final class TrueTypeFont {
 
     /// Maps a Unicode code point to a glyph ID via the cmap.
     package func glyphId(_ codePoint: Int) -> UInt16 {
-        cmapFormat == 12 ? lookupFormat12(codePoint) : lookupFormat4(codePoint)
+        if cmapFormat == 12 { return lookupFormat12(codePoint) }
+
+        // The segments are sorted by their end; a binary search finds the first that does not end before the code point.
+        var segment = 0
+        var high = Int(Self.readU16(data, cmapOffset + 6)) / 2
+        while segment < high {
+            let middle = (segment + high) / 2
+            if Int(Self.readU16(data, cmapOffset + 14 + middle * 2)) < codePoint {
+                segment = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return lookupFormat4(codePoint, from: &segment)
     }
 
     /// Enumerates all (code point, glyph) pairs of the cmap.
@@ -174,8 +187,9 @@ package final class TrueTypeFont {
             }
             return result
         }
+        var segment = 0 // the segment of a code point never lies before that of the previous one
         for codePoint in 0...0xFFFF {
-            let glyph = lookupFormat4(codePoint)
+            let glyph = lookupFormat4(codePoint, from: &segment)
             if glyph != 0 {
                 result.append((codePoint, glyph))
             }
@@ -446,7 +460,8 @@ package final class TrueTypeFont {
         throw FontParseError.unsupported("No cmap subtable in format 4 or 12 found.")
     }
 
-    private func lookupFormat4(_ codePoint: Int) -> UInt16 {
+    /// The glyph of the code point; the search starts at `segment` and leaves the segment found there.
+    private func lookupFormat4(_ codePoint: Int, from segment: inout Int) -> UInt16 {
         guard (0...0xFFFF).contains(codePoint) else { return 0 }
 
         let segCount = Int(Self.readU16(data, cmapOffset + 6)) / 2
@@ -455,9 +470,13 @@ package final class TrueTypeFont {
         let deltaBase = startBase + segCount * 2
         let rangeBase = deltaBase + segCount * 2
 
-        for index in 0..<segCount {
+        while segment < segCount {
+            let index = segment
             let end = Int(Self.readU16(data, endBase + index * 2))
-            if codePoint > end { continue }
+            if codePoint > end {
+                segment += 1
+                continue
+            }
             let start = Int(Self.readU16(data, startBase + index * 2))
             if codePoint < start { return 0 }
 
